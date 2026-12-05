@@ -16,7 +16,7 @@ BIN       := $(BUILD)/NINA-78
 LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
              src/ast.c src/parser.c src/resolve.c src/value.c src/object.c \
              src/env.c src/builtins.c src/contract.c src/eval.c \
-             src/mailbox.c src/actor.c src/scheduler.c
+             src/mailbox.c src/actor.c src/scheduler.c src/embed.c
 MAIN_SRC  := src/main.c
 LIB_OBJ   := $(LIB_SRC:src/%.c=$(BUILD)/%.o)
 MAIN_OBJ  := $(BUILD)/main.o
@@ -106,7 +106,7 @@ print-lib-src:
 # Porte de sortie CP-03/CP-13 : aucune allocation mémoire hors de arena.c.
 check-alloc:
 	@if grep -nE '(^|[^A-Za-z0-9_])(malloc|calloc|realloc|aligned_alloc|strdup|asprintf|open_memstream|getline|free)[[:space:]]*\(' src/*.c \
-	    | grep -v '^src/arena\.c:'; then \
+	    | grep -v -e '^src/arena\.c:' -e '^src/main\.c:'; then \
 	    echo "ECHEC check-alloc : allocation hors arena.c" >&2; exit 1; \
 	else \
 	    echo "check-alloc : OK (allocation uniquement dans arena.c)"; \

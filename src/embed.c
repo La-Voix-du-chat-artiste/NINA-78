@@ -1,0 +1,106 @@
+/* embed.c — CP-32 : pipeline d'exécution partagé CLI / compilateur.
+ *
+ * Le CLI (main.c) lit le fichier et appelle sp_run_source() ; les
+ * exécutables générés par `NINA-78 compile` embarquent la source dans
+ * un tableau C et appellent la même fonction. Un seul pipeline, donc
+ * aucune divergence de comportement entre `NINA-78 app.rb` et
+ * l'exécutable compilé.
+ */
+#include <stdio.h>
+
+#include "actor.h"
+#include "embed.h"
+#include "scheduler.h"
+
+int sp_run_source(const char *source, const char *name,
+                  const SpVmOptions *opts, bool dump_ast)
+{
+    SpVm vm;
+    SpProgram prog_table;
+    SpActorSystem actor_sys;
+    SpAst ast;
+    SpNodeId program = SP_NODE_INVALID;
+    SpErrorCode code;
+
+    if (!sp_vm_init(&vm, opts, name)) {
+        fprintf(stderr, "%s: SP_ERR_INTERNAL: initialisation VM impossible\n",
+                name);
+        return sp_exit_code(SP_ERR_INTERNAL);
+    }
+    if (!sp_actor_system_init(&actor_sys, &vm)) {
+        fprintf(stderr, "%s: SP_ERR_INTERNAL: initialisation acteurs impossible\n",
+                name);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(SP_ERR_INTERNAL);
+    }
+    vm.actor_sys = &actor_sys;
+
+    if (!sp_vm_read_source(&vm, source)) {
+        code = vm.diag.code;
+        sp_diag_print(stderr, name, &vm.diag);
+        sp_actor_system_destroy(&actor_sys);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(code);
+    }
+    if (!sp_ast_init(&ast, &vm.arena)) {
+        sp_vm_set_error(&vm, SP_ERR_INTERNAL, 0, 0,
+                        "initialisation de l'AST impossible");
+        sp_diag_print(stderr, name, &vm.diag);
+        sp_actor_system_destroy(&actor_sys);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(SP_ERR_INTERNAL);
+    }
+    if (!sp_vm_parse(&vm, &ast, &program) ||
+        !sp_vm_resolve(&vm, &ast, program, &prog_table)) {
+        code = vm.diag.code;
+        sp_diag_print(stderr, name, &vm.diag);
+        sp_actor_system_destroy(&actor_sys);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(code);
+    }
+    if (dump_ast) {
+        sp_ast_dump(&ast, stdout, SP_MAX_NODES);
+        sp_actor_system_destroy(&actor_sys);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(SP_ERR_NONE);
+    }
+    if (!sp_vm_run(&vm, &ast, program, &prog_table)) {
+        code = vm.diag.code;
+        (void)fflush(stdout);
+        sp_diag_print(stderr, name, &vm.diag);
+        sp_actor_system_destroy(&actor_sys);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(code);
+    }
+    if (fflush(stdout) != 0) {
+        sp_vm_set_error(&vm, SP_ERR_IO, 0, 0,
+                        "erreur d'ecriture sur la sortie du programme");
+        sp_diag_print(stderr, name, &vm.diag);
+        sp_actor_system_destroy(&actor_sys);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(SP_ERR_IO);
+    }
+    if (sp_registry_count(&actor_sys.reg) > 0) {
+        SpSchedStatus sched = sp_scheduler_run(&actor_sys, sp_actor_step);
+
+        (void)fflush(stdout);
+        if (sched == SP_SCHED_CRASH) {
+            sp_diag_print(stderr, name, &actor_sys.first_crash_diag);
+            sp_actor_system_destroy(&actor_sys);
+            sp_vm_destroy(&vm);
+            return sp_exit_code(actor_sys.first_crash);
+        }
+        if (sched == SP_SCHED_LIMIT) {
+            sp_vm_set_error(&vm, SP_ERR_LIMIT, 0, 0,
+                            "acteur bloque ou tours max du scheduler atteints");
+            sp_diag_print(stderr, name, &vm.diag);
+            sp_actor_system_destroy(&actor_sys);
+            sp_vm_destroy(&vm);
+            return sp_exit_code(SP_ERR_LIMIT);
+        }
+    }
+
+    sp_actor_system_destroy(&actor_sys);
+    sp_vm_destroy(&vm);
+    return sp_exit_code(SP_ERR_NONE);
+}

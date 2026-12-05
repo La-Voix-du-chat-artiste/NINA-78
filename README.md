@@ -439,3 +439,16 @@ connexion** (l'app elle-même, héritant de `RegalApp#handle`) :
 ```sh
 sh tests/run_regal.sh    # concatène examples/regal.rb + regal_app.rb, teste :8080
 ```
+
+## Compilateur : `NINA-78 compile` (CP-32)
+
+Un `.rb` devient un **exécutable autonome** : la source est embarquée
+dans un `.c` généré, compilé avec `cc` contre `build/libNINA-78.a`
+(override : variable `NINA78_LIB`). L'exécutable passe par le même
+pipeline `sp_run_source()` que l'interpréteur — sortie identique :
+
+```sh
+./build/NINA-78 compile examples/actor_demo.rb -o build/actor_exec
+./build/actor_exec        # même sortie que ./build/NINA-78 examples/actor_demo.rb
+sh tests/run_compile.sh   # vérifie l'égalité des sorties
+```

@@ -322,6 +322,33 @@ bool sp_vm_read_file(SpVm *vm, const char *path)
     return ok;
 }
 
+/* CP-32 : source déjà en mémoire (compilateur embarqué) — copie dans
+ * l'arène, même contrat qu'sp_vm_read_file (un seul chargement). */
+bool sp_vm_read_source(SpVm *vm, const char *src)
+{
+    size_t len;
+    char *buf;
+
+    if (vm == NULL || src == NULL) {
+        return false;
+    }
+    if (vm->source_loaded) {
+        sp_vm_set_error(vm, SP_ERR_INTERNAL, 0, 0,
+                        "source deja chargee dans cette VM");
+        return false;
+    }
+    len = strlen(src);
+    buf = sp_arena_alloc(&vm->arena, len + 1);
+    if (buf == NULL) {
+        sp_vm_set_error(vm, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                        "budget d'arene epuise (read_source)");
+        return false;
+    }
+    memcpy(buf, src, len);
+    set_source(vm, buf, len);
+    return true;
+}
+
 bool sp_parse_size(const char *s, size_t *out)
 {
     size_t value = 0;

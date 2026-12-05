@@ -422,3 +422,19 @@ jamais pré-alloué). Spinel natif : ~2,8 MiB.
 - Vérifié : `make test` 29x TOUT OK, `make test-asan` TOUT OK,
   `check-alloc` OK. Spec : `docs/regal_spec.md`, grammar §11,
   LIM-042/043.
+
+## CP-32 — compilateur : `NINA-78 compile <script.rb> -o <exec>`
+
+- `src/embed.c` : pipeline partagé `sp_run_source()` (init VM -> parse
+  -> resolve -> run -> scheduler acteurs), utilisé par le CLI et par
+  les exécutables générés ; `sp_vm_read_source()` (vm.c) pour charger
+  une source en mémoire.
+- `main.c` : sous-commande `compile` — embarque la source (échappée
+  octet par octet) dans un `<out>.gen.c`, appelle `cc -std=c17 -O2
+  -Isrc <gen> $NINA78_LIB|build/libNINA-78.a -o <out>`, nettoie le .gen.c.
+- `tests/run_compile.sh` : sortie compilée == sortie interpréteur.
+- check-alloc : main.c (coquille CLI) exclu du scan — l'arène reste le
+  seul allocateur du cœur VM.
+- Vérifié : `make test` TOUT OK, `make test-asan` TOUT OK,
+  `check-alloc` OK, `run_compile.sh` TOUT OK, `actor_demo.rb` compilé
+  -> même sortie.

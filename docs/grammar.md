@@ -433,3 +433,12 @@ ne passant pas entre acteurs (LIM-033), la classe app hérite de
 `RegalApp#handle`. Démo : `examples/regal_app.rb` (concaténée à
 `examples/regal.rb` par `tests/run_regal.sh`, pas de `require` en
 NINA-78) — `sh tests/run_regal.sh` vérifie `/`, `/echo?x=1` et une 404.
+
+## 12. Compilateur embarqué (CP-32)
+
+`NINA-78 compile <script.rb> -o <executable>` génère `<out>.gen.c`
+(source embarquée en littéral C échappé), le compile avec
+`cc -std=c17 -O2 -Isrc <gen> ${NINA78_LIB:-build/libNINA-78.a} -o <out>`
+et supprime le `.gen.c`. L'exécutable appelle `sp_run_source()`
+(`src/embed.c`) — le même pipeline que le CLI, donc même comportement,
+mêmes diagnostics, mêmes codes de sortie.

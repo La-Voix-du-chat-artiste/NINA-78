@@ -763,3 +763,12 @@ headers = Array de paires) et pas de passage d'objets entre acteurs
 (`class MonApp < RegalApp`, un spawn par connexion). `String#split`
 (CP-31) suffit à parser la requête HTTP. Voir `docs/regal_spec.md`,
 `examples/regal.rb`, `tests/run_regal.sh`.
+
+## 18. Compilateur : un .rb devient un exécutable (CP-32)
+
+Découverte : plutôt qu'un AOT vers natif, NINA-78 embarque la source
+dans un binaire C généré (`NINA-78 compile app.rb -o app`) — le même
+pipeline `sp_run_source()` tourne dans l'exécutable, donc **zéro
+divergence** interpréteur vs compilé (vérifié par `tests/run_compile.sh`).
+C'est l'esprit « Spinel AOT » : un exécutable autonome, sans dépendance
+au binaire interpréteur. Voir `docs/grammar.md` §12, `src/embed.c`.

@@ -1,13 +1,15 @@
-/* main.c — point d'entrée : options CLI, validation, cycle de vie VM.
+/* main.c — point d'entrée : options CLI, sous-commande `compile`
+ * (CP-32), cycle de vie VM via le pipeline partagé sp_run_source().
  *
  * exit() n'apparaît que dans ce fichier. Les diagnostics vont sur
  * stderr, la sortie programme sur stdout (aucune sortie programme ici).
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#include "actor.h"
-#include "scheduler.h"
+#include "config.h"
+#include "embed.h"
 #include "vm.h"
 
 static const char *g_progname = "NINA-78";
@@ -17,6 +19,7 @@ static void usage(FILE *out)
     fprintf(out,
         "NINA-78 %s — interpreteur d'un sous-ensemble de Ruby avec contrats\n"
         "usage : %s [options] <script.rb>\n"
+        "       %s compile <script.rb> -o <executable>   (CP-32)\n"
         "options :\n"
         "  --contracts=all|off    verification des contrats (defaut : all)\n"
         "  --heap-bytes=N         budget d'arene en octets (defaut : %zu)\n"
@@ -25,7 +28,7 @@ static void usage(FILE *out)
         "  --dump-ast             afficher l'AST apres le parsing (CP-06)\n"
         "  --help                 afficher cette aide\n"
         "  --version              afficher la version\n",
-        SP_VERSION, g_progname, SP_DEFAULT_HEAP_BYTES,
+        SP_VERSION, g_progname, g_progname, SP_DEFAULT_HEAP_BYTES,
         SP_DEFAULT_MAX_CALL_DEPTH, SP_DEFAULT_MAX_STEPS);
 }
 
@@ -114,17 +117,217 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
     return 0;
 }
 
+/* Lit un fichier entier en mémoire (malloc, termine par '\0'). */
+static char *read_whole_file(const char *path, size_t *len_out)
+{
+    FILE *f = fopen(path, "rb");
+    char *buf;
+    size_t cap = 4096, len = 0;
+
+    if (f == NULL) {
+        return NULL;
+    }
+    buf = malloc(cap);
+    if (buf == NULL) {
+        (void)fclose(f);
+        return NULL;
+    }
+    for (;;) {
+        size_t n;
+        if (len + 1 >= cap) {
+            char *nb;
+            cap *= 2;
+            nb = realloc(buf, cap);
+            if (nb == NULL) {
+                free(buf);
+                (void)fclose(f);
+                return NULL;
+            }
+            buf = nb;
+        }
+        n = fread(buf + len, 1, cap - len - 1, f);
+        len += n;
+        if (n == 0) {
+            break;
+        }
+    }
+    (void)fclose(f);
+    buf[len] = '\0';
+    *len_out = len;
+    return buf;
+}
+
+/* CP-32 — `NINA-78 compile <script.rb> -o <exec>` : embarque la source
+ * dans un .c généré, puis appelle le compilateur C (cc) contre la
+ * bibliothèque statique. Le binaire résultant exécute la source via
+ * sp_run_source(), exactement comme `NINA-78 <script.rb>`. */
+
+/* Écrit `src` comme littéral C échappé, un morceau par ligne. */
+static int write_c_string(FILE *f, const char *src)
+{
+    const unsigned char *p = (const unsigned char *)src;
+
+    for (; *p != '\0'; p++) {
+        switch (*p) {
+        case '\\': if (fputs("\\\\", f) == EOF) return -1; break;
+        case '"':  if (fputs("\\\"", f) == EOF) return -1; break;
+        case '\n': if (fputs("\\n\"\n\"", f) == EOF) return -1; break;
+        case '\r': if (fputs("\\r", f) == EOF) return -1; break;
+        case '\t': if (fputs("\\t", f) == EOF) return -1; break;
+        default:
+            if (*p >= 0x20 && *p < 0x7f) {
+                if (fputc((int)*p, f) == EOF) return -1;
+            } else {
+                if (fprintf(f, "\\%03o", (unsigned)*p) < 0) return -1;
+            }
+            break;
+        }
+    }
+    return 0;
+}
+
+static int cmd_compile(const char *src_path, const char *out_path)
+{
+    char *source;
+    size_t len = 0;
+    char *gen_path;
+    FILE *gen;
+    const char *lib;
+    char cmd[4096];
+    int rc;
+
+    source = read_whole_file(src_path, &len);
+    if (source == NULL) {
+        usage_error("fichier introuvable ou illisible", src_path);
+        return 2;
+    }
+    gen_path = malloc(strlen(out_path) + 8);
+    if (gen_path == NULL) {
+        free(source);
+        return 2;
+    }
+    if (snprintf(gen_path, strlen(out_path) + 8, "%s.gen.c", out_path) < 0) {
+        free(gen_path);
+        free(source);
+        return 2;
+    }
+    gen = fopen(gen_path, "wb");
+    if (gen == NULL) {
+        usage_error("ecriture impossible", gen_path);
+        free(gen_path);
+        free(source);
+        return 2;
+    }
+    (void)fprintf(gen,
+        "/* Genere par `NINA-78 compile %s` — ne pas editer. */\n"
+        "#include \"embed.h\"\n"
+        "static const char k_nina78_source[] =\n\"", src_path);
+    if (write_c_string(gen, source) != 0 ||
+        fprintf(gen,
+                "\";\n"
+                "int main(void)\n"
+                "{\n"
+                "    SpVmOptions opts;\n"
+                "    opts.contracts = SP_CONTRACTS_ALL;\n"
+                "    opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;\n"
+                "    opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;\n"
+                "    opts.max_steps = SP_DEFAULT_MAX_STEPS;\n"
+                "    opts.dump_ast = false;\n"
+                "    return sp_run_source(k_nina78_source, \"%s\", &opts, false);\n"
+                "}\n", src_path) < 0) {
+        usage_error("ecriture impossible", gen_path);
+        (void)fclose(gen);
+        (void)remove(gen_path);
+        free(gen_path);
+        free(source);
+        return 2;
+    }
+    if (fclose(gen) != 0) {
+        usage_error("ecriture impossible", gen_path);
+        (void)remove(gen_path);
+        free(gen_path);
+        free(source);
+        return 2;
+    }
+    free(source);
+
+    lib = getenv("NINA78_LIB");
+    if (lib == NULL || lib[0] == '\0') {
+        lib = "build/libNINA-78.a";
+    }
+    rc = snprintf(cmd, sizeof(cmd),
+                  "cc -std=c17 -O2 -Isrc %s %s -o %s",
+                  gen_path, lib, out_path);
+    if (rc < 0 || (size_t)rc >= sizeof(cmd)) {
+        usage_error("commande de compilation trop longue", out_path);
+        (void)remove(gen_path);
+        free(gen_path);
+        return 2;
+    }
+    if (system(cmd) != 0) {
+        fprintf(stderr, "%s: SP_ERR_IO: echec de la compilation C (%s)\n",
+                g_progname, cmd);
+        (void)remove(gen_path);
+        free(gen_path);
+        return sp_exit_code(SP_ERR_IO);
+    }
+    (void)remove(gen_path);
+    free(gen_path);
+    return 0;
+}
+
+/* `compile <script.rb> -o <exec>` : analyse dédiée. */
+static int parse_compile_args(int argc, char **argv, const char **src,
+                              const char **out)
+{
+    int i;
+
+    *src = NULL;
+    *out = NULL;
+    for (i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-o") == 0) {
+            if (i + 1 >= argc) {
+                usage_error("-o attend un chemin de sortie", NULL);
+                return 2;
+            }
+            *out = argv[++i];
+        } else if (*src == NULL) {
+            *src = argv[i];
+        } else {
+            usage_error("un seul fichier source est accepte", argv[i]);
+            return 2;
+        }
+    }
+    if (*src == NULL || *out == NULL) {
+        usage_error("usage : compile <script.rb> -o <executable>", NULL);
+        return 2;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    SpVm vm;
     SpVmOptions opts;
-    SpProgram prog_table;
-    SpActorSystem actor_sys; /* CP-20 : superviseur (feature Actor) */
     const char *path = NULL;
+    char *source;
+    size_t len = 0;
     int parsed;
+    int rc;
 
     if (argc > 0 && argv[0] != NULL && argv[0][0] != '\0') {
         g_progname = argv[0];
+    }
+
+    /* CP-32 : sous-commande compile. */
+    if (argc > 1 && strcmp(argv[1], "compile") == 0) {
+        const char *src = NULL;
+        const char *out = NULL;
+
+        parsed = parse_compile_args(argc - 2, argv + 2, &src, &out);
+        if (parsed != 0) {
+            return parsed;
+        }
+        return cmd_compile(src, out);
     }
 
     parsed = parse_args(argc, argv, &opts, &path);
@@ -132,105 +335,15 @@ int main(int argc, char **argv)
         return parsed == 1 ? 0 : 2;
     }
 
-    if (!sp_vm_init(&vm, &opts, path)) {
-        fprintf(stderr, "%s: SP_ERR_INTERNAL: initialisation VM impossible\n",
-                g_progname);
-        return sp_exit_code(SP_ERR_INTERNAL);
+    /* CP-32 : le CLI lit le fichier puis passe par le pipeline partagé
+     * sp_run_source() (identique à l'exécutable compilé). */
+    source = read_whole_file(path, &len);
+    if (source == NULL) {
+        fprintf(stderr, "%s: SP_ERR_USAGE: fichier introuvable ou illisible: '%s'\n",
+                g_progname, path);
+        return 2;
     }
-    /* CP-20 : superviseur des acteurs, attaché à la VM principale. */
-    if (!sp_actor_system_init(&actor_sys, &vm)) {
-        fprintf(stderr, "%s: SP_ERR_INTERNAL: initialisation acteurs impossible\n",
-                g_progname);
-        sp_vm_destroy(&vm);
-        return sp_exit_code(SP_ERR_INTERNAL);
-    }
-    vm.actor_sys = &actor_sys;
-
-    /* Lecture du source dans l'arène (CP-03). Les diagnostics d'échec
-     * sont imprimés AVANT sp_vm_destroy, qui les efface. */
-    if (!sp_vm_read_file(&vm, path)) {
-        SpErrorCode code = vm.diag.code; /* destroy efface le diagnostic */
-
-        sp_diag_print(stderr, path, &vm.diag);
-        sp_vm_destroy(&vm);
-        return sp_exit_code(code);
-    }
-
-    /* CP-06/CP-07 : parsing puis résolution. */
-    {
-        SpAst ast;
-        SpNodeId program = SP_NODE_INVALID;
-
-        if (!sp_ast_init(&ast, &vm.arena)) {
-            sp_vm_set_error(&vm, SP_ERR_INTERNAL, 0, 0,
-                            "initialisation de l'AST impossible");
-            sp_diag_print(stderr, path, &vm.diag);
-            sp_vm_destroy(&vm);
-            return sp_exit_code(SP_ERR_INTERNAL);
-        }
-        if (!sp_vm_parse(&vm, &ast, &program) ||
-            !sp_vm_resolve(&vm, &ast, program, &prog_table)) {
-            SpErrorCode code = vm.diag.code;
-
-            sp_diag_print(stderr, path, &vm.diag);
-            sp_vm_destroy(&vm);
-            return sp_exit_code(code);
-        }
-        if (opts.dump_ast) {
-            /* CP-06 : dump puis sortie 0, sans exécution. */
-            sp_ast_dump(&ast, stdout, SP_MAX_NODES);
-            sp_vm_destroy(&vm);
-            sp_vm_destroy(&vm); /* idempotence */
-            return sp_exit_code(SP_ERR_NONE);
-        }
-
-        /* CP-08 : exécution. Toute erreur arrête tout ; le diagnostic
-         * est imprimé avant destroy (qui l'efface). Sur échec, le code
-         * de sortie reste celui du diagnostic (première erreur gagne,
-         * sp_vm_set_error serait ignoré) ; on vide seulement stdout. */
-        if (!sp_vm_run(&vm, &ast, program, &prog_table)) {
-            SpErrorCode code = vm.diag.code;
-
-            (void)fflush(stdout); /* erreur d'écriture secondaire ici */
-            sp_diag_print(stderr, path, &vm.diag);
-            sp_vm_destroy(&vm);
-            return sp_exit_code(code);
-        }
-        if (fflush(stdout) != 0) {
-            sp_vm_set_error(&vm, SP_ERR_IO, 0, 0,
-                            "erreur d'ecriture sur la sortie du programme");
-            sp_diag_print(stderr, path, &vm.diag);
-            sp_actor_system_destroy(&actor_sys);
-            sp_vm_destroy(&vm);
-            return sp_exit_code(SP_ERR_IO);
-        }
-    }
-
-    /* CP-20 : ordonnancement coopératif des acteurs après le script
-     * principal (un seul thread OS, déterministe). */
-    if (sp_registry_count(&actor_sys.reg) > 0) {
-        SpSchedStatus sched = sp_scheduler_run(&actor_sys, sp_actor_step);
-
-        (void)fflush(stdout);
-        if (sched == SP_SCHED_CRASH) {
-            /* premier crash notifié au superviseur : code + diagnostic */
-            sp_diag_print(stderr, path, &actor_sys.first_crash_diag);
-            sp_actor_system_destroy(&actor_sys);
-            sp_vm_destroy(&vm);
-            return sp_exit_code(actor_sys.first_crash);
-        }
-        if (sched == SP_SCHED_LIMIT) {
-            sp_vm_set_error(&vm, SP_ERR_LIMIT, 0, 0,
-                            "acteur bloque ou tours max du scheduler atteints");
-            sp_diag_print(stderr, path, &vm.diag);
-            sp_actor_system_destroy(&actor_sys);
-            sp_vm_destroy(&vm);
-            return sp_exit_code(SP_ERR_LIMIT);
-        }
-    }
-
-    sp_actor_system_destroy(&actor_sys);
-    sp_vm_destroy(&vm);
-    sp_vm_destroy(&vm); /* idempotence */
-    return sp_exit_code(SP_ERR_NONE);
+    rc = sp_run_source(source, path, &opts, opts.dump_ast);
+    free(source);
+    return rc;
 }

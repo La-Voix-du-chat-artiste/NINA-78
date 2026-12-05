@@ -76,6 +76,8 @@ void sp_vm_set_error(SpVm *vm, SpErrorCode code, uint32_t line, uint32_t col,
  * Un fichier vide est accepté (source_len == 0). fclose est appelé sur
  * tous les chemins. */
 bool sp_vm_read_file(SpVm *vm, const char *path);
+/* CP-32 : source en mémoire (compilateur embarqué). */
+bool sp_vm_read_source(SpVm *vm, const char *src);
 
 /* Parse un entier décimal size_t strict : chiffres seuls, non vide,
  * sans signe ni espace, sans dépassement de SIZE_MAX. */
