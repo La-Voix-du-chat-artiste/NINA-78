@@ -511,3 +511,13 @@ bytecode ; la voie rapide reste Spinel AOT (0,05 ms). Voir LIM-045.
 - Perf : boucle 100k — interprété 8 ms, bytecode 5 ms ; .nbc = 1,2 Ko.
 - LIM-047 : en bytecode, opcodes acteurs et contrats -> SP_ERR_UNSUPPORTED.
 - make test / test-asan / check-alloc : OK.
+
+## CP-43 — acteurs + blocs fonctionnels en mode bytecode
+
+- Hook `sp_bc_attach()` : `sp_actor_step` exécute le bytecode partagé
+  (sp_bc_run_actor / sp_bc_run_block) au lieu de re-parser la source.
+- bcvm : opcodes acteurs délégués aux builtins, `Array#each` avec bloc
+  via pc de bloc + table (params/locales) sérialisée dans le .nbc.
+- Golden bytecode rejouée sur tests/golden + tests/actor + tests/blocks
+  : TOUT OK. 100k acteurs en bytecode : 78 ms (vs 2 255 ms interprété).
+- LIM-047 réduit : seuls les contrats DbC restent hors bytecode.

@@ -156,6 +156,7 @@ static void cg_patch(Cg *g, size_t delta_pos, size_t target)
 static bool cg_expr(Cg *g, SpNodeId id);
 static bool cg_stmt(Cg *g, SpNodeId id);
 static bool cg_block(Cg *g, SpNodeId block);
+static bool cg_block_keep(Cg *g, SpNodeId block);
 
 static SpAstNode *cg_node(Cg *g, SpNodeId id)
 {
@@ -453,13 +454,53 @@ static bool cg_expr(Cg *g, SpNodeId id)
             return false;
         }
         body_start = cg_pc(g);
-        if (!cg_block(g, body)) {
+        if (!cg_block_keep(g, body)) {
             return false;
         }
-        if (!cg_op(g, OP_PUSH_NIL, n) || !cg_op(g, OP_RETURN, n)) {
+        if (!cg_op(g, OP_RETURN, n)) {
             return false;
         }
         cg_patch(g, jmp_pos, cg_pc(g));
+        /* CP-43 : enregistre (pc, param_count) pour Array#each en bytecode */
+        {
+            size_t pc_count = 0;
+
+            for (c = n->first_child; c != SP_NODE_INVALID;
+                 c = sp_ast_get(g->ast, c)->next_sibling) {
+                SpAstNode *cn = sp_ast_get(g->ast, c);
+
+                if (cn != NULL && cn->kind == SP_NODE_PARAM) {
+                    pc_count++;
+                }
+            }
+            if (g->bc->block_count == g->bc->block_cap) {
+                size_t ncap = g->bc->block_cap == 0 ? 8 : g->bc->block_cap * 2;
+                uint32_t *np = sp_arena_alloc(g->arena, ncap * sizeof(uint32_t));
+                uint32_t *nq = sp_arena_alloc(g->arena, ncap * sizeof(uint32_t));
+                uint32_t *nr = sp_arena_alloc(g->arena, ncap * sizeof(uint32_t));
+
+                if (np == NULL || nq == NULL || nr == NULL) {
+                    cg_fail(g, SP_ERR_OUT_OF_MEMORY, n, "arene (block meta)");
+                    return false;
+                }
+                if (g->bc->block_count > 0) {
+                    memcpy(np, g->bc->block_pcs,
+                           g->bc->block_count * sizeof(uint32_t));
+                    memcpy(nq, g->bc->block_params,
+                           g->bc->block_count * sizeof(uint32_t));
+                    memcpy(nr, g->bc->block_locals,
+                           g->bc->block_count * sizeof(uint32_t));
+                }
+                g->bc->block_pcs = np;
+                g->bc->block_params = nq;
+                g->bc->block_locals = nr;
+                g->bc->block_cap = ncap;
+            }
+            g->bc->block_pcs[g->bc->block_count] = (uint32_t)body_start;
+            g->bc->block_params[g->bc->block_count] = (uint32_t)pc_count;
+            g->bc->block_locals[g->bc->block_count] = (uint32_t)n->ival;
+            g->bc->block_count++;
+        }
         return cg_op(g, OP_BLOCK_LIT, n) && cg_u32(g, (uint32_t)body_start);
     }
     case SP_NODE_CALL: {
@@ -562,6 +603,45 @@ static bool cg_block(Cg *g, SpNodeId block)
     for (c = bn->first_child; c != SP_NODE_INVALID;
          c = sp_ast_get(g->ast, c)->next_sibling) {
         if (!cg_stmt(g, c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Corps de littéral de bloc : la dernière instruction garde sa valeur
+ * (retour implicite du bloc, comme une méthode). */
+static bool cg_block_keep(Cg *g, SpNodeId block)
+{
+    SpAstNode *bn = cg_node(g, block);
+    SpNodeId c;
+    SpNodeId last = SP_NODE_INVALID;
+
+    if (bn == NULL) {
+        return false;
+    }
+    for (c = bn->first_child; c != SP_NODE_INVALID;
+         c = sp_ast_get(g->ast, c)->next_sibling) {
+        last = c;
+    }
+    for (c = bn->first_child; c != SP_NODE_INVALID;
+         c = sp_ast_get(g->ast, c)->next_sibling) {
+        SpAstNode *cn = sp_ast_get(g->ast, c);
+
+        if (cn == NULL) {
+            return false;
+        }
+        if (c == last && cn->kind == SP_NODE_EXPR_STMT) {
+            if (!cg_expr(g, cg_child(g, cn, 0))) {
+                return false;
+            }
+        } else if (!cg_stmt(g, c)) {
+            return false;
+        }
+    }
+    if (last == SP_NODE_INVALID ||
+        sp_ast_get(g->ast, last)->kind != SP_NODE_EXPR_STMT) {
+        if (!cg_op(g, OP_PUSH_NIL, bn)) {
             return false;
         }
     }

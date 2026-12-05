@@ -51,6 +51,11 @@ for rb in tests/golden/*.rb; do
     golden_fixture "$rb"
 done
 
+# CP-43 : acteurs et blocs en mode bytecode.
+for rb in tests/actor/*.rb tests/blocks/*.rb; do
+    golden_fixture "$rb"
+done
+
 # Limite de pas en mode bytecode.
 "$B" --bytecode --max-steps=500 tests/golden/limit_max_steps.rb \
     >/dev/null 2>&1

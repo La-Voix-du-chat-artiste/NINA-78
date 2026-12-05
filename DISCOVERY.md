@@ -818,3 +818,12 @@ Implémenté : codegen AST -> bytecode plat, VM pile dédiée, .nbc
 sérialisé, `compile --bytecode` / `run`. La golden suite passe en mode
 bytecode ; la boucle 100k passe de 8 ms (interprété) à 5 ms (bytecode),
 .bc 1,2 Ko. Hors périmètre (LIM-047) : acteurs et contrats en bytecode.
+
+## 22ter — les acteurs passent en bytecode (CP-43)
+
+Découverte : le scheduler n'a besoin que d'un hook d'exécution —
+`sp_bc_attach()` branche `sp_actor_step` sur la VM bytecode (méthodes
+et blocs, avec table pc/params/locales dans le .nbc). Résultat : toute
+la suite actor/blocks passe en bytecode, et 100k acteurs passent de
+2 255 ms (AST) à 78 ms (bytecode). Seuls les contrats DbC restent hors
+bytecode (LIM-047).

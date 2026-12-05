@@ -91,7 +91,8 @@ int sp_run_source_mode(const char *source, const char *name,
         lim.max_steps = opts->max_steps;
         lim.max_call_depth = opts->max_call_depth;
         lim.contracts_disabled = opts->contracts == SP_CONTRACTS_OFF;
-        ok = sp_bc_run(&vm.arena, &vm.diag, &bc, &prog_table, &lim);
+        ok = sp_bc_run_ex(&vm.arena, &vm.diag, &bc, &prog_table, &lim,
+                          &actor_sys); /* CP-43 : acteurs en bytecode */
         if (!ok) {
             code = vm.diag.code;
             (void)fflush(stdout);
@@ -99,6 +100,27 @@ int sp_run_source_mode(const char *source, const char *name,
             sp_actor_system_destroy(&actor_sys);
             sp_vm_destroy(&vm);
             return sp_exit_code(code);
+        }
+        /* CP-43 : drain du scheduler coopératif (comme le mode AST) */
+        if (sp_registry_count(&actor_sys.reg) > 0) {
+            SpSchedStatus sched = sp_scheduler_run(&actor_sys, sp_actor_step);
+
+            (void)fflush(stdout);
+            if (sched == SP_SCHED_CRASH) {
+                sp_diag_print(stderr, name, &actor_sys.first_crash_diag);
+                sp_actor_system_destroy(&actor_sys);
+                sp_vm_destroy(&vm);
+                return sp_exit_code(actor_sys.first_crash);
+            }
+            if (sched == SP_SCHED_LIMIT) {
+                sp_vm_set_error(&vm, SP_ERR_LIMIT, 0, 0,
+                                "acteur bloque ou tours max du scheduler "
+                                "atteints");
+                sp_diag_print(stderr, name, &vm.diag);
+                sp_actor_system_destroy(&actor_sys);
+                sp_vm_destroy(&vm);
+                return sp_exit_code(SP_ERR_LIMIT);
+            }
         }
         if (fflush(stdout) != 0) {
             sp_vm_set_error(&vm, SP_ERR_IO, 0, 0,

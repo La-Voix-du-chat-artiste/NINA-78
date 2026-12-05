@@ -72,6 +72,11 @@ bool sp_bc_save(const char *path, const SpBytecode *bc,
     /* method_pc */
     ok = ok && w_u32(f, (uint32_t)bc->method_pc_count) &&
          w_bytes(f, bc->method_pc, bc->method_pc_count * sizeof(uint32_t));
+    /* blocs (CP-43) */
+    ok = ok && w_u32(f, (uint32_t)bc->block_count) &&
+         w_bytes(f, bc->block_pcs, bc->block_count * sizeof(uint32_t)) &&
+         w_bytes(f, bc->block_params, bc->block_count * sizeof(uint32_t)) &&
+         w_bytes(f, bc->block_locals, bc->block_count * sizeof(uint32_t));
     /* debug */
     ok = ok && w_u32(f, (uint32_t)bc->dbg_len) &&
          w_bytes(f, bc->lines, bc->dbg_len * sizeof(uint32_t)) &&
@@ -181,6 +186,18 @@ bool sp_bc_load(SpArena *arena, const char *path, SpBytecode *bc,
     bc->method_pc = sp_arena_alloc(arena, (n ? n : 1) * sizeof(uint32_t));
     ok = ok && bc->method_pc != NULL &&
          r_bytes(f, bc->method_pc, n * sizeof(uint32_t));
+    /* blocs (CP-43) */
+    ok = ok && r_u32(f, &n);
+    bc->block_count = n;
+    bc->block_cap = n;
+    bc->block_pcs = sp_arena_alloc(arena, (n ? n : 1) * sizeof(uint32_t));
+    bc->block_params = sp_arena_alloc(arena, (n ? n : 1) * sizeof(uint32_t));
+    bc->block_locals = sp_arena_alloc(arena, (n ? n : 1) * sizeof(uint32_t));
+    ok = ok && bc->block_pcs != NULL && bc->block_params != NULL &&
+         bc->block_locals != NULL &&
+         r_bytes(f, bc->block_pcs, n * sizeof(uint32_t)) &&
+         r_bytes(f, bc->block_params, n * sizeof(uint32_t)) &&
+         r_bytes(f, bc->block_locals, n * sizeof(uint32_t));
     /* debug */
     ok = ok && r_u32(f, &n);
     bc->dbg_len = n;

@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "bcvm.h"
+#include "actor.h"
 #include "builtins.h"
 #include "checked.h"
 #include "config.h"
@@ -30,7 +31,58 @@ typedef struct {
     SpValue *stack;
     size_t sp;
     size_t stack_cap;
+    SpActorSystem *actors;   /* CP-43 */
+    SpActor *current_actor;  /* CP-43 */
 } Bc;
+
+/* CP-43 : contexte bytecode global pour le scheduler acteurs. */
+static const SpBytecode *g_bc = NULL;
+static const SpProgram *g_bc_prog = NULL;
+
+void sp_bc_attach(const SpBytecode *bc, const SpProgram *prog)
+{
+    g_bc = bc;
+    g_bc_prog = prog;
+}
+
+bool sp_bc_attached(void)
+{
+    return g_bc != NULL;
+}
+
+const SpBytecode *sp_bc_current(void)
+{
+    return g_bc;
+}
+
+const SpProgram *sp_bc_prog_current(void)
+{
+    return g_bc_prog;
+}
+
+uint32_t sp_bc_block_param_count(const SpBytecode *bc, uint32_t pc)
+{
+    size_t i;
+
+    for (i = 0; i < bc->block_count; i++) {
+        if (bc->block_pcs[i] == pc) {
+            return bc->block_params[i];
+        }
+    }
+    return 1;
+}
+
+uint32_t sp_bc_block_local_count(const SpBytecode *bc, uint32_t pc)
+{
+    size_t i;
+
+    for (i = 0; i < bc->block_count; i++) {
+        if (bc->block_pcs[i] == pc) {
+            return bc->block_locals[i];
+        }
+    }
+    return 0;
+}
 
 static void bc_fail(Bc *b, SpErrorCode code, uint32_t line, uint32_t col,
                     const char *fmt, ...)
@@ -286,8 +338,8 @@ static bool bc_dispatch_object(Bc *b, size_t pc, SpObject *self,
         st = sp_builtin_dispatch(b->arena, b->diag, bc_sym(b, sym),
                                  strlen(bc_sym(b, sym)), false,
                                  sp_value_nil(), args, argc, bc_line(b, pc),
-                                 0, out, &ok, NULL, NULL, NULL,
-                                 SP_NODE_INVALID);
+                                 0, out, &ok, b->actors, b->current_actor,
+                                 NULL, SP_NODE_INVALID);
         if (st == SP_BUILTIN_NONE) {
             bc_fail(b, SP_ERR_NAME, bc_line(b, pc), 0,
                     "methode '%s' inconnue pour cet objet", bc_sym(b, sym));
@@ -344,17 +396,39 @@ static bool bc_send(Bc *b, size_t pc, uint32_t sym, uint32_t argc,
     if (recv.tag == SP_VAL_ARRAY || recv.tag == SP_VAL_STRING) {
         SpBuiltinStatus st;
         bool ok = false;
+        /* CP-43 : en bytecode, le bloc attaché est passé comme pc */
+        uint32_t blk_pc = SP_NODE_INVALID;
 
         if (with_block) {
-            bc_fail(b, SP_ERR_UNSUPPORTED, bc_line(b, pc), 0,
-                    "Array#each avec bloc non supporté en bytecode "
-                    "(LIM-047)");
-            return false;
+            SpBlock *bp = NULL;
+            uint32_t each_sym;
+            const char *eb;
+            size_t el;
+
+            if (!sp_intern(&b->prog->names, b->arena, "each", 4,
+                           &each_sym) ||
+                !sp_intern_name(&b->prog->names, each_sym, &eb, &el) ||
+                sym != each_sym) {
+                bc_fail(b, SP_ERR_UNSUPPORTED, bc_line(b, pc), 0,
+                        "bloc attaché supporté uniquement sur Array#each");
+                return false;
+            }
+            if (recv.tag != SP_VAL_ARRAY) {
+                bc_fail(b, SP_ERR_UNSUPPORTED, bc_line(b, pc), 0,
+                        "bloc attaché supporté uniquement sur Array#each");
+                return false;
+            }
+            if (!sp_value_as_block(blk, &bp)) {
+                bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                        "bloc attendu");
+                return false;
+            }
+            blk_pc = bp->node; /* pc du corps en mode bytecode */
         }
         st = sp_builtin_dispatch(b->arena, b->diag, bc_sym(b, sym),
                                  strlen(bc_sym(b, sym)), true, recv, args,
                                  argc, bc_line(b, pc), 0, &out, &ok,
-                                 NULL, NULL, NULL, SP_NODE_INVALID);
+                                 b->actors, b->current_actor, NULL, blk_pc);
         if (st == SP_BUILTIN_NONE) {
             bc_fail(b, SP_ERR_NAME, bc_line(b, pc), 0,
                     "methode '%s' inconnue pour ce type", bc_sym(b, sym));
@@ -369,16 +443,24 @@ static bool bc_send(Bc *b, size_t pc, uint32_t sym, uint32_t argc,
         /* Block#call : exécute le corps du bloc en bytecode */
         SpBlock *blk_v = recv.as.block;
         uint32_t body_pc;
+        uint32_t pcount = sp_bc_block_param_count(b->bc, blk_v->node);
+        uint32_t lcount = sp_bc_block_local_count(b->bc, blk_v->node);
         SpFrame *saved = b->frame;
         SpFrame *frame = NULL;
         SpValue v = sp_value_nil();
         bool ok;
 
+        if (argc != pcount) {
+            bc_fail(b, SP_ERR_ARITY, bc_line(b, pc), 0,
+                    "mauvaise arite pour Block#call : %u argument(s) "
+                    "attendu(s), %u fourni(s)", pcount, (unsigned)argc);
+            return false;
+        }
         /* le SpBlock porte le pc du corps (posé par OP_BLOCK_LIT) */
         body_pc = blk_v->node;
         if (!sp_frame_new(b->arena, saved,
                           saved != NULL ? saved->self : b->principal,
-                          argc + 1, &frame)) {
+                          pcount + lcount, &frame)) {
             bc_fail(b, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (frame bloc)");
             return false;
         }
@@ -854,10 +936,64 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
             pc += 6;
             break;
         case OP_ACTOR_SPAWN: case OP_ACTOR_SEND:
-        case OP_ACTOR_RECEIVE: case OP_ACTOR_DRAIN:
-            bc_fail(b, SP_ERR_UNSUPPORTED, bc_line(b, pc), 0,
-                    "feature Actor non supportée en bytecode (LIM-047)");
-            return false;
+        case OP_ACTOR_RECEIVE: case OP_ACTOR_DRAIN: {
+            /* CP-43 : délègue aux builtins acteur (comme l'AST) */
+            static const char *names[] = { "actor_spawn", "actor_send",
+                                           "actor_receive", "actor_drain" };
+            uint32_t which = op - OP_ACTOR_SPAWN;
+            SpValue out = sp_value_nil();
+            bool ok = false;
+            SpBuiltinStatus st;
+            SpValue sargs[2];
+            size_t sargc = 0;
+
+            if (op == OP_ACTOR_SPAWN) {
+                /* opérandes : deux symboles (classe, méthode) -> chaînes */
+                uint32_t cs = b->bc->code[pc + 1];
+                uint32_t ms = b->bc->code[pc + 2];
+                const char *cb, *mb;
+                size_t cl, ml;
+
+                if (!sp_intern_name(&b->prog->names, cs, &cb, &cl) ||
+                    !sp_intern_name(&b->prog->names, ms, &mb, &ml) ||
+                    !sp_string_from_bytes(b->arena, cb, cl, &sargs[0].as.string) ||
+                    !sp_string_from_bytes(b->arena, mb, ml, &sargs[1].as.string)) {
+                    bc_fail(b, SP_ERR_INTERNAL, 0, 0, "actor_spawn (bc)");
+                    return false;
+                }
+                sargs[0] = sp_value_string(sargs[0].as.string);
+                sargs[1] = sp_value_string(sargs[1].as.string);
+                sargc = 2;
+                pc += 3;
+            } else if (op == OP_ACTOR_SEND) {
+                if (!bc_pop(b, &sargs[0])) {
+                    return false;
+                }
+                sargc = 1;
+                pc += 2;
+            } else {
+                pc += 1;
+            }
+            st = sp_builtin_dispatch(b->arena, b->diag, names[which],
+                                     strlen(names[which]), false,
+                                     sp_value_nil(), sargs, sargc,
+                                     bc_line(b, pc), 0, &out, &ok,
+                                     b->actors, b->current_actor, NULL,
+                                     SP_NODE_INVALID);
+            if (st != SP_BUILTIN_DONE || !ok) {
+                return false;
+            }
+            if (op != OP_ACTOR_RECEIVE && op != OP_ACTOR_DRAIN) {
+                if (!bc_push(b, out)) {
+                    return false;
+                }
+            } else if (op == OP_ACTOR_RECEIVE) {
+                if (!bc_push(b, out)) {
+                    return false;
+                }
+            }
+            break;
+        }
         default:
             bc_fail(b, SP_ERR_INTERNAL, bc_line(b, pc), 0,
                     "opcode inconnu %u", op);
@@ -866,8 +1002,9 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
     }
 }
 
-bool sp_bc_run(SpArena *arena, SpDiag *diag, SpBytecode *bc,
-               SpProgram *prog, const SpEvalLimits *limits)
+bool sp_bc_run_ex(SpArena *arena, SpDiag *diag, SpBytecode *bc,
+                  SpProgram *prog, const SpEvalLimits *limits,
+                  SpActorSystem *actors)
 {
     Bc b;
     SpEvalLimits def;
@@ -888,6 +1025,8 @@ bool sp_bc_run(SpArena *arena, SpDiag *diag, SpBytecode *bc,
     b.bc = bc;
     b.prog = prog;
     b.limits = *limits;
+    b.actors = actors; /* CP-43 */
+    sp_bc_attach(bc, prog);
 
     b.klasses = sp_arena_alloc(arena,
                                prog->class_count * sizeof(SpClass *));
@@ -918,5 +1057,150 @@ bool sp_bc_run(SpArena *arena, SpDiag *diag, SpBytecode *bc,
     b.frame = root;
 
     ok = bc_exec(&b, 0, false, NULL);
+    return ok;
+}
+
+bool sp_bc_run(SpArena *arena, SpDiag *diag, SpBytecode *bc,
+               SpProgram *prog, const SpEvalLimits *limits)
+{
+    return sp_bc_run_ex(arena, diag, bc, prog, limits, NULL);
+}
+
+/* CP-43 : retrouve l'index de classe par nom. */
+static int32_t bc_class_by_name(const SpProgram *prog, const char *name)
+{
+    size_t i;
+
+    for (i = 0; i < prog->class_count; i++) {
+        const char *b;
+        size_t l;
+
+        if (sp_intern_name(&prog->names, prog->classes[i].name, &b, &l) &&
+            l == strlen(name) && memcmp(b, name, l) == 0) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+/* CP-43 : exécute la méthode d'instance d'un acteur en bytecode. */
+bool sp_bc_run_actor(SpArena *arena, SpDiag *diag, const SpBytecode *bc,
+                     const SpProgram *prog, const SpEvalLimits *limits,
+                     const char *class_name, const char *method_name,
+                     SpActorSystem *sys, SpActor *actor)
+{
+    Bc b;
+    int32_t ci, def_class = -1;
+    uint32_t m_sym;
+    int32_t mi;
+    SpClass *klass;
+    SpObject *obj;
+    SpValue out = sp_value_nil();
+    bool ok;
+
+    ci = bc_class_by_name(prog, class_name);
+    if (ci < 0 || !sp_intern((SpIntern *)&prog->names, arena, method_name,
+                             strlen(method_name), &m_sym)) {
+        sp_diag_set(diag, SP_ERR_NAME, 0, 0, "acteur: classe/méthode inconnue");
+        return false;
+    }
+    mi = sp_resolve_find_method(prog, ci, m_sym, &def_class);
+    if (mi < 0) {
+        sp_diag_set(diag, SP_ERR_NAME, 0, 0, "acteur: méthode inconnue");
+        return false;
+    }
+    memset(&b, 0, sizeof(b));
+    b.arena = arena;
+    b.diag = diag;
+    b.bc = (SpBytecode *)bc;
+    b.prog = (SpProgram *)prog;
+    b.limits = *limits;
+    b.actors = sys;
+    b.current_actor = actor;
+    /* la classe runtime est créée par le programme principal ; on la
+     * retrouve via le nom dans une table reconstruite à la volée */
+    klass = sp_class_new(arena, prog->classes[ci].name, NULL);
+    if (klass == NULL) {
+        sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (acteur)");
+        return false;
+    }
+    b.klasses = sp_arena_alloc(arena, prog->class_count * sizeof(SpClass *));
+    if (b.klasses == NULL) {
+        sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (acteur)");
+        return false;
+    }
+    {
+        size_t k;
+
+        for (k = 0; k < prog->class_count; k++) {
+            b.klasses[k] = sp_class_new(arena, prog->classes[k].name, NULL);
+        }
+    }
+    b.klasses[ci] = klass;
+    obj = sp_object_new(arena, klass);
+    if (obj == NULL) {
+        sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (acteur)");
+        return false;
+    }
+    b.principal = obj;
+    ok = bc_call_method(&b, (size_t)mi, obj, NULL, 0, &out, 0);
+    return ok;
+}
+
+/* CP-43 : exécute un bloc (acteur-bloc) en bytecode ; message = param. */
+bool sp_bc_run_block(SpArena *arena, SpDiag *diag, const SpBytecode *bc,
+                     const SpProgram *prog, const SpEvalLimits *limits,
+                     uint32_t block_pc, SpValue message,
+                     SpActorSystem *sys, SpActor *actor)
+{
+    Bc b;
+    SpFrame *frame = NULL;
+    SpValue out = sp_value_nil();
+    bool ok;
+
+    memset(&b, 0, sizeof(b));
+    b.arena = arena;
+    b.diag = diag;
+    b.bc = (SpBytecode *)bc;
+    b.prog = (SpProgram *)prog;
+    b.limits = *limits;
+    b.actors = sys;
+    b.current_actor = actor;
+    b.principal = sp_object_new(arena, sp_class_new(arena, 0, NULL));
+    if (b.principal == NULL) {
+        sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (bloc)");
+        return false;
+    }
+    {
+        uint32_t pcount = sp_bc_block_param_count(bc, block_pc);
+        uint32_t lcount = sp_bc_block_local_count(bc, block_pc);
+
+        if (!sp_frame_new(arena, NULL, b.principal, pcount + lcount,
+                          &frame)) {
+            sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                        "arene (frame bloc)");
+            return false;
+        }
+        if (pcount == 1) {
+            if (!sp_frame_set(frame, 0, message)) {
+                return false;
+            }
+        } else if (pcount >= 2) {
+            /* |x, i| : message = [élément, index] */
+            SpValue e, idx;
+
+            if (message.tag != SP_VAL_ARRAY ||
+                sp_array_get(message.as.array, 0, &e) != SP_INDEX_OK ||
+                sp_array_get(message.as.array, 1, &idx) != SP_INDEX_OK ||
+                !sp_frame_set(frame, 0, e) ||
+                !sp_frame_set(frame, 1, idx)) {
+                sp_diag_set(diag, SP_ERR_INTERNAL, 0, 0,
+                            "message de bloc illisible");
+                return false;
+            }
+        }
+    }
+    b.frame = frame;
+    ok = bc_exec(&b, block_pc, true, &out);
     return ok;
 }

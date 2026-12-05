@@ -8,7 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "actor.h"
 #include "bcfile.h"
+#include "scheduler.h"
 #include "bcvm.h"
 #include "config.h"
 #include "embed.h"
@@ -356,14 +358,42 @@ static int cmd_run_bc(const char *path)
     lim.max_steps = opts.max_steps;
     lim.max_call_depth = opts.max_call_depth;
     lim.contracts_disabled = true;
-    ok = sp_bc_run(&vm.arena, &vm.diag, &bc, &prog, &lim);
-    if (!ok) {
-        SpErrorCode code = vm.diag.code;
+    {
+        SpActorSystem actor_sys;
 
-        (void)fflush(stdout);
-        sp_diag_print(stderr, path, &vm.diag);
-        sp_vm_destroy(&vm);
-        return sp_exit_code(code);
+        if (!sp_actor_system_init(&actor_sys, &vm)) {
+            sp_vm_destroy(&vm);
+            return sp_exit_code(SP_ERR_INTERNAL);
+        }
+        vm.actor_sys = &actor_sys;
+        ok = sp_bc_run_ex(&vm.arena, &vm.diag, &bc, &prog, &lim,
+                          &actor_sys); /* CP-43 : acteurs en bytecode */
+        if (!ok) {
+            SpErrorCode code = vm.diag.code;
+
+            (void)fflush(stdout);
+            sp_diag_print(stderr, path, &vm.diag);
+            sp_actor_system_destroy(&actor_sys);
+            sp_vm_destroy(&vm);
+            return sp_exit_code(code);
+        }
+        if (sp_registry_count(&actor_sys.reg) > 0) {
+            SpSchedStatus sched = sp_scheduler_run(&actor_sys, sp_actor_step);
+
+            (void)fflush(stdout);
+            if (sched == SP_SCHED_CRASH) {
+                sp_diag_print(stderr, path, &actor_sys.first_crash_diag);
+                sp_actor_system_destroy(&actor_sys);
+                sp_vm_destroy(&vm);
+                return sp_exit_code(actor_sys.first_crash);
+            }
+            if (sched == SP_SCHED_LIMIT) {
+                sp_actor_system_destroy(&actor_sys);
+                sp_vm_destroy(&vm);
+                return sp_exit_code(SP_ERR_LIMIT);
+            }
+        }
+        sp_actor_system_destroy(&actor_sys);
     }
     if (fflush(stdout) != 0) {
         sp_vm_destroy(&vm);

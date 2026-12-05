@@ -3,6 +3,7 @@
 
 #include <string.h>
 
+#include "bcvm.h"
 #include "eval.h"
 
 bool sp_actor_system_init(SpActorSystem *sys, SpVm *supervisor)
@@ -171,6 +172,24 @@ bool sp_actor_step(SpActorSystem *sys, SpActor *actor, SpValue message)
     (void)message; /* le message dépilé est le simple déclencheur */
     if (sys == NULL || actor == NULL || actor->state != SP_ACTOR_RUNNING) {
         return false;
+    }
+    /* CP-43 : contexte bytecode attaché -> exécute le bytecode partagé
+     * au lieu de re-parser la source dans la VM de l'acteur. */
+    if (sp_bc_attached()) {
+        limits.max_steps = actor->vm.opts.max_steps;
+        limits.max_call_depth = actor->vm.opts.max_call_depth;
+        limits.contracts_disabled =
+            actor->vm.opts.contracts == SP_CONTRACTS_OFF;
+        if (actor->block_node != SP_NODE_INVALID) {
+            return sp_bc_run_block(&actor->vm.arena, &actor->vm.diag,
+                                   sp_bc_current(), sp_bc_prog_current(),
+                                   &limits, actor->block_node, message,
+                                   sys, actor);
+        }
+        return sp_bc_run_actor(&actor->vm.arena, &actor->vm.diag,
+                               sp_bc_current(), sp_bc_prog_current(),
+                               &limits, actor->class_name,
+                               actor->method_name, sys, actor);
     }
     if (!actor->prepared) {
         if (!sp_vm_read_file(&actor->vm, actor->vm.source_path)) {

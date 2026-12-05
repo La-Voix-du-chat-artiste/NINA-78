@@ -73,6 +73,10 @@ typedef struct SpBytecode {
     size_t dbg_len, dbg_cap;
     uint32_t *method_pc;   /* par méthode de prog->methods : pc du corps */
     size_t method_pc_count;
+    uint32_t *block_pcs;   /* CP-43 : pc des corps de blocs */
+    uint32_t *block_params;/* CP-43 : paramètres de chaque bloc */
+    uint32_t *block_locals;/* CP-43 : locales de chaque bloc */
+    size_t block_count, block_cap;
 } SpBytecode;
 
 /* Traduit le programme résolu en bytecode. false -> diagnostic. */

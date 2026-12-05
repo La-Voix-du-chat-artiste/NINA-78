@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "actor.h"
+#include "bcvm.h"
 #include "config.h"
 #include "object.h"
 #include "scheduler.h"
@@ -356,18 +357,24 @@ static bool fn_each(SpBuiltinCtx *x)
                     "Array#each avec bloc exige la feature Actor");
         return false;
     }
-    if (x->block == SP_NODE_INVALID || x->ast == NULL) {
+    if (x->block == SP_NODE_INVALID) {
         sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
                     "Array#each exige un bloc : a.each { |x| ... }");
         return false;
     }
-    bn = sp_ast_get((SpAst *)x->ast, x->block);
-    if (bn == NULL || bn->kind != SP_NODE_BLOCK_LIT) {
-        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
-                    "bloc attache illisible (interne)");
-        return false;
+    if (x->ast == NULL) {
+        /* CP-43 : mode bytecode — x->block est le pc du corps, le
+         * nombre de paramètres vient de la table du bytecode */
+        param_count = sp_bc_block_param_count(sp_bc_current(), x->block);
+    } else {
+        bn = sp_ast_get((SpAst *)x->ast, x->block);
+        if (bn == NULL || bn->kind != SP_NODE_BLOCK_LIT) {
+            sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                        "bloc attache illisible (interne)");
+            return false;
+        }
+        param_count = bn->op;
     }
-    param_count = bn->op;
     if (param_count > 2) {
         sp_diag_set(x->diag, SP_ERR_ARITY, x->line, x->col,
                     "bloc de each : 0, 1 ou 2 parametres max, %zu "
