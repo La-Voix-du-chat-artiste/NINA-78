@@ -521,3 +521,16 @@ bytecode ; la voie rapide reste Spinel AOT (0,05 ms). Voir LIM-045.
 - Golden bytecode rejouée sur tests/golden + tests/actor + tests/blocks
   : TOUT OK. 100k acteurs en bytecode : 78 ms (vs 2 255 ms interprété).
 - LIM-047 réduit : seuls les contrats DbC restent hors bytecode.
+
+## CP-44 — REGAL en bytecode (.nbc) vs puma, même session
+
+ab sur :8080, même corps, 0 échec des deux côtés (`tests/run_regal_bc_bench.sh`) :
+
+| Serveur | ab -c 1 | ab -c 10 |
+|---|---:|---:|
+| REGAL bytecode (.nbc, `NINA-78 run`) | 11 586 req/s | 27 368 req/s |
+| REGAL compilé C (interpréteur embarqué) | 6 546 req/s | 10 025 req/s |
+| puma 8.1.4 | 8 665 req/s | 6 977 req/s |
+
+Le bytecode bat le binaire C embarqué (~1,8x) et puma (~1,3x à -c1,
+~3,9x à -c10) sur ce run.

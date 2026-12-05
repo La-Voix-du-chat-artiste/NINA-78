@@ -472,3 +472,9 @@ dédiée (`src/codegen.c`, `src/bcvm.c`, `src/bcfile.c`). Golden suite
 rejouée en bytecode : `sh tests/run_golden_bc.sh`. Boucle 100k : 5 ms en
 bytecode vs 8 ms interprété. Acteurs/contrats non supportés en bytecode
 (LIM-047).
+
+### CP-44 — REGAL en bytecode vs puma (même session, ab sur :8080)
+
+REGAL bytecode (.nbc) **11 586 req/s (-c1) / 27 368 (-c10)**, 0 échec ;
+REGAL compilé C 6 546 / 10 025 ; puma 8.1.4 8 665 / 6 977.
+`sh tests/run_regal_bc_bench.sh`.
