@@ -811,3 +811,10 @@ Le même IR sert de base à un vrai backend natif (LLVM, ou bytecode
 RISC-V/ARM pour embarqué — traduction mécanique pile -> registres).
 Solution simple recommandée : bytecode stack-machine d'abord, natif
 ensuite par simple changement de backend. Voir `docs/bytecode.md`.
+
+## 22bis — le bytecode stack-machine est en place (CP-37…41)
+
+Implémenté : codegen AST -> bytecode plat, VM pile dédiée, .nbc
+sérialisé, `compile --bytecode` / `run`. La golden suite passe en mode
+bytecode ; la boucle 100k passe de 8 ms (interprété) à 5 ms (bytecode),
+.bc 1,2 Ko. Hors périmètre (LIM-047) : acteurs et contrats en bytecode.

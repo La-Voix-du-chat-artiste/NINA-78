@@ -498,3 +498,16 @@ bytecode ; la voie rapide reste Spinel AOT (0,05 ms). Voir LIM-045.
   natif (LLVM) / RISC-V / ARM par backend interchangeable.
 - Aucune modification de code : discovery seule. LIM-044/045 restent
   valides en attendant l'implémentation.
+
+## CP-37…CP-41 — bytecode stack-machine fonctionnel (BYTECODE_CODING_PLAN.md)
+
+- `src/codegen.c` : AST résolu -> SpBytecode (code plat u32, sauts signés,
+  pool chaînes, method_pc, table debug). `src/bcvm.c` : VM pile (frames,
+  dispatch méthodes/builtin réutilisés). `src/bcfile.c` : .nbc (NBC1).
+- CLI : `--bytecode` (run en mémoire), `compile --bytecode app.rb -o
+  app.nbc`, `run app.nbc`.
+- Tests : `tests/run_golden_bc.sh` (17 fixtures golden rejouées en
+  bytecode : TOUT OK), `tests/run_bytecode.sh` (run .nbc == interprète).
+- Perf : boucle 100k — interprété 8 ms, bytecode 5 ms ; .nbc = 1,2 Ko.
+- LIM-047 : en bytecode, opcodes acteurs et contrats -> SP_ERR_UNSUPPORTED.
+- make test / test-asan / check-alloc : OK.

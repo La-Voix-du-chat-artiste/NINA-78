@@ -9,11 +9,20 @@
 #include <stdio.h>
 
 #include "actor.h"
+#include "bcvm.h"
+#include "codegen.h"
 #include "embed.h"
 #include "scheduler.h"
 
 int sp_run_source(const char *source, const char *name,
                   const SpVmOptions *opts, bool dump_ast)
+{
+    return sp_run_source_mode(source, name, opts, dump_ast, false);
+}
+
+int sp_run_source_mode(const char *source, const char *name,
+                       const SpVmOptions *opts, bool dump_ast,
+                       bool bytecode)
 {
     SpVm vm;
     SpProgram prog_table;
@@ -60,6 +69,45 @@ int sp_run_source(const char *source, const char *name,
     }
     if (dump_ast) {
         sp_ast_dump(&ast, stdout, SP_MAX_NODES);
+        sp_actor_system_destroy(&actor_sys);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(SP_ERR_NONE);
+    }
+    if (bytecode) {
+        /* CP-38/39 : codegen + VM bytecode (hors acteurs, LIM-047) */
+        SpBytecode bc;
+        SpEvalLimits lim;
+        bool ok;
+
+        if (!sp_codegen_emit(&vm.arena, &vm.diag, &ast, program,
+                             &prog_table, &bc)) {
+            code = vm.diag.code;
+            (void)fflush(stdout);
+            sp_diag_print(stderr, name, &vm.diag);
+            sp_actor_system_destroy(&actor_sys);
+            sp_vm_destroy(&vm);
+            return sp_exit_code(code);
+        }
+        lim.max_steps = opts->max_steps;
+        lim.max_call_depth = opts->max_call_depth;
+        lim.contracts_disabled = opts->contracts == SP_CONTRACTS_OFF;
+        ok = sp_bc_run(&vm.arena, &vm.diag, &bc, &prog_table, &lim);
+        if (!ok) {
+            code = vm.diag.code;
+            (void)fflush(stdout);
+            sp_diag_print(stderr, name, &vm.diag);
+            sp_actor_system_destroy(&actor_sys);
+            sp_vm_destroy(&vm);
+            return sp_exit_code(code);
+        }
+        if (fflush(stdout) != 0) {
+            sp_vm_set_error(&vm, SP_ERR_IO, 0, 0,
+                            "erreur d'ecriture sur la sortie du programme");
+            sp_diag_print(stderr, name, &vm.diag);
+            sp_actor_system_destroy(&actor_sys);
+            sp_vm_destroy(&vm);
+            return sp_exit_code(SP_ERR_IO);
+        }
         sp_actor_system_destroy(&actor_sys);
         sp_vm_destroy(&vm);
         return sp_exit_code(SP_ERR_NONE);

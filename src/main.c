@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bcfile.h"
+#include "bcvm.h"
 #include "config.h"
 #include "embed.h"
 #include "vm.h"
@@ -47,7 +49,7 @@ static void usage_error(const char *what, const char *arg)
  *   2  -> erreur d'usage, message deja emis : sortie processus 2
  */
 static int parse_args(int argc, char **argv, SpVmOptions *opts,
-                      const char **path)
+                      const char **path, bool *bytecode)
 {
     int i;
 
@@ -57,6 +59,7 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
     opts->max_steps = SP_DEFAULT_MAX_STEPS;
     opts->dump_ast = false;
     *path = NULL;
+    *bytecode = false;
 
     for (i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -68,6 +71,8 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
             return 1;
         } else if (strcmp(arg, "--dump-ast") == 0) {
             opts->dump_ast = true;
+        } else if (strcmp(arg, "--bytecode") == 0) {
+            *bytecode = true; /* CP-38 : exécution via la VM bytecode */
         } else if (strcmp(arg, "--contracts=all") == 0) {
             opts->contracts = SP_CONTRACTS_ALL;
         } else if (strcmp(arg, "--contracts=off") == 0) {
@@ -287,14 +292,15 @@ static int cmd_compile(const char *src_path, const char *out_path)
     return 0;
 }
 
-/* `compile <script.rb> -o <exec>` : analyse dédiée. */
+/* `compile [--bytecode] <script.rb> -o <sortie>` : analyse dédiée. */
 static int parse_compile_args(int argc, char **argv, const char **src,
-                              const char **out)
+                              const char **out, bool *bytecode)
 {
     int i;
 
     *src = NULL;
     *out = NULL;
+    *bytecode = false;
     for (i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0) {
             if (i + 1 >= argc) {
@@ -302,6 +308,8 @@ static int parse_compile_args(int argc, char **argv, const char **src,
                 return 2;
             }
             *out = argv[++i];
+        } else if (strcmp(argv[i], "--bytecode") == 0) {
+            *bytecode = true;
         } else if (*src == NULL) {
             *src = argv[i];
         } else {
@@ -310,10 +318,117 @@ static int parse_compile_args(int argc, char **argv, const char **src,
         }
     }
     if (*src == NULL || *out == NULL) {
-        usage_error("usage : compile <script.rb> -o <executable>", NULL);
+        usage_error("usage : compile [--bytecode] <script.rb> -o <sortie>",
+                    NULL);
         return 2;
     }
     return 0;
+}
+
+/* CP-40 : `NINA-78 run <app.nbc>` — charge le bytecode et l'exécute
+ * via la VM bytecode (sans parser). */
+static int cmd_run_bc(const char *path)
+{
+    SpVm vm;
+    SpVmOptions opts;
+    SpBytecode bc;
+    SpProgram prog;
+    SpEvalLimits lim;
+    bool ok;
+
+    opts.contracts = SP_CONTRACTS_OFF;
+    opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;
+    opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
+    opts.max_steps = SP_DEFAULT_MAX_STEPS;
+    opts.dump_ast = false;
+    if (!sp_vm_init(&vm, &opts, path)) {
+        fprintf(stderr, "%s: SP_ERR_INTERNAL: initialisation VM impossible\n",
+                g_progname);
+        return sp_exit_code(SP_ERR_INTERNAL);
+    }
+    if (!sp_bc_load(&vm.arena, path, &bc, &prog, &vm.diag)) {
+        SpErrorCode code = vm.diag.code;
+
+        sp_diag_print(stderr, path, &vm.diag);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(code);
+    }
+    lim.max_steps = opts.max_steps;
+    lim.max_call_depth = opts.max_call_depth;
+    lim.contracts_disabled = true;
+    ok = sp_bc_run(&vm.arena, &vm.diag, &bc, &prog, &lim);
+    if (!ok) {
+        SpErrorCode code = vm.diag.code;
+
+        (void)fflush(stdout);
+        sp_diag_print(stderr, path, &vm.diag);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(code);
+    }
+    if (fflush(stdout) != 0) {
+        sp_vm_destroy(&vm);
+        return sp_exit_code(SP_ERR_IO);
+    }
+    sp_vm_destroy(&vm);
+    return sp_exit_code(SP_ERR_NONE);
+}
+
+/* CP-40 : compile --bytecode -> .nbc (codegen + sérialisation). */
+static int cmd_compile_bc(const char *src_path, const char *out_path)
+{
+    SpVm vm;
+    SpVmOptions opts;
+    SpAst ast;
+    SpProgram prog;
+    SpNodeId program = SP_NODE_INVALID;
+    SpBytecode bc;
+    char *source;
+    size_t len = 0;
+    int rc;
+
+    opts.contracts = SP_CONTRACTS_ALL;
+    opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;
+    opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
+    opts.max_steps = SP_DEFAULT_MAX_STEPS;
+    opts.dump_ast = false;
+    source = read_whole_file(src_path, &len);
+    if (source == NULL) {
+        usage_error("fichier introuvable ou illisible", src_path);
+        return 2;
+    }
+    if (!sp_vm_init(&vm, &opts, src_path)) {
+        free(source);
+        return sp_exit_code(SP_ERR_INTERNAL);
+    }
+    if (!sp_vm_read_source(&vm, source) ||
+        !sp_ast_init(&ast, &vm.arena) ||
+        !sp_vm_parse(&vm, &ast, &program) ||
+        !sp_vm_resolve(&vm, &ast, program, &prog)) {
+        SpErrorCode code = vm.diag.code;
+
+        sp_diag_print(stderr, src_path, &vm.diag);
+        sp_vm_destroy(&vm);
+        free(source);
+        return sp_exit_code(code);
+    }
+    free(source);
+    if (!sp_codegen_emit(&vm.arena, &vm.diag, &ast, program, &prog, &bc)) {
+        SpErrorCode code = vm.diag.code;
+
+        sp_diag_print(stderr, src_path, &vm.diag);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(code);
+    }
+    if (!sp_bc_save(out_path, &bc, &prog, &vm.diag)) {
+        SpErrorCode code = vm.diag.code;
+
+        sp_diag_print(stderr, out_path, &vm.diag);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(code);
+    }
+    sp_vm_destroy(&vm);
+    rc = sp_exit_code(SP_ERR_NONE);
+    return rc;
 }
 
 int main(int argc, char **argv)
@@ -322,6 +437,7 @@ int main(int argc, char **argv)
     const char *path = NULL;
     char *source;
     size_t len = 0;
+    bool bytecode = false;
     int parsed;
     int rc;
 
@@ -329,19 +445,31 @@ int main(int argc, char **argv)
         g_progname = argv[0];
     }
 
-    /* CP-32 : sous-commande compile. */
+    /* CP-32/40 : sous-commandes compile / run. */
     if (argc > 1 && strcmp(argv[1], "compile") == 0) {
         const char *src = NULL;
         const char *out = NULL;
+        bool bc_mode = false;
 
-        parsed = parse_compile_args(argc - 2, argv + 2, &src, &out);
+        parsed = parse_compile_args(argc - 2, argv + 2, &src, &out,
+                                    &bc_mode);
         if (parsed != 0) {
             return parsed;
         }
+        if (bc_mode) {
+            return cmd_compile_bc(src, out);
+        }
         return cmd_compile(src, out);
     }
+    if (argc > 1 && strcmp(argv[1], "run") == 0) {
+        if (argc != 3) {
+            usage_error("usage : run <app.nbc>", NULL);
+            return 2;
+        }
+        return cmd_run_bc(argv[2]);
+    }
 
-    parsed = parse_args(argc, argv, &opts, &path);
+    parsed = parse_args(argc, argv, &opts, &path, &bytecode);
     if (parsed != 0) {
         return parsed == 1 ? 0 : 2;
     }
@@ -354,7 +482,7 @@ int main(int argc, char **argv)
                 g_progname, path);
         return 2;
     }
-    rc = sp_run_source(source, path, &opts, opts.dump_ast);
+    rc = sp_run_source_mode(source, path, &opts, opts.dump_ast, bytecode);
     free(source);
     return rc;
 }

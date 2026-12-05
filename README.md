@@ -463,3 +463,12 @@ NINA-78 boucle 11 ms / 8,6 MiB ; 100k acteurs 2 911 ms / 36,9 MiB ;
 compilé identique (148 Ko) ; CRuby 3.0.0 3,6 ms / 32,0 MiB ; CRuby
 3.3.14 3,8 ms / 16,3 MiB (yjit 2,6 ms each) ; Spinel AOT 0,05 ms /
 2,8 MiB / 285 Ko. Détails : `DEVLOG.md` CP-33.
+
+## Bytecode stack-machine (CP-37…CP-41)
+
+`NINA-78 compile --bytecode app.rb -o app.nbc` puis `NINA-78 run app.nbc`
+(ou `NINA-78 --bytecode app.rb`) : codegen AST -> bytecode plat + VM pile
+dédiée (`src/codegen.c`, `src/bcvm.c`, `src/bcfile.c`). Golden suite
+rejouée en bytecode : `sh tests/run_golden_bc.sh`. Boucle 100k : 5 ms en
+bytecode vs 8 ms interprété. Acteurs/contrats non supportés en bytecode
+(LIM-047).

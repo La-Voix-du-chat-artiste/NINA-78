@@ -14,4 +14,10 @@
 int sp_run_source(const char *source, const char *name,
                   const SpVmOptions *opts, bool dump_ast);
 
+/* CP-37/38 : idem, mais exécute via le bytecode (codegen + bcvm)
+ * quand `bytecode` est true. */
+int sp_run_source_mode(const char *source, const char *name,
+                       const SpVmOptions *opts, bool dump_ast,
+                       bool bytecode);
+
 #endif
