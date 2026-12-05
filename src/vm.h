@@ -31,9 +31,16 @@ typedef struct SpVmOptions {
     bool dump_ast;
 } SpVmOptions;
 
+/* CP-20 — feature Actor : contexte acteur attaché à la VM (défini dans
+ * actor.h ; déclarations anticipées pour éviter un include circulaire). */
+typedef struct SpActorSystem SpActorSystem;
+typedef struct SpActor SpActor;
+
 typedef struct SpVm {
     SpVmOptions opts;
     SpArena arena;          /* propriétaire unique de la mémoire */
+    SpActorSystem *actor_sys; /* superviseur (NULL si feature inactive) */
+    SpActor *current_actor;   /* acteur en cours d'exécution (NULL = main) */
     const char *source_path;
     char *source;           /* alloué dans l'arène par sp_vm_read_file ;
                              * terminé par '\0' (commodité) mais la

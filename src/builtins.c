@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "actor.h"
 #include "config.h"
 #include "object.h"
 
@@ -22,6 +23,8 @@ typedef struct SpBuiltinCtx {
     uint32_t line;
     uint32_t col;
     SpValue *out;
+    SpActorSystem *actors;  /* CP-20 : superviseur (NULL = hors feature) */
+    SpActor *current_actor; /* CP-20 : acteur courant (NULL = main) */
 } SpBuiltinCtx;
 
 typedef enum {
@@ -218,6 +221,119 @@ static bool fn_array_pop(SpBuiltinCtx *x)
 }
 
 /* ---------------------------------------------------------------- */
+/* Builtins Actor (CP-20, docs/grammar.md §8)                        */
+/* ---------------------------------------------------------------- */
+
+/* actor_spawn("NomClasse", "methode") -> handle (entier). */
+static bool fn_actor_spawn(SpBuiltinCtx *x)
+{
+    SpString *cls = NULL;
+    SpString *mth = NULL;
+    SpActor *a;
+    SpVm *sup;
+    char cls_buf[SP_ACTOR_NAME_MAX];
+    char mth_buf[SP_ACTOR_NAME_MAX];
+
+    if (x->actors == NULL || x->actors->supervisor_vm == NULL) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "actor_spawn hors feature Actor");
+        return false;
+    }
+    if (!sp_value_as_string(x->args[0], &cls) ||
+        !sp_value_as_string(x->args[1], &mth) || cls == NULL ||
+        mth == NULL || cls->len >= sizeof(cls_buf) ||
+        mth->len >= sizeof(mth_buf)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "actor_spawn attend deux chaines (classe, methode)");
+        return false;
+    }
+    memcpy(cls_buf, cls->bytes, cls->len);
+    cls_buf[cls->len] = '\0';
+    memcpy(mth_buf, mth->bytes, mth->len);
+    mth_buf[mth->len] = '\0';
+    sup = x->actors->supervisor_vm;
+    a = sp_actor_spawn(x->actors, &sup->opts, sup->source_path, cls_buf,
+                       mth_buf);
+    if (a == NULL) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "nombre max d'acteurs atteint (max %zu)",
+                    SP_ACTOR_MAX);
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)a->id);
+    return true;
+}
+
+/* actor_send(h, value) -> nil : deep-copy de value dans la mailbox de
+ * l'acteur h (jamais de pointeur partagé entre arènes). */
+static bool fn_actor_send(SpBuiltinCtx *x)
+{
+    int64_t h = 0;
+    SpActor *target;
+    SpValue copy;
+    SpCopyStatus st;
+
+    if (x->actors == NULL) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "actor_send hors feature Actor");
+        return false;
+    }
+    if (!sp_value_as_int(x->args[0], &h) || h <= 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "actor_send attend un handle d'acteur (entier > 0)");
+        return false;
+    }
+    target = sp_registry_get(&x->actors->reg, (SpActorId)h);
+    if (target == NULL || target->state != SP_ACTOR_RUNNING) {
+        sp_diag_set(x->diag, SP_ERR_ACTOR_DEAD, x->line, x->col,
+                    "acteur %lld termine ou inconnu", (long long)h);
+        return false;
+    }
+    st = sp_value_deep_copy(&target->vm.arena, x->args[1], 0, &copy);
+    if (st == SP_COPY_OOM) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene de l'acteur epuise (copie du message)");
+        return false;
+    }
+    if (st == SP_COPY_DEPTH) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "profondeur max de copie de message atteinte (%zu)",
+                    SP_COPY_DEPTH_MAX);
+        return false;
+    }
+    if (st != SP_COPY_OK) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "les objets/classes ne passent pas entre acteurs "
+                    "(deep-copy uniquement)");
+        return false;
+    }
+    if (!sp_mailbox_push(&target->mailbox, copy)) {
+        sp_diag_set(x->diag, SP_ERR_MAILBOX_FULL, x->line, x->col,
+                    "mailbox de l'acteur %lld pleine (max %zu)",
+                    (long long)h, SP_MAILBOX_CAP);
+        return false;
+    }
+    *x->out = sp_value_nil();
+    return true;
+}
+
+/* actor_receive() -> message : dépile la mailbox de l'acteur courant. */
+static bool fn_actor_receive(SpBuiltinCtx *x)
+{
+    if (x->current_actor == NULL) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "actor_receive uniquement dans un acteur");
+        return false;
+    }
+    if (!sp_mailbox_pop(&x->current_actor->mailbox, x->out)) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "mailbox de l'acteur vide (receive bloquant)");
+        return false;
+    }
+    return true;
+}
+
+/* ---------------------------------------------------------------- */
 /* Table unique                                                      */
 /* ---------------------------------------------------------------- */
 
@@ -225,6 +341,11 @@ static const SpBuiltinInfo k_builtins[] = {
     /* sans récepteur (CP-08) */
     { "puts",  4, SP_RECV_NONE,   0, SIZE_MAX, fn_puts,  NULL },
     { "print", 5, SP_RECV_NONE,   0, SIZE_MAX, fn_print, NULL },
+
+    /* Actor (CP-20, docs/grammar.md §8) */
+    { "actor_spawn",   11, SP_RECV_NONE, 2, 2, fn_actor_spawn,   NULL },
+    { "actor_send",    10, SP_RECV_NONE, 2, 2, fn_actor_send,    NULL },
+    { "actor_receive", 13, SP_RECV_NONE, 0, 0, fn_actor_receive, NULL },
 
     /* String (CP-10) */
     { "length", 6, SP_RECV_STRING, 0, 0, fn_length, NULL },
@@ -283,7 +404,9 @@ SpBuiltinStatus sp_builtin_dispatch(SpArena *a, SpDiag *diag,
                                     bool has_recv, SpValue recv,
                                     const SpValue *args, size_t argc,
                                     uint32_t line, uint32_t col,
-                                    SpValue *out, bool *ok)
+                                    SpValue *out, bool *ok,
+                                    SpActorSystem *actors,
+                                    SpActor *current_actor)
 {
     const SpBuiltinInfo *b;
     SpBuiltinCtx x;
@@ -334,6 +457,8 @@ SpBuiltinStatus sp_builtin_dispatch(SpArena *a, SpDiag *diag,
     x.line = line;
     x.col = col;
     x.out = out;
+    x.actors = actors;           /* CP-20 */
+    x.current_actor = current_actor;
     *ok = b->fn(&x);
     return SP_BUILTIN_DONE;
 }

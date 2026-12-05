@@ -653,7 +653,10 @@ static bool check_contract_clause(SpResolver *r, SpNodeId clause,
  * contre cette seule liste. */
 static bool is_builtin_name(const SpAstNode *n)
 {
-    static const char *const k_builtins[] = { "puts", "print" };
+    static const char *const k_builtins[] = { "puts", "print",
+                                               /* CP-20 : feature Actor */
+                                               "actor_spawn", "actor_send",
+                                               "actor_receive" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {

@@ -1,4 +1,4 @@
-# Makefile — Spinelite
+# Makefile — NINA-78
 # Cibles : all, test, test-asan, fuzz, clean.
 # `make test` ne dépend ni de Python ni de CRuby.
 
@@ -10,12 +10,13 @@ WARN      := -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror \
 SANFLAGS  := -fsanitize=address,undefined -fno-omit-frame-pointer
 
 BUILD     ?= build
-LIB       := $(BUILD)/libspinelite.a
-BIN       := $(BUILD)/spinelite
+LIB       := $(BUILD)/libNINA-78.a
+BIN       := $(BUILD)/NINA-78
 
 LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
              src/ast.c src/parser.c src/resolve.c src/value.c src/object.c \
-             src/env.c src/builtins.c src/contract.c src/eval.c
+             src/env.c src/builtins.c src/contract.c src/eval.c \
+             src/mailbox.c src/actor.c src/scheduler.c
 MAIN_SRC  := src/main.c
 LIB_OBJ   := $(LIB_SRC:src/%.c=$(BUILD)/%.o)
 MAIN_OBJ  := $(BUILD)/main.o
@@ -31,12 +32,15 @@ UTESTS    := $(BUILD)/vm_test $(BUILD)/checked_test $(BUILD)/arena_test \
              $(BUILD)/diag_test $(BUILD)/value_test $(BUILD)/object_test \
              $(BUILD)/lexer_test $(BUILD)/parser_test $(BUILD)/resolve_test \
              $(BUILD)/eval_test $(BUILD)/class_test $(BUILD)/builtins_test \
-             $(BUILD)/contract_test
+             $(BUILD)/contract_test $(BUILD)/mailbox_test \
+             $(BUILD)/actor_test $(BUILD)/value_copy_test \
+             $(BUILD)/scheduler_test
 SAFETY    := $(BUILD)/safety_checked_boundaries $(BUILD)/safety_oom \
              $(BUILD)/safety_bounds $(BUILD)/safety_fuzz_lexer \
              $(BUILD)/safety_fuzz_parser $(BUILD)/safety_flow \
              $(BUILD)/safety_step_limit $(BUILD)/safety_oom_inject \
-             $(BUILD)/safety_fuzz_eval $(BUILD)/safety_index
+             $(BUILD)/safety_fuzz_eval $(BUILD)/safety_index \
+             $(BUILD)/safety_actor
 
 $(BUILD):
 	mkdir -p $@
@@ -84,6 +88,9 @@ $(BUILD)/safety_oom_inject: tests/safety/oom_inject_test.c tests/test.h $(LIB) |
 	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
 
 $(BUILD)/safety_fuzz_eval: tests/fuzz/fuzz_eval.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_actor: tests/safety/actor_safety_test.c tests/test.h $(LIB) | $(BUILD)
 	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
 
 test: $(BIN) $(LIB) $(UTESTS) $(SAFETY) check-alloc

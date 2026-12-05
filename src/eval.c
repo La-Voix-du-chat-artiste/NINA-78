@@ -9,12 +9,15 @@
 #include <stdarg.h>
 #include <string.h>
 
+#include "actor.h"
 #include "builtins.h"
 #include "checked.h"
 #include "config.h"
 #include "contract.h"
 #include "env.h"
 #include "lexer.h"
+#include "object.h"
+#include "resolve.h"
 
 /* ---------------------------------------------------------------- */
 /* État                                                              */
@@ -37,7 +40,19 @@ typedef struct SpEval {
     SpString *contract_lits; /* littéraux chaîne de contrat (CP-11),
                               * préparés une fois ; NULL si aucun */
     size_t contract_lit_count;
+    SpActorSystem *actors;   /* CP-20 : superviseur (NULL = main seul) */
+    SpActor *current_actor;  /* CP-20 : acteur en cours (NULL = main) */
 } SpEval;
+
+/* CP-20 : contexte acteur attaché (mono-thread coopératif). */
+static SpActorSystem *g_actor_sys = NULL;
+static SpActor *g_current_actor = NULL;
+
+void sp_eval_attach_actors(SpActorSystem *sys, SpActor *current)
+{
+    g_actor_sys = sys;
+    g_current_actor = current;
+}
 
 static void fail_at(SpEval *ev, SpErrorCode code, uint32_t line,
                     uint32_t col, const char *fmt, ...)
@@ -933,7 +948,8 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
             }
             st = sp_builtin_dispatch(ev->arena, ev->diag, n->text,
                                      n->text_len, true, recv_val, args,
-                                     argc, n->line, n->col, out, &ok);
+                                     argc, n->line, n->col, out, &ok,
+                                     ev->actors, ev->current_actor);
             if (st == SP_BUILTIN_NONE) {
                 fail_node(ev, SP_ERR_NAME, n,
                           "methode '%s' inconnue pour ce type",
@@ -1008,7 +1024,8 @@ static bool eval_call(SpEval *ev, const SpAstNode *n, SpValue *out)
 
         st = sp_builtin_dispatch(ev->arena, ev->diag, name, name_len,
                                  false, sp_value_nil(), args, argc,
-                                 n->line, n->col, out, &ok);
+                                 n->line, n->col, out, &ok,
+                                 ev->actors, ev->current_actor);
         if (st == SP_BUILTIN_DONE) {
             return ok;
         }
@@ -1717,6 +1734,8 @@ bool sp_eval_program(SpArena *arena, SpDiag *diag, SpAst *ast,
     ev.diag = diag;
     ev.ast = ast;
     ev.prog = prog;
+    ev.actors = g_actor_sys;      /* CP-20 */
+    ev.current_actor = g_current_actor;
     if (limits != NULL) {
         ev.limits = *limits;
     } else {
@@ -1813,4 +1832,120 @@ bool sp_eval_program(SpArena *arena, SpDiag *diag, SpAst *ast,
         }
     }
     return true;
+}
+
+/* CP-20 — exécute la méthode d'instance `method_name` de la classe
+ * `class_name` dans la VM d'un acteur : instancie la classe (self =
+ * l'objet) puis appelle la méthode. */
+bool sp_eval_run_actor(SpArena *arena, SpDiag *diag, SpAst *ast,
+                       SpProgram *prog, const SpEvalLimits *limits,
+                       const char *class_name, const char *method_name,
+                       SpActorSystem *sys, SpActor *actor)
+{
+    SpEval ev;
+    SpFrame *root = NULL;
+    uint32_t class_sym = 0;
+    uint32_t method_sym = 0;
+    int32_t ci;
+    int32_t mi;
+    SpObject *obj;
+    SpValue out = sp_value_nil();
+    size_t i;
+
+    if (arena == NULL || diag == NULL || ast == NULL || prog == NULL ||
+        class_name == NULL || method_name == NULL) {
+        return false;
+    }
+    if (diag->has_error) {
+        return false;
+    }
+    memset(&ev, 0, sizeof(ev));
+    ev.arena = arena;
+    ev.diag = diag;
+    ev.ast = ast;
+    ev.prog = prog;
+    ev.actors = sys;
+    ev.current_actor = actor;
+    if (limits != NULL) {
+        ev.limits = *limits;
+    } else {
+        ev.limits.max_steps = SP_DEFAULT_MAX_STEPS;
+        ev.limits.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
+    }
+    if (ev.limits.max_call_depth == 0) {
+        fail_at(&ev, SP_ERR_INTERNAL, 0, 0,
+                "profondeur d'appel nulle (options)");
+        return false;
+    }
+    if (!ev.limits.contracts_disabled &&
+        !sp_contract_prepare(arena, diag, ast, prog, &ev.contract_lits,
+                             &ev.contract_lit_count)) {
+        return false;
+    }
+    if (!make_principal(&ev)) {
+        return false;
+    }
+    if (prog->class_count > 0) {
+        ev.klasses = sp_arena_alloc_array(arena, prog->class_count,
+                                          sizeof(SpClass *));
+        if (ev.klasses == NULL) {
+            fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                    "budget d'arene epuise (classes)");
+            return false;
+        }
+        for (i = 0; i < prog->class_count; i++) {
+            const SpClassInfo *ci_info = &prog->classes[i];
+            SpClass *k = sp_class_new(arena, ci_info->name,
+                                      ci_info->super >= 0
+                                          ? ev.klasses[(size_t)ci_info->super]
+                                          : NULL);
+            if (k == NULL) {
+                fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                        "budget d'arene epuise (classes)");
+                return false;
+            }
+            ev.klasses[i] = k;
+        }
+    }
+    ev.call_depth = 1;
+    if (!sp_frame_new(arena, NULL, ev.principal, prog->top_local_count,
+                      &root)) {
+        fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                "budget d'arene epuise (frame racine)");
+        return false;
+    }
+    ev.frame = root;
+
+    /* classe puis méthode, par noms internés (CP-20). */
+    if (!sp_intern(&prog->names, arena, class_name, strlen(class_name),
+                   &class_sym)) {
+        fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0, "internage classe");
+        return false;
+    }
+    if (!sp_intern(&prog->names, arena, method_name, strlen(method_name),
+                   &method_sym)) {
+        fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0, "internage methode");
+        return false;
+    }
+    ci = sp_resolve_class_by_name(prog, class_sym);
+    if (ci < 0) {
+        fail_at(&ev, SP_ERR_NAME, 0, 0, "classe acteur '%s' inconnue",
+                class_name);
+        return false;
+    }
+    mi = sp_resolve_find_method(prog, ci, method_sym, NULL);
+    if (mi < 0) {
+        fail_at(&ev, SP_ERR_NAME, 0, 0,
+                "methode acteur '%s' inconnue dans '%s'", method_name,
+                class_name);
+        return false;
+    }
+    obj = sp_object_new(arena, ev.klasses[(size_t)ci]);
+    if (obj == NULL) {
+        fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                "budget d'arene epuise (instance acteur)");
+        return false;
+    }
+    return call_method(&ev, &prog->methods[(size_t)mi], obj, NULL, 0, &out,
+                       NULL, false);
 }

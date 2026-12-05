@@ -7,7 +7,7 @@
  * Formes émises par sp_diag_print (docs/grammar.md §6) :
  *   avec position  : <file>:<line>:<col>: <category>: <message>
  *   sans position  : <file>: <category>: <message>   (line == 0)
- * Le préfixe `spinelite: SP_ERR_USAGE: ...` des erreurs d'usage CLI est
+ * Le préfixe `NINA-78: SP_ERR_USAGE: ...` des erreurs d'usage CLI est
  * imprimé par main.c, pas par ce module.
  */
 #ifndef SP_DIAG_H
@@ -40,7 +40,11 @@ typedef enum {
     SP_ERR_INVARIANT,
     SP_ERR_LIMIT,
     SP_ERR_OUT_OF_MEMORY,
-    SP_ERR_INTERNAL
+    SP_ERR_INTERNAL,
+    /* CP-16 — extension Actor (docs/grammar.md §8) : 18 -> exit 19,
+     * 19 -> exit 20. */
+    SP_ERR_MAILBOX_FULL,
+    SP_ERR_ACTOR_DEAD
 } SpErrorCode;
 
 typedef struct SpDiag {

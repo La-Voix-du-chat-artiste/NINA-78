@@ -6,7 +6,7 @@ Les fixtures sont des **spécifications exécutables** : à partir de CP-01, le 
 
 Chaque cas est un couple de fichiers :
 
-- `NAME.rb` — le programme soumis à `spinelite`.
+- `NAME.rb` — le programme soumis à `NINA-78`.
 - `NAME.expect` — résultat attendu :
   - ligne 1 : code de sortie (table de `docs/grammar.md` §6) ;
   - lignes suivantes, optionnelles : `stdout:` puis le stdout attendu verbatim ;
@@ -41,6 +41,11 @@ Les programmes valides se terminent par le code `0`. Les refus statiques (syntax
   point d'allocation d'un scénario court (`sp_arena_test_arm(n)`) ;
   tout échec doit être diagnostiqué proprement, jamais silencieux.
 - `make test-compilers` — CP-13 : gcc/clang x debug/release, `-Werror`.
+- `tests/actor/` — fixtures de la feature Actor (CP-15…CP-21,
+  `ACTOR_CODING_PLAN.md`) : sémantique gelée en CP-15, builtins
+  `actor_spawn` / `actor_send` / `actor_receive` en CP-20, **câblées
+  dans `run_golden.sh` depuis CP-20**. Format `.expect` identique à
+  `tests/golden/`.
 - `tests/golden/` — sorties de programmes complets. Les fixtures
   `core_*.rb` + `core_*.expect` (CP-08) sont exécutées par
   `tests/run_golden.sh` : code de sortie, stdout verbatim, motif stderr.

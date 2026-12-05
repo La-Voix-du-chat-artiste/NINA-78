@@ -1,4 +1,4 @@
-# Grammaire gelée — Spinelite MVP
+# Grammaire gelée — NINA-78 MVP
 
 **Statut :** gelée à la fin de CP-00. Toute modification passe par une révision de `CODING_PLAN.md` et de ce document.
 **Références :** `CODING_PLAN.md` §5, `issues.md` (ISS-001, ISS-002 tranchées ici).
@@ -176,7 +176,7 @@ Sur **stderr**, une ligne unique, terminée par `\n` :
 - `<message>` est borné (256 octets max, tronqué proprement avec suffixe ASCII `...`) et n'alloue pas.
 - Pour les contrats, le message inclut la clause et le label : `require 'sufficient_funds' failed in Account#withdraw`.
 - La première erreur gagne ; les erreurs suivantes sont ignorées. `stdout` contient uniquement la sortie du programme.
-- **Exception de forme :** les erreurs d'usage (avant chargement du source) n'ont pas de position et s'écrivent `spinelite: SP_ERR_USAGE: <message>` sur stderr.
+- **Exception de forme :** les erreurs d'usage (avant chargement du source) n'ont pas de position et s'écrivent `NINA-78: SP_ERR_USAGE: <message>` sur stderr.
 - **Erreurs de fichier sans position** (lecture du source) : `<file>: <category>: <message>`, par exemple `script.rb: SP_ERR_USAGE: fichier introuvable ou illisible`. La catégorie suit la table : fichier absent/illisible → `SP_ERR_USAGE`, source trop grande → `SP_ERR_LIMIT`, arène épuisée → `SP_ERR_OUT_OF_MEMORY`.
 
 ### Codes de sortie
@@ -203,6 +203,8 @@ Sur **stderr**, une ligne unique, terminée par `\n` :
 | 16 | `SP_ERR_LIMIT` | dépassement de limite (pas, profondeur, heap, source, tokens) |
 | 17 | `SP_ERR_OUT_OF_MEMORY` | plafond d'arène atteint |
 | 18 | `SP_ERR_INTERNAL` | invariant interne du C violé (bug de l'interpréteur) |
+| 19 | `SP_ERR_MAILBOX_FULL` | mailbox d'acteur pleine à l'envoi (extension Actor, CP-15+) |
+| 20 | `SP_ERR_ACTOR_DEAD` | envoi vers un acteur terminé (extension Actor, CP-15+) |
 
 ---
 
@@ -263,3 +265,37 @@ puts(f(21))               # 42
 `{`, `}`, `|`, `&`, `;` et `<` en dehors de `class A < B` n'ont aucune production. Le lexer émet `SP_ERR_UNSUPPORTED` pour `{`/`}` (hash, bloc) et `|` (paramètres de bloc) ; les autres caractères inconnus produisent `SP_ERR_SYNTAX`. Le resolver refuse `require "…"` au prologue (chargement de fichier) avec `SP_ERR_UNSUPPORTED`, avant toute évaluation.
 
 `eval`, `send`, `method_missing` ne sont pas des mots réservés : ce sont des appels à des noms inconnus, rejetés au resolver avec `SP_ERR_NAME`.
+
+---
+
+## 8. Extension Actor (post-MVP, CP-15…CP-21 — voir `ACTOR_CODING_PLAN.md`)
+
+La grammaire MVP ci-dessus reste inchangée. L'extension Actor ajoute
+uniquement des **builtins** (pas de nouveaux mots-clés ni productions) :
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `actor_spawn("NomClasse", "methode")` | crée un acteur (VM + arène privées), lui dépose un message « start », et retourne le handle (entier) ; la méthode de la classe est exécutée dans la VM de l'acteur au premier tour du scheduler. **Pas de bloc, pas de `def` top-level** (grammaire gelée : `def` uniquement dans une classe) | `SP_ERR_LIMIT` si `SP_ACTOR_MAX` atteint ; `SP_ERR_NAME` (8) si la classe/méthode n'existe pas (crash de l'acteur au premier tour) |
+| `actor_send(h, value)` | deep-copy de `value` dans la mailbox de l'acteur `h` (jamais de pointeur partagé) | `SP_ERR_ACTOR_DEAD` (20) si acteur terminé ; `SP_ERR_MAILBOX_FULL` (19) si pleine ; `SP_ERR_OUT_OF_MEMORY` si la copie échoue ; `SP_ERR_UNSUPPORTED` si objet/classe |
+| `actor_receive()` | dépile le prochain message (FIFO) de la mailbox de l'acteur courant | `SP_ERR_LIMIT` (16) si mailbox vide (crash de l'acteur) ; `SP_ERR_UNSUPPORTED` hors d'un acteur |
+
+Règles :
+
+- Un seul thread OS : ordonnancement **coopératif déterministe**
+  (round-robin sur les acteurs ayant un message en attente), jamais de
+  parallélisme ni de mémoire partagée (`DISCOVERY.md` §15).
+- La méthode exécutée dans l'acteur est une méthode d'instance de la
+  classe nommée (instanciée dans la VM de l'acteur), contrats inclus
+  (`docs/contracts.md` §7).
+- Un acteur qui échoue (erreur runtime, contrat faux, OOM, limite de
+  pas) est détruit seul et un message d'erreur est déposé dans la
+  mailbox du superviseur ; les autres acteurs continuent.
+- **Fin de run :** les acteurs sont exécutés après le script principal,
+  par id croissant, tant qu'ils ont un message en attente. Si la
+  mailbox du superviseur contient des erreurs de crash, le run se
+  termine avec le code du **premier crash** et son diagnostic sur
+  stderr. Un acteur encore bloqué sur `actor_receive()` avec une mailbox
+  vide en fin de run fait échouer le run avec `SP_ERR_LIMIT` (16).
+- Limites associées : `SP_MAILBOX_CAP`, `SP_ACTOR_MAX`,
+  `SP_ACTOR_STEP_BUDGET`, `SP_SCHED_TURN_MAX`, `SP_COPY_DEPTH_MAX`
+  (`docs/limitations.md` §2).

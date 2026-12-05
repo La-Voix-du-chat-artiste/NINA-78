@@ -1,4 +1,4 @@
-# Sémantique des contrats — Spinelite MVP
+# Sémantique des contrats — NINA-78 MVP
 
 **Statut :** gelée à la fin de CP-00.
 **Références :** `CODING_PLAN.md` §4.6, `docs/grammar.md`, `issues.md` (ISS-003, ISS-004 tranchées ici).
@@ -72,3 +72,13 @@ Règle opératoire : à l'entrée d'un appel de méthode, la VM parcourt la cha�
 ## 6. Ce que les contrats ne garantissent pas
 
 Voir `issues.md` LIM-010, LIM-014, LIM-018 : pas de `require else`/`ensure then` Eiffel, pas d'évaluation après sortie exceptionnelle, assertions runtime et non preuve statique.
+
+---
+
+## 7. Contrats et acteurs (extension Actor, CP-15+ — `ACTOR_CODING_PLAN.md`)
+
+Chaque acteur possède sa propre VM : les contrats (`require`/`ensure`/`invariant`/`old`/`result`) y sont vérifiés **dans l'arène de l'acteur**, exactement comme dans le script principal, avec `--contracts=off` qui s'applique aussi aux acteurs.
+
+- Une précondition/postcondition/invariant fausse **dans un acteur** est un crash d'acteur : l'acteur est détruit (VM + arène), un message d'erreur est déposé dans la mailbox du superviseur, les autres acteurs continuent (`docs/limitations.md` LIM-034).
+- Les clauses de contrat restent pures (pas d'appel utilisateur, pas d'allocation) dans les acteurs comme ailleurs : un contrat ne peut pas envoyer de message (`actor_send`) ni recevoir (`actor_receive()`).
+- `old(...)` capture dans la VM de l'acteur courant uniquement ; aucune capture ne traverse une mailbox (les messages sont des valeurs copiées, pas des références d'exécution).

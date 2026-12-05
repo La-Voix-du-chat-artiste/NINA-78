@@ -65,7 +65,7 @@ static char *temp_path(const char *tag)
     if (path == NULL) {
         return NULL;
     }
-    snprintf(path, need, "%s/spinelite-%s-XXXXXX", temp_dir(), tag);
+    snprintf(path, need, "%s/NINA-78-%s-XXXXXX", temp_dir(), tag);
     fd = mkstemp(path);
     ASSERT_TRUE(fd >= 0);
     if (fd < 0) {

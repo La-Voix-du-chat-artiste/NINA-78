@@ -12,8 +12,8 @@ check() {
     stdout_pattern="$1"; shift
     stderr_pattern="$1"; shift
 
-    stdout_file=$(mktemp "${TMPDIR:-/tmp}/spinelite-out.XXXXXX")
-    stderr_file=$(mktemp "${TMPDIR:-/tmp}/spinelite-err.XXXXXX")
+    stdout_file=$(mktemp "${TMPDIR:-/tmp}/NINA-78-out.XXXXXX")
+    stderr_file=$(mktemp "${TMPDIR:-/tmp}/NINA-78-err.XXXXXX")
     sh -c "$*" >"$stdout_file" 2>"$stderr_file"
     status=$?
 
@@ -33,10 +33,10 @@ check() {
     rm -f "$stdout_file" "$stderr_file"
 }
 
-B="./${SP_BUILD:-build}/spinelite"
+B="./${SP_BUILD:-build}/NINA-78"
 
 check "help"                    0  "contracts" ""  "$B --help"
-check "version"                 0  "spinelite" ""  "$B --version"
+check "version"                 0  "NINA-78" ""  "$B --version"
 check "pas de fichier"          2  "" "SP_ERR_USAGE"  "$B"
 check "option inconnue"         2  "" "SP_ERR_USAGE"  "$B --nope script.rb"
 check "fichier absent"          2  "" "SP_ERR_USAGE"  "$B does-not-exist.rb"
@@ -69,8 +69,8 @@ check "erreur ordre string msg" 5  "" "comparaison d'ordre" "$B tests/errors/str
 # Sortie EXACTE de l'exemple (CP-12 : invariants actifs) : 150 puis
 # 40 sur stdout, échec de précondition `sufficient_funds` sur stderr,
 # aucune autre sortie (le corps de withdraw(200) n'est jamais exécuté).
-acct_out=$(mktemp "${TMPDIR:-/tmp}/spinelite-acct.XXXXXX")
-acct_err=$(mktemp "${TMPDIR:-/tmp}/spinelite-accterr.XXXXXX")
+acct_out=$(mktemp "${TMPDIR:-/tmp}/NINA-78-acct.XXXXXX")
+acct_err=$(mktemp "${TMPDIR:-/tmp}/NINA-78-accterr.XXXXXX")
 "$B" examples/account.rb >"$acct_out" 2>"$acct_err"
 acct_status=$?
 [ "$acct_status" -eq 13 ] || {
@@ -89,6 +89,26 @@ grep -q "SP_ERR_PRECONDITION: precondition 'sufficient_funds'" \
     failures=$((failures + 1))
 }
 rm -f "$acct_out" "$acct_err"
+
+# CP-21 : démo Actor — chaîne de montage 3 acteurs, sortie verbatim.
+demo_out=$(mktemp "${TMPDIR:-/tmp}/NINA-78-demo.XXXXXX")
+demo_err=$(mktemp "${TMPDIR:-/tmp}/NINA-78-demoerr.XXXXXX")
+"$B" examples/actor_demo.rb >"$demo_out" 2>"$demo_err"
+demo_status=$?
+[ "$demo_status" -eq 0 ] || {
+    echo "ECHEC [exemple actor_demo] : statut $demo_status != 0"
+    failures=$((failures + 1))
+}
+if [ "$(cat "$demo_out")" != "pizza+sauce+baked" ]; then
+    echo "ECHEC [exemple actor_demo] : stdout attendu 'pizza+sauce+baked' :"
+    cat "$demo_out"
+    failures=$((failures + 1))
+fi
+[ ! -s "$demo_err" ] || {
+    echo "ECHEC [exemple actor_demo] : stderr non vide : $(head -1 "$demo_err")"
+    failures=$((failures + 1))
+}
+rm -f "$demo_out" "$demo_err"
 check "steps zero accepte"     0  "" ""              "$B --max-steps=0 tests/golden/core_silent.rb"
 check "contracts off accepte"  0  "" ""              "$B --contracts=off tests/golden/core_silent.rb"
 
@@ -100,9 +120,9 @@ golden_fixture() {
     rb="$1"
     expect="${rb%.rb}.expect"
     expected_code=$(head -n 1 "$expect")
-    stdout_file=$(mktemp "${TMPDIR:-/tmp}/spinelite-out.XXXXXX")
-    stderr_file=$(mktemp "${TMPDIR:-/tmp}/spinelite-err.XXXXXX")
-    expected_stdout=$(mktemp "${TMPDIR:-/tmp}/spinelite-exp.XXXXXX")
+    stdout_file=$(mktemp "${TMPDIR:-/tmp}/NINA-78-out.XXXXXX")
+    stderr_file=$(mktemp "${TMPDIR:-/tmp}/NINA-78-err.XXXXXX")
+    expected_stdout=$(mktemp "${TMPDIR:-/tmp}/NINA-78-exp.XXXXXX")
     "$B" "$rb" >"$stdout_file" 2>"$stderr_file"
     status=$?
     ok=1
@@ -142,6 +162,11 @@ for rb in tests/golden/strings_*.rb tests/golden/arrays_*.rb; do
     golden_fixture "$rb"
 done
 
+# Fixtures actor CP-20 : feature Actor (tests/actor/, sémantique CP-15).
+for rb in tests/actor/*.rb; do
+    golden_fixture "$rb"
+done
+
 # Fixtures contrats CP-11/CP-12 : préconditions, postconditions,
 # old/result, héritage require-OR / ensure-AND, invariants de classe
 # (AND parent -> enfant) et frontière dynamique.
@@ -160,7 +185,7 @@ check "max-steps arrete"       16 "" "SP_ERR_LIMIT"  \
 
 # Fichier vide : accepte, sortie 0, rien execute (CP-03/vm.h).
 : > "$(mktemp -d)/empty.rb" 2>/dev/null || true
-empty_file=$(mktemp /tmp/spinelite-empty.XXXXXX).rb
+empty_file=$(mktemp /tmp/NINA-78-empty.XXXXXX).rb
 : > "$empty_file"
 check "fichier vide"           0  "" ""              "$B $empty_file"
 rm -f "${empty_file%.rb}"

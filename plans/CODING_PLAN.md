@@ -1,4 +1,4 @@
-# Coding plan — Spinelite
+# Coding plan — NINA-78
 
 **But :** transformer `DISCOVERY.md` en ordre d’implémentation exécutable.  
 **Langage :** C17, bibliothèque standard seulement.  
@@ -113,7 +113,7 @@ Toute demande qui touche ces éléments ouvre un nouveau plan après le MVP.
 ### 3.1 Commandes
 
 ```sh
-make                  # build/spinelite + libspinelite.a
+make                  # build/NINA-78 + libNINA-78.a
 make test             # unitaires + golden + contrats + erreurs
 make test-asan        # tests avec ASan/UBSan/LSan
 make fuzz             # fuzzers Clang, si disponible
@@ -474,7 +474,7 @@ Les durées sont des ordres de grandeur pour une personne, pas un engagement. Un
 - `README.md`, `.gitignore`
 
 **Travail :**
-1. Créer `build/libspinelite.a` et `build/spinelite`.
+1. Créer `build/libNINA-78.a` et `build/NINA-78`.
 2. Ajouter les options : `--contracts=all|off`, `--heap-bytes=N`, `--max-call-depth=N`, `--max-steps=N`, `--dump-ast`, `--help`, `--version`.
 3. Refuser les options inconnues et les fichiers absents avec le code 2 ; les diagnostics vont sur stderr et la sortie programme sur stdout.
 4. Implémenter `vm_init`, `vm_destroy` idempotent, et les premiers champs de `SpVM`.
@@ -484,7 +484,7 @@ Les durées sont des ordres de grandeur pour une personne, pas un engagement. Un
 
 **Porte de sortie :**
 - `make` passe avec `-Werror` ;
-- `build/spinelite --help` affiche les options sans allocation non libérée ;
+- `build/NINA-78 --help` affiche les options sans allocation non libérée ;
 - fichier absent → code 2 et message clair ;
 - `make test` exécute au moins un test unitaire et un test de CLI.
 

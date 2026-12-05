@@ -1,4 +1,4 @@
-# Spinelite
+# NINA-78
 
 Interpréteur minimal d'un sous-ensemble de Ruby, écrit en C17, avec **Design by Contract** natif (`require`, `ensure`, `invariant`, `result`, `old(...)`) et des règles de sûreté mémoire inspirées de COBOL (arène monotone, arithmétique contrôlée, limites explicites).
 
@@ -18,7 +18,7 @@ Interpréteur minimal d'un sous-ensemble de Ruby, écrit en C17, avec **Design b
 ## Build
 
 ```sh
-make            # build/spinelite + build/libspinelite.a
+make            # build/NINA-78 + build/libNINA-78.a
 make test               # tests unitaires + tests de sûreté + tests CLI
 make test-asan          # idem sous ASan/UBSan/LSan
 make fuzz               # fuzzing libFuzzer lexer/parser/éval + corpus (CP-13)
@@ -324,7 +324,7 @@ INT64_MIN étant jugé au parser (docs/grammar.md §5). Limites par token :
 ## CLI
 
 ```sh
-build/spinelite [options] <script.rb>
+build/NINA-78 [options] <script.rb>
   --contracts=all|off    vérification des contrats (défaut : all)
   --heap-bytes=N         budget d'arène (défaut : 67108864)
   --max-call-depth=N     profondeur d'appel max (défaut : 2048)
@@ -340,3 +340,21 @@ Diagnostics sur **stderr**, sortie programme sur **stdout**. Codes de sortie : v
 Voir `examples/account.rb` : sortie `150`, `40`, puis échec de
 précondition `sufficient_funds` (exit 13, solde inchangé) — contrats
 exécutés depuis CP-11, invariants depuis CP-12.
+
+## Feature Actor (CP-15…CP-21)
+
+Concurrence par **mailboxes privées façon GCOS 8** (`DISCOVERY.md` §15,
+`ACTOR_CODING_PLAN.md`) : un acteur = une VM/arène privée, les messages
+sont copiés en profondeur d'une arène à l'autre, ordonnancement
+coopératif déterministe sur un seul thread OS — aucun mutex, aucun flag
+de thread, aucune mémoire partagée.
+
+```ruby
+w = actor_spawn("Worker", "run")   # handle (entier)
+actor_send(w, "hello")             # deep-copy dans la mailbox de w
+# dans l'acteur : msg = actor_receive()
+```
+
+Voir `examples/actor_demo.rb` (chaîne de montage 3 acteurs) et
+`tests/actor/` (fixtures golden). Codes 19/20 : `SP_ERR_MAILBOX_FULL` /
+`SP_ERR_ACTOR_DEAD` (`docs/grammar.md` §6/§8).

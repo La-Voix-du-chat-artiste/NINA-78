@@ -3,6 +3,7 @@
 
 #include <string.h>
 
+#include "config.h"
 #include "object.h"
 
 SpValue sp_value_nil(void)
@@ -160,4 +161,73 @@ bool sp_value_as_class(SpValue v, SpClass **out)
     }
     *out = v.as.klass;
     return true;
+}
+
+/* CP-18 — deep-copy inter-arènes. */
+SpCopyStatus sp_value_deep_copy(SpArena *dst, SpValue src, size_t depth,
+                                SpValue *out)
+{
+    if (dst == NULL || out == NULL) {
+        return SP_COPY_OOM;
+    }
+    if (depth > SP_COPY_DEPTH_MAX) {
+        return SP_COPY_DEPTH;
+    }
+    switch (src.tag) {
+    case SP_VAL_NIL:
+        *out = sp_value_nil();
+        return SP_COPY_OK;
+    case SP_VAL_BOOL:
+        *out = sp_value_bool(src.as.boolean);
+        return SP_COPY_OK;
+    case SP_VAL_INT:
+        *out = sp_value_int(src.as.integer);
+        return SP_COPY_OK;
+    case SP_VAL_STRING: {
+        SpString *copy;
+
+        if (src.as.string == NULL) {
+            *out = sp_value_nil();
+            return SP_COPY_OK;
+        }
+        if (!sp_string_from_bytes(dst, src.as.string->bytes,
+                                  src.as.string->len, &copy)) {
+            return SP_COPY_OOM;
+        }
+        *out = sp_value_string(copy);
+        return SP_COPY_OK;
+    }
+    case SP_VAL_ARRAY: {
+        SpArray *copy;
+        size_t i;
+        SpValue item;
+
+        if (src.as.array == NULL) {
+            *out = sp_value_nil();
+            return SP_COPY_OK;
+        }
+        copy = sp_array_new(dst);
+        if (copy == NULL) {
+            return SP_COPY_OOM;
+        }
+        for (i = 0; i < src.as.array->len; i++) {
+            SpCopyStatus st =
+                sp_value_deep_copy(dst, src.as.array->items[i], depth + 1,
+                                   &item);
+            if (st != SP_COPY_OK) {
+                return st;
+            }
+            if (!sp_array_push(dst, copy, item)) {
+                return SP_COPY_OOM;
+            }
+        }
+        *out = sp_value_array(copy);
+        return SP_COPY_OK;
+    }
+    case SP_VAL_OBJECT:
+    case SP_VAL_CLASS:
+        /* Jamais de pointeur partagé entre arènes : refus explicite. */
+        return SP_COPY_UNSUPPORTED;
+    }
+    return SP_COPY_UNSUPPORTED;
 }

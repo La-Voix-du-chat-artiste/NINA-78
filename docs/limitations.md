@@ -1,4 +1,4 @@
-# limitations.md — limites du MVP Spinelite et divergences Ruby (CP-13)
+# limitations.md — limites du MVP NINA-78 et divergences Ruby (CP-13)
 
 Ce document recense les divergences Ruby **volontaires** et les limites
 connues du MVP. Il complète `grammar.md` (surface langage gelée) et
@@ -38,6 +38,11 @@ au registre `enhancement.md` quand un suivi existe.
 | Noms internés / ivars | 65 536 chacun | non | `SP_ERR_LIMIT` |
 | Longueur de chaîne | = `SP_MAX_SOURCE_BYTES` | non | `SP_ERR_LIMIT` |
 | Longueur de tableau | 4 194 304 éléments | non | `SP_ERR_LIMIT` |
+| Capacité d'une mailbox d'acteur | `SP_MAILBOX_CAP` messages | non | `SP_ERR_MAILBOX_FULL` (19) |
+| Nombre max d'acteurs | `SP_ACTOR_MAX` | non | `SP_ERR_LIMIT` |
+| Budget de pas par tour d'acteur | `SP_ACTOR_STEP_BUDGET` | non | `SP_ERR_LIMIT` |
+| Tours max du scheduler | `SP_SCHED_TURN_MAX` | non | `SP_ERR_LIMIT` |
+| Profondeur max de deep-copy inter-arènes | `SP_COPY_DEPTH_MAX` | non | `SP_ERR_LIMIT` |
 
 Toute arithmétique `int64_t` en débordement -> `SP_ERR_INTEGER_OVERFLOW`
 (seul le fold `- 2^63` est admis ; `INT64_MIN % -1` est un débordement).
@@ -92,6 +97,14 @@ privées/publiques, modules/mixins, exceptions utilisateur (`raise`/
 chaînes mutables in-place (`String#<<`), lecture de flux non seekable
 (E-014/E-010), `--stats` (E-017), `--dump-tokens` réel (E-007).
 
+**Concurrence :** threads OS, fibres et mémoire partagée restent hors
+périmètre, y compris après la feature Actor. La seule forme de
+concurrence acceptée est le **modèle acteur** (`DISCOVERY.md` §15,
+`ACTOR_CODING_PLAN.md`) : mailboxes privées, messages copiés en
+profondeur entre arènes, ordonnancement coopératif déterministe sur un
+seul thread OS. Aucun mutex, aucun flag de thread, aucun pointeur
+partagé entre acteurs (LIM-030 à LIM-035).
+
 ## 7. Traçabilité LIM-001 à LIM-029 (`issues.md`)
 
 Le registre `issues.md` liste 29 limitations acceptées. Leur forme
@@ -129,3 +142,9 @@ utilisable dans ce document :
 - **LIM-027** (`and`/`or`/`not` réservés sans production) : §1 (E-021).
 - **LIM-028** (pas de continuation de ligne) : §1 (E-024).
 - **LIM-029** (profondeur d'expression > 512 refusée au resolver) : §2 (E-026).
+- **LIM-030** (feature Actor : pas de threads OS ni de mémoire partagée ; ordonnancement coopératif déterministe sur un seul thread) : §6, `DISCOVERY.md` §15.
+- **LIM-031** (mailbox d'acteur bornée à `SP_MAILBOX_CAP` ; envoi sur mailbox pleine → `SP_ERR_MAILBOX_FULL`) : §2.
+- **LIM-032** (nombre d'acteurs borné à `SP_ACTOR_MAX` ; envoi vers acteur terminé → `SP_ERR_ACTOR_DEAD`) : §2.
+- **LIM-033** (messages = deep-copy inter-arènes, profondeur bornée `SP_COPY_DEPTH_MAX` ; aucun pointeur partagé ; copie abortée sans modifier la destination en cas d'OOM ; objets et classes refusés à la copie — `SP_COPY_UNSUPPORTED`) : §2/§3.
+- **LIM-034** (crash d'un acteur isolé : VM/arène détruites, erreur notifiée au superviseur, les autres acteurs continuent ; pas de « let it crash » avec reprise automatique) : §6.
+- **LIM-035** (`actor_spawn("Classe", "methode")` désigne une méthode d'instance par deux chaînes ; pas de `def` top-level ni de bloc passé à spawn, `{`/`}` restent `SP_ERR_UNSUPPORTED`) : `docs/grammar.md` §8.

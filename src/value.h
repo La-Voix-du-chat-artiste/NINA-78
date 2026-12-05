@@ -19,6 +19,7 @@ typedef struct SpString SpString;
 typedef struct SpArray SpArray;
 typedef struct SpObject SpObject;
 typedef struct SpClass SpClass;
+typedef struct SpArena SpArena; /* CP-18 : deep-copy inter-arènes */
 
 typedef enum {
     SP_VAL_NIL,
@@ -71,5 +72,21 @@ bool sp_value_as_string(SpValue v, SpString **out);
 bool sp_value_as_array(SpValue v, SpArray **out);
 bool sp_value_as_object(SpValue v, SpObject **out);
 bool sp_value_as_class(SpValue v, SpClass **out);
+
+/* CP-18 — deep-copy inter-arènes (feature Actor) : copie une valeur
+ * dans l'arène `dst`, récursivement pour les chaînes et tableaux.
+ * nil/bool/int copiés tels quels ; string/array copiés en profondeur ;
+ * objet/classe refusés (SP_COPY_UNSUPPORTED : jamais de pointeur
+ * partagé entre arènes). En cas d'échec, *out n'est pas modifié.
+ * `depth` est la profondeur courante (0 à l'appel initial). */
+typedef enum {
+    SP_COPY_OK,
+    SP_COPY_OOM,        /* arène destination saturée */
+    SP_COPY_DEPTH,      /* SP_COPY_DEPTH_MAX atteint */
+    SP_COPY_UNSUPPORTED /* objet ou classe : non copiable entre arènes */
+} SpCopyStatus;
+
+SpCopyStatus sp_value_deep_copy(SpArena *dst, SpValue src, size_t depth,
+                                SpValue *out);
 
 #endif /* SP_VALUE_H */

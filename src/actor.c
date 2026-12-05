@@ -1,0 +1,161 @@
+/* actor.c — cycle de vie des acteurs (CP-17) et exécution (CP-20). */
+#include "actor.h"
+
+#include <string.h>
+
+#include "eval.h"
+
+bool sp_actor_system_init(SpActorSystem *sys, SpVm *supervisor)
+{
+    size_t i;
+
+    if (sys == NULL || supervisor == NULL) {
+        return false;
+    }
+    sys->supervisor_vm = supervisor;
+    sys->pool = sp_arena_alloc_array(&supervisor->arena, SP_ACTOR_MAX,
+                                     sizeof(SpActor));
+    if (sys->pool == NULL) {
+        return false;
+    }
+    memset(sys->pool, 0, SP_ACTOR_MAX * sizeof(SpActor));
+    for (i = 0; i < SP_ACTOR_MAX; i++) {
+        sys->pool[i].id = SP_ACTOR_ID_NONE;
+        sys->pool[i].state = SP_ACTOR_DEAD;
+    }
+    sp_registry_init(&sys->reg);
+    if (!sp_mailbox_init(&sys->supervisor, &supervisor->arena,
+                         SP_MAILBOX_CAP)) {
+        return false;
+    }
+    sys->has_crash = false;
+    sys->first_crash = SP_ERR_NONE;
+    return true;
+}
+
+SpActor *sp_actor_spawn(SpActorSystem *sys, const SpVmOptions *opts,
+                        const char *source_path, const char *class_name,
+                        const char *method_name)
+{
+    size_t i;
+    SpActor *a;
+
+    if (sys == NULL || sys->pool == NULL || class_name == NULL ||
+        method_name == NULL || strlen(class_name) >= SP_ACTOR_NAME_MAX ||
+        strlen(method_name) >= SP_ACTOR_NAME_MAX) {
+        return NULL;
+    }
+    for (i = 0; i < SP_ACTOR_MAX; i++) {
+        a = &sys->pool[i];
+        if (a->state == SP_ACTOR_DEAD && a->id == SP_ACTOR_ID_NONE) {
+            if (!sp_vm_init(&a->vm, opts, source_path)) {
+                return NULL;
+            }
+            if (!sp_mailbox_init(&a->mailbox, &a->vm.arena,
+                                 SP_MAILBOX_CAP)) {
+                sp_vm_destroy(&a->vm);
+                return NULL;
+            }
+            a->id = sp_registry_add(&sys->reg, a);
+            if (a->id == SP_ACTOR_ID_NONE) {
+                sp_mailbox_destroy(&a->mailbox);
+                sp_vm_destroy(&a->vm);
+                return NULL;
+            }
+            (void)strcpy(a->class_name, class_name);
+            (void)strcpy(a->method_name, method_name);
+            a->prepared = false;
+            a->state = SP_ACTOR_RUNNING;
+            /* message « start » : déclenche le premier tour du scheduler */
+            if (!sp_mailbox_push(&a->mailbox, sp_value_int(0))) {
+                sp_actor_destroy(sys, a);
+                return NULL;
+            }
+            return a;
+        }
+    }
+    return NULL; /* SP_ACTOR_MAX atteint */
+}
+
+void sp_actor_destroy(SpActorSystem *sys, SpActor *actor)
+{
+    if (sys == NULL || actor == NULL || actor->state == SP_ACTOR_DEAD) {
+        return;
+    }
+    sp_registry_remove(&sys->reg, actor->id);
+    sp_mailbox_destroy(&actor->mailbox);
+    sp_vm_destroy(&actor->vm);
+    actor->id = SP_ACTOR_ID_NONE;
+    actor->state = SP_ACTOR_DEAD;
+}
+
+void sp_actor_crash(SpActorSystem *sys, SpActor *actor, SpErrorCode code)
+{
+    if (sys == NULL || actor == NULL || actor->state != SP_ACTOR_RUNNING) {
+        return;
+    }
+    /* Conserve le diagnostic avant de détruire la VM. */
+    actor->crash_diag = actor->vm.diag;
+    if (!sys->has_crash) {
+        sys->has_crash = true;
+        sys->first_crash = code;
+        sys->first_crash_diag = actor->crash_diag;
+    }
+    /* Notification au superviseur (mieux effort : mailbox pleine
+     * n'empêche pas le crash). */
+    (void)sp_mailbox_push(&sys->supervisor, sp_value_int((int64_t)code));
+    sp_actor_destroy(sys, actor);
+}
+
+void sp_actor_system_destroy(SpActorSystem *sys)
+{
+    size_t i;
+
+    if (sys == NULL || sys->pool == NULL) {
+        return;
+    }
+    for (i = 0; i < SP_ACTOR_MAX; i++) {
+        if (sys->pool[i].state == SP_ACTOR_RUNNING) {
+            sp_actor_destroy(sys, &sys->pool[i]);
+        }
+    }
+    sp_mailbox_destroy(&sys->supervisor);
+    sys->pool = NULL;
+}
+
+/* CP-20 — hook du scheduler : prépare la VM de l'acteur une fois, puis
+ * exécute sa méthode d'instance. */
+bool sp_actor_step(SpActorSystem *sys, SpActor *actor, SpValue message)
+{
+    SpEvalLimits limits;
+
+    (void)message; /* le message dépilé est le simple déclencheur */
+    if (sys == NULL || actor == NULL || actor->state != SP_ACTOR_RUNNING) {
+        return false;
+    }
+    if (!actor->prepared) {
+        if (!sp_vm_read_file(&actor->vm, actor->vm.source_path)) {
+            return false;
+        }
+        if (!sp_ast_init(&actor->ast, &actor->vm.arena)) {
+            sp_vm_set_error(&actor->vm, SP_ERR_INTERNAL, 0, 0,
+                            "initialisation de l'AST impossible");
+            return false;
+        }
+        if (!sp_vm_parse(&actor->vm, &actor->ast, &actor->program) ||
+            !sp_vm_resolve(&actor->vm, &actor->ast, actor->program,
+                           &actor->prog)) {
+            return false;
+        }
+        actor->prepared = true;
+    }
+    limits.max_steps = actor->vm.opts.max_steps;
+    limits.max_call_depth = actor->vm.opts.max_call_depth;
+    limits.contracts_disabled =
+        actor->vm.opts.contracts == SP_CONTRACTS_OFF;
+    actor->vm.actor_sys = sys;
+    actor->vm.current_actor = actor;
+    return sp_eval_run_actor(&actor->vm.arena, &actor->vm.diag, &actor->ast,
+                             &actor->prog, &limits, actor->class_name,
+                             actor->method_name, sys, actor);
+}

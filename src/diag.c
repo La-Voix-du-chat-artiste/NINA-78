@@ -7,6 +7,8 @@
 _Static_assert(SP_ERR_NONE == 0, "SP_ERR_NONE doit valoir 0");
 _Static_assert(SP_ERR_USAGE == 1, "table de sortie : USAGE -> 2");
 _Static_assert(SP_ERR_INTERNAL == 17, "table de sortie : INTERNAL -> 18");
+_Static_assert(SP_ERR_MAILBOX_FULL == 18, "table de sortie : MAILBOX_FULL -> 19");
+_Static_assert(SP_ERR_ACTOR_DEAD == 19, "table de sortie : ACTOR_DEAD -> 20");
 
 void sp_diag_set_v(SpDiag *d, SpErrorCode code, uint32_t line, uint32_t col,
                    const char *fmt, va_list ap)
@@ -104,6 +106,8 @@ const char *sp_error_name(SpErrorCode code)
     case SP_ERR_LIMIT: return "SP_ERR_LIMIT";
     case SP_ERR_OUT_OF_MEMORY: return "SP_ERR_OUT_OF_MEMORY";
     case SP_ERR_INTERNAL: return "SP_ERR_INTERNAL";
+    case SP_ERR_MAILBOX_FULL: return "SP_ERR_MAILBOX_FULL";
+    case SP_ERR_ACTOR_DEAD: return "SP_ERR_ACTOR_DEAD";
     default: return "SP_ERR_UNKNOWN";
     }
 }

@@ -1,0 +1,85 @@
+/* actor.h — cycle de vie des acteurs (CP-17).
+ *
+ * Un acteur = une SpVm privée (donc une arène privée) + une mailbox
+ * d'entrée privée. Aucune mémoire partagée entre acteurs : les messages
+ * sont des valeurs copiées en profondeur dans l'arène de la cible
+ * (CP-18). Crash isolé : l'acteur est détruit, son diagnostic est
+ * conservé, et le code du premier crash est notifié au superviseur.
+ */
+#ifndef SP_ACTOR_H
+#define SP_ACTOR_H
+
+#include <stdbool.h>
+
+#include "config.h"
+#include "diag.h"
+#include "mailbox.h"
+#include "vm.h"
+
+typedef enum {
+    SP_ACTOR_RUNNING,
+    SP_ACTOR_DEAD
+} SpActorState;
+
+/* Noms bornés pour désigner la classe/méthode de l'acteur (CP-20). */
+#define SP_ACTOR_NAME_MAX ((size_t)128)
+
+struct SpActor {
+    SpActorId id;
+    SpVm vm;                /* VM et arène privées */
+    SpMailbox mailbox;      /* messages en attente, arène de l'acteur */
+    SpActorState state;
+    SpDiag crash_diag;      /* diagnostic conservé si crash (state DEAD) */
+    /* CP-20 : méthode à exécuter = méthode d'instance de cette classe. */
+    char class_name[SP_ACTOR_NAME_MAX];
+    char method_name[SP_ACTOR_NAME_MAX];
+    bool prepared;          /* source lu/parsé/résolu dans la VM acteur */
+    SpAst ast;
+    SpProgram prog;
+    SpNodeId program;
+};
+
+/* Superviseur : registre + pool d'acteurs + mailbox de notification.
+ * Le pool et la mailbox sont alloués dans l'arène du superviseur. */
+typedef struct SpActorSystem {
+    SpRegistry reg;
+    SpActor *pool;          /* SP_ACTOR_MAX acteurs, arène superviseur */
+    SpMailbox supervisor;   /* notifications de crash, arène superviseur */
+    SpVm *supervisor_vm;    /* CP-20 : VM du script principal (source/opts) */
+    bool has_crash;
+    SpErrorCode first_crash;
+    SpDiag first_crash_diag; /* diagnostic du premier crash (CP-20) */
+} SpActorSystem;
+
+/* Initialise le système dans l'arène de la VM superviseur. */
+bool sp_actor_system_init(SpActorSystem *sys, SpVm *supervisor);
+
+/* Crée un acteur RUNNING avec sa propre VM/arène (mêmes options que le
+ * superviseur), lui dépose un message « start », et l'enregistre.
+ * `class_name`/`method_name` désignent la méthode d'instance à exécuter
+ * (CP-20). Retourne NULL si SP_ACTOR_MAX atteint ou si l'initialisation
+ * de la VM/mailbox échoue. */
+SpActor *sp_actor_spawn(SpActorSystem *sys, const SpVmOptions *opts,
+                        const char *source_path, const char *class_name,
+                        const char *method_name);
+
+/* Hook du scheduler (CP-19/CP-20) : prépare la VM de l'acteur (lecture,
+ * parse, resolve — une fois), puis exécute sa méthode. true = acteur
+ * terminé normalement (le scheduler le détruit) ; false = crash (code
+ * dans actor->vm.diag). */
+bool sp_actor_step(SpActorSystem *sys, SpActor *actor, SpValue message);
+
+/* Détruit un acteur (VM + arène + mailbox) et le retire du registre.
+ * Idempotent et sûr sur NULL. */
+void sp_actor_destroy(SpActorSystem *sys, SpActor *actor);
+
+/* Crash isolé : l'acteur passe DEAD, son diagnostic est conservé dans
+ * crash_diag, le code du premier crash est enregistré et une
+ * notification (valeur int du code) est déposée dans la mailbox du
+ * superviseur. */
+void sp_actor_crash(SpActorSystem *sys, SpActor *actor, SpErrorCode code);
+
+/* Termine le système : détruit tous les acteurs encore RUNNING. */
+void sp_actor_system_destroy(SpActorSystem *sys);
+
+#endif /* SP_ACTOR_H */

@@ -1,4 +1,4 @@
-# DEVLOG.md — journal de développement Spinelite (CP-00 → CP-14)
+# DEVLOG.md — journal de développement NINA-78 (CP-00 → CP-14)
 
 Projet : interpréteur minimal d'un sous-ensemble de Ruby en C17, avec
 contrats natifs (Design by Contract) et sûreté mémoire façon COBOL
@@ -11,7 +11,7 @@ contrats natifs (Design by Contract) et sûreté mémoire façon COBOL
 - Fixtures squelettes contrats/erreurs. Codes de sortie = enum + 1.
 
 ## CP-01 — Squelette, CLI, VM
-- `Makefile` (C17, `-Werror` strict), `build/spinelite` + `libspinelite.a`.
+- `Makefile` (C17, `-Werror` strict), `build/NINA-78` + `libNINA-78.a`.
 - Options : `--contracts`, `--heap-bytes`, `--max-call-depth`,
   `--max-steps`, `--dump-ast`, `--help`, `--version`.
 - Harnais C minimal (`tests/test.h`) + runners shell. `vm_init`/`vm_destroy`
@@ -111,3 +111,95 @@ contrats natifs (Design by Contract) et sûreté mémoire façon COBOL
   chemins d'erreur que les tests dynamiques ne voient pas.
 - Un probe libFuzzer avec `main` en double empêche silencieusement le
   mode fuzz : sonder sans `main`.
+
+## CP-15 — Sémantique Actor gelée et fixtures (feature Actor)
+
+- Sémantique figée dans `docs/grammar.md` §8 (builtins `Actor.spawn("m")`
+  / `<<` / `Actor.receive`, codes 19/20, fin de run : premier crash →
+  code du crash, acteur bloqué → `SP_ERR_LIMIT`), `docs/limitations.md`
+  (LIM-030…035 + limites §2), `docs/contracts.md` §7 (contrats par VM
+  d'acteur). `Actor.spawn` désigne une méthode top-level par chaîne :
+  pas de bloc (`{`/`}` restent `SP_ERR_UNSUPPORTED`).
+- 6 fixtures `tests/actor/actor_*.rb` + `.expect` (worker, pipeline DAG,
+  crash isolé, mailbox pleine, envoi à acteur mort, receive vide) —
+  non câblées dans `run_golden.sh` avant CP-21.
+- Plan : `ACTOR_CODING_PLAN.md` (CP-15…CP-21).
+
+## CP-16 — Mailbox bornée et registre des acteurs
+
+- `src/mailbox.h/.c` : `SpMailbox` (ring buffer FIFO de `SpValue`,
+  capacité bornée `SP_MAILBOX_CAP`, allocation arène uniquement) et
+  `SpRegistry` (table id 1-based -> `SpActor*`, bornée `SP_ACTOR_MAX`).
+- `src/config.h` : `SP_MAILBOX_CAP` 1024, `SP_ACTOR_MAX` 256,
+  `SP_ACTOR_STEP_BUDGET`, `SP_SCHED_TURN_MAX`, `SP_COPY_DEPTH_MAX`.
+- `src/diag.h/.c` : `SP_ERR_MAILBOX_FULL` (exit 19) et
+  `SP_ERR_ACTOR_DEAD` (exit 20) + asserts statiques + noms symboliques.
+- `tests/unit/mailbox_test.c` : FIFO, plein/vide, OOM init, bornes NULL,
+  registre (ajout/retrait/plein). `make test` et `check-alloc` verts.
+
+## CP-17 — Cycle de vie acteur : spawn/destroy, VM+arène privées, crash isolé
+
+- `src/actor.h/.c` : `SpActor` (id, `SpVm` privée, mailbox privée,
+  état, `crash_diag`) ; `SpActorSystem` (registre + pool de
+  `SP_ACTOR_MAX` acteurs + mailbox superviseur, tout dans l'arène du
+  superviseur). `sp_actor_spawn` (VM/arène neuves par acteur),
+  `sp_actor_destroy` (idempotent), `sp_actor_crash` (diagnostic
+  conservé, premier crash enregistré, notification int dans la mailbox
+  superviseur), `sp_actor_system_destroy`.
+- `tests/unit/actor_test.c` : spawn/destroy, limite `SP_ACTOR_MAX`,
+  isolation des arènes (allocation acteur invisible du superviseur),
+  crash isolé + notification + `first_crash` inchangé au 2e crash.
+- `make test` et `make test-asan` verts, `check-alloc` OK.
+
+## CP-18 — Deep-copy de valeurs entre arènes
+
+- `sp_value_deep_copy(dst, src, depth, out)` dans `src/value.c` :
+  nil/bool/int copiés tels quels ; string/array copiés en profondeur
+  dans l'arène destination (profondeur bornée `SP_COPY_DEPTH_MAX`) ;
+  objet/classe → `SP_COPY_UNSUPPORTED` (jamais de pointeur partagé) ;
+  OOM → `SP_COPY_OOM` avec `*out` non modifié (LIM-033).
+- `tests/unit/value_copy_test.c` : scalaires, isolation chaîne/tableau
+  (mutation source sans effet sur la copie), profondeur max, refus
+  objet/classe, OOM sans valeur partielle. `make test`/`test-asan` verts.
+
+## CP-19 — Scheduler coopératif déterministe
+
+- `src/scheduler.h/.c` : `sp_scheduler_run(sys, step)` — un seul thread
+  OS, un pas par acteur prêt et par tour, par id croissant ; aucun
+  rand/temps (déterminisme total). Retour : `SP_SCHED_OK` / `SP_SCHED_CRASH`
+  (crash isolé, les autres acteurs continuent ; `sys->first_crash` fait
+  foi) / `SP_SCHED_LIMIT` (tours max `SP_SCHED_TURN_MAX` ou acteur bloqué
+  sur mailbox vide en fin de run). Le hook `SpActorStepFn` est branché
+  sur l'évaluateur en CP-20.
+- `tests/unit/scheduler_test.c` : ordre round-robin déterministe,
+  crash isolé avec poursuite des autres, acteur bloqué -> LIMIT, NULL.
+- `make test`/`test-asan` verts, `check-alloc` OK.
+
+## CP-20 — Builtins Actor et exécution dans l'acteur
+
+- Syntaxe figée en builtins sans récepteur (aucune production ajoutée) :
+  `actor_spawn("Classe", "methode")` -> handle entier (message « start »
+  déposé), `actor_send(h, v)` (deep-copy CP-18 dans l'arène cible ;
+  `SP_ERR_ACTOR_DEAD`/`SP_ERR_MAILBOX_FULL`/OOM), `actor_receive()`
+  (mailbox de l'acteur courant ; vide -> `SP_ERR_LIMIT`).
+  `<<` n'est pas un token de la grammaire gelée et `def` top-level
+  n'existe pas : la méthode est une méthode d'instance de classe.
+- `src/eval.c` : `sp_eval_attach_actors` + `sp_eval_run_actor` (instancie
+  la classe dans la VM de l'acteur et appelle la méthode).
+- `src/builtins.c` : 3 builtins ; `src/resolve.c` : noms acceptés ;
+  `src/vm.c` : attache le contexte acteur ; `src/main.c` : superviseur +
+  scheduler après le script principal, exit = premier crash.
+- `src/scheduler.c` : un pas réussi termine l'acteur (DEAD).
+- 6 fixtures `tests/actor/` câblées dans `run_golden.sh` : TOUT OK.
+  `make test` et `make test-asan` verts, `check-alloc` OK.
+
+## CP-21 — Tests safety Actor, démo et documentation
+
+- `tests/safety/actor_safety_test.c` (`safety_actor`) : mailbox pleine
+  + OOM injecté au push, deep-copy interrompue par OOM (out inchangé),
+  registre plein (`SP_ACTOR_MAX`), crash isolé avec les autres acteurs
+  RUNNING, scheduler sans crash C. Câblé dans `make test`/`test-asan`.
+- `examples/actor_demo.rb` : chaîne de montage 3 acteurs
+  (`pizza+sauce+baked`), check verbatim dans `run_golden.sh`.
+- `README.md` : section « Feature Actor ». `tests/README.md` à jour.
+- `make test` et `make test-asan` verts, `check-alloc` OK.

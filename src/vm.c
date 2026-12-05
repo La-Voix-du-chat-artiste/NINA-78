@@ -403,5 +403,6 @@ bool sp_vm_run(SpVm *vm, SpAst *ast, SpNodeId program, SpProgram *prog)
     limits.max_steps = vm->opts.max_steps;
     limits.max_call_depth = vm->opts.max_call_depth;
     limits.contracts_disabled = vm->opts.contracts == SP_CONTRACTS_OFF;
+    sp_eval_attach_actors(vm->actor_sys, vm->current_actor); /* CP-20 */
     return sp_eval_program(&vm->arena, &vm->diag, ast, prog, &limits);
 }

@@ -6,14 +6,16 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "actor.h"
+#include "scheduler.h"
 #include "vm.h"
 
-static const char *g_progname = "spinelite";
+static const char *g_progname = "NINA-78";
 
 static void usage(FILE *out)
 {
     fprintf(out,
-        "spinelite %s — interpreteur d'un sous-ensemble de Ruby avec contrats\n"
+        "NINA-78 %s — interpreteur d'un sous-ensemble de Ruby avec contrats\n"
         "usage : %s [options] <script.rb>\n"
         "options :\n"
         "  --contracts=all|off    verification des contrats (defaut : all)\n"
@@ -59,7 +61,7 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
             usage(stdout);
             return 1;
         } else if (strcmp(arg, "--version") == 0) {
-            printf("spinelite %s\n", SP_VERSION);
+            printf("NINA-78 %s\n", SP_VERSION);
             return 1;
         } else if (strcmp(arg, "--dump-ast") == 0) {
             opts->dump_ast = true;
@@ -117,6 +119,7 @@ int main(int argc, char **argv)
     SpVm vm;
     SpVmOptions opts;
     SpProgram prog_table;
+    SpActorSystem actor_sys; /* CP-20 : superviseur (feature Actor) */
     const char *path = NULL;
     int parsed;
 
@@ -134,6 +137,14 @@ int main(int argc, char **argv)
                 g_progname);
         return sp_exit_code(SP_ERR_INTERNAL);
     }
+    /* CP-20 : superviseur des acteurs, attaché à la VM principale. */
+    if (!sp_actor_system_init(&actor_sys, &vm)) {
+        fprintf(stderr, "%s: SP_ERR_INTERNAL: initialisation acteurs impossible\n",
+                g_progname);
+        sp_vm_destroy(&vm);
+        return sp_exit_code(SP_ERR_INTERNAL);
+    }
+    vm.actor_sys = &actor_sys;
 
     /* Lecture du source dans l'arène (CP-03). Les diagnostics d'échec
      * sont imprimés AVANT sp_vm_destroy, qui les efface. */
@@ -189,11 +200,36 @@ int main(int argc, char **argv)
             sp_vm_set_error(&vm, SP_ERR_IO, 0, 0,
                             "erreur d'ecriture sur la sortie du programme");
             sp_diag_print(stderr, path, &vm.diag);
+            sp_actor_system_destroy(&actor_sys);
             sp_vm_destroy(&vm);
             return sp_exit_code(SP_ERR_IO);
         }
     }
 
+    /* CP-20 : ordonnancement coopératif des acteurs après le script
+     * principal (un seul thread OS, déterministe). */
+    if (sp_registry_count(&actor_sys.reg) > 0) {
+        SpSchedStatus sched = sp_scheduler_run(&actor_sys, sp_actor_step);
+
+        (void)fflush(stdout);
+        if (sched == SP_SCHED_CRASH) {
+            /* premier crash notifié au superviseur : code + diagnostic */
+            sp_diag_print(stderr, path, &actor_sys.first_crash_diag);
+            sp_actor_system_destroy(&actor_sys);
+            sp_vm_destroy(&vm);
+            return sp_exit_code(actor_sys.first_crash);
+        }
+        if (sched == SP_SCHED_LIMIT) {
+            sp_vm_set_error(&vm, SP_ERR_LIMIT, 0, 0,
+                            "acteur bloque ou tours max du scheduler atteints");
+            sp_diag_print(stderr, path, &vm.diag);
+            sp_actor_system_destroy(&actor_sys);
+            sp_vm_destroy(&vm);
+            return sp_exit_code(SP_ERR_LIMIT);
+        }
+    }
+
+    sp_actor_system_destroy(&actor_sys);
     sp_vm_destroy(&vm);
     sp_vm_destroy(&vm); /* idempotence */
     return sp_exit_code(SP_ERR_NONE);

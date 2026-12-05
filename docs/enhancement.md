@@ -1,4 +1,4 @@
-# Registre des améliorations — Spinelite
+# Registre des améliorations — NINA-78
 
 Ce document est la file d'attente **explicite** des améliorations connues qui ne
 sont pas des corrections de bug bloquantes. Règle : toute remarque de revue non
@@ -242,7 +242,7 @@ motif).
 
 - **Constat :** `docs/grammar.md` §1 gèle les échappements à `\n`, `\t`, `\\`,
   `\"`, `\0` ; le lexer suit strictement. CRuby interprète en plus `\NNN`
-  octal : `"\01"` y vaut l'octet `0x01`, alors que Spinelite produit NUL + `'1'`
+  octal : `"\01"` y vaut l'octet `0x01`, alors que NINA-78 produit NUL + `'1'`
   (2 octets). Divergence assumée (nouvelle LIM-026) qui peut surprendre un
   portage de code Ruby existant.
 - **Proposition :** si la grammaire est révisée, décoder `[0-7]{1,3}` en un
@@ -317,7 +317,7 @@ motif).
 
 - **Constat :** la grammaire gelée termine toute instruction et toute clause à
   la fin de ligne ; CRuby accepte `a +\n b`, `[1,\n 2]`, `f(\n 1\n)` et
-  l'opérateur en fin de ligne continue l'expression. Spinelite refuse
+  l'opérateur en fin de ligne continue l'expression. NINA-78 refuse
   (`SP_ERR_SYNTAX`). Divergence à documenter (LIM-028).
 - **Proposition :** si la grammaire est révisée, autoriser la continuation
   quand la ligne se termine par un opérateur binaire, une virgule, `(`, `[` ou

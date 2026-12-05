@@ -1,0 +1,4 @@
+12
+stdout:
+still alive
+stderr-pattern: SP_ERR_DIVIDE_BY_ZERO

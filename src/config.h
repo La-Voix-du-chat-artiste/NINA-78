@@ -51,4 +51,17 @@
 #define SP_MAX_NODES ((size_t)65536)
 #define SP_MAX_SYNTAX_DEPTH ((size_t)512)
 
+/* CP-16 — limites de la feature Actor (docs/limitations.md §2,
+ * ACTOR_CODING_PLAN.md) :
+ *  - capacité d'une mailbox d'acteur (messages en attente) ;
+ *  - nombre max d'acteurs vivants simultanément ;
+ *  - budget de pas d'évaluation par tour d'acteur ;
+ *  - nombre max de tours du scheduler coopératif ;
+ *  - profondeur max de deep-copy inter-arènes (CP-18). */
+#define SP_MAILBOX_CAP ((size_t)1024)
+#define SP_ACTOR_MAX ((size_t)256)
+#define SP_ACTOR_STEP_BUDGET ((size_t)100000)
+#define SP_SCHED_TURN_MAX ((size_t)1000000)
+#define SP_COPY_DEPTH_MAX ((size_t)512)
+
 #endif /* SP_CONFIG_H */

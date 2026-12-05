@@ -1,7 +1,7 @@
 # Discovery — un petit interpréteur Ruby en C, avec contrats Eiffel et sécurité inspirée de COBOL
 
 **Statut :** proposition d’architecture, pas encore une implémentation  
-**Nom de travail :** Spinelite (projet distinct de Spinel)  
+**Nom du projet :** NINA-78 (projet distinct de Spinel)  
 **Référence consultée :** Spinel `master`, commit `a376f87618e2e5461fae3e9541d53dd89de84270`, 4 décembre 2026  
 **Langage cible implémenté :** sous-ensemble de Ruby accepté par Spinel, augmenté de clauses de contrat
 
@@ -51,7 +51,7 @@ Les trois garanties centrales sont :
 
 Spinel actuel est un compilateur AOT complet et non un petit interpréteur. Son périmètre comprend notamment les classes, héritage, mixins, blocs, exceptions, collections, regexp, bigints, fibres, threads et GC. Il utilise Prism pour parser Ruby, une `NodeTable` comme frontend stable, puis produit du C.
 
-Il serait donc incorrect de promettre « le Ruby de Spinel » tout entier dans un interpréteur minimal. Ce projet définit un **sous-ensemble strict des constructions que Spinel accepte**. La branche historique `c-version` confirme aussi l’intérêt d’une architecture C simple, mais ses nombreuses tables fixes (`MAX_PARAMS`, `MAX_CLASSES`, etc.) ne doivent pas être copiées telles quelles : chez Spinelite, toute limite fixe doit produire une erreur explicite, jamais une troncature.
+Il serait donc incorrect de promettre « le Ruby de Spinel » tout entier dans un interpréteur minimal. Ce projet définit un **sous-ensemble strict des constructions que Spinel accepte**. La branche historique `c-version` confirme aussi l’intérêt d’une architecture C simple, mais ses nombreuses tables fixes (`MAX_PARAMS`, `MAX_CLASSES`, etc.) ne doivent pas être copiées telles quelles : chez NINA-78, toute limite fixe doit produire une erreur explicite, jamais une troncature.
 
 Références principales :
 
@@ -665,6 +665,31 @@ Les choix recommandés sont déjà tranchés ci-dessus ; seuls ces points mérit
 1. **Syntaxe Eiffel en prologue** recommandée, versus DSL Ruby valide (`require { ... }`, `post { ... }`) si l’usage de Prism devenait impératif.
 2. **Entiers overflow = exception** recommandé, pas de wrap et pas de bigint dans le MVP.
 3. **Arène jusqu’à la fin du script** recommandée pour la simplicité ; si un REPL est exigé dès la première version, remplacer cette décision par un GC dès l’étape 1.
-4. **Nom du langage/projet** : Spinelite est provisoire et ne doit pas laisser croire à un sous-projet officiel de Spinel.
+4. **Nom du langage/projet** : NINA-78 est désormais le nom officiel (renommé depuis Spinelite) et ne doit pas laisser croire à un sous-projet officiel de Spinel.
 
 Le chemin le plus simple qui respecte réellement les deux contraintes est donc : **petit parser dédié + AST arboré + enveloppe de contrats unique + runtime sans pointeurs exposés + arène bornée à nettoyage unique**. Toute extension au-delà de ce noyau doit être justifiée par un besoin de programme, pas par la taille du README actuel de Spinel.
+
+---
+
+## 15. Concurrence : modèle acteur pur inspiré des mailboxes GCOS 8 (Bull DPS 8/9)
+
+### 15.1 Découverte
+
+La découverte retenue pour la concurrence de NINA-78 n'est pas un ajout de threads au-dessus du runtime : c'est l'activation d'un trait spécifique à COBOL sur GCOS 8, transposé tel quel. Sur GCOS 8, la Message Facility (`MSG$CREATE_MAILBOX` / `MSG$SEND` / `MSG$RECEIVE`) donne à chaque processus sa propre mailbox privée et un adressage direct de pair à pair — aucun broker anonyme, aucune mémoire partagée. C'est exactement le modèle acteur de Hewitt (1973) et d'Erlang, que Joe Armstrong a d'ailleurs emprunté à Tandem NonStop, descendant direct de cette discipline mainframe.
+
+### 15.2 Principe retenu : un acteur = un « chef dans sa cuisine verrouillée »
+
+- **L'acteur (le programme COBOL / le chef)** : chaque acteur possède son état privé dans sa propre arène ; personne d'autre n'y entre. Deux acteurs ne peuvent jamais se marcher dessus.
+- **La mailbox (la fente à tickets)** : chaque acteur a une queue privée. Un message y est déposé par `MSG$SEND` et consommé un par un par `MSG$RECEIVE`, séquentiellement, sans verrou ni flag.
+- **Le relais (la chaîne de montage / le DAG)** : l'acteur 1 lit un ticket, calcule, dépose un nouveau ticket dans la mailbox de l'acteur 2, etc. Comme chacun ne traite qu'un ticket à la fois, isolé dans sa pièce, rien ne s'emmêle.
+
+### 15.3 Conséquence pour NINA-78 : zéro multithreading, zéro mémoire partagée
+
+- **Aucun flag de multithreading, aucun mutex, aucune mémoire partagée** entre acteurs : la concurrence est remplacée par une simple délégation au pattern acteur pur.
+- Chaque acteur exécute sa boucle `MSG$RECEIVE → traitement (variables locales uniquement) → MSG$SEND vers la mailbox de réponse`.
+- La correspondance avec SCOOP (Eiffel) est directe : `separate` = acteur sur son propre processeur avec sa queue privée ; l'appel de feature sur un objet `separate` s'empile implicitement dans sa queue ; la réponse asynchrone passe par un objet callback `separate` (la reply mailbox).
+- Côté GCOS 8, on évite délibérément les fichiers partagés avec verrouillage de records (équivalent CICS du shared state) : pas de `FOPEN$` à modes de lock pour l'état inter-processus.
+
+### 15.4 Non-objectif affirmé
+
+Threads, fibres et toute forme de parallélisme à mémoire partagée restent des non-objectifs (cf. §3.2). Toute extension concurrente future devra passer par un nouvel acteur et sa mailbox, jamais par un flag ou un mutex.

@@ -1,4 +1,4 @@
-# Exemple de référence Spinelite — Account
+# Exemple de référence NINA-78 — Account
 # Doit respecter exactement docs/grammar.md et docs/contracts.md.
 #
 # Sortie attendue :

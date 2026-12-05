@@ -42,6 +42,10 @@
 #include "diag.h"
 #include "value.h"
 
+/* CP-20 — déclarations anticipées (actor.h). */
+typedef struct SpActorSystem SpActorSystem;
+typedef struct SpActor SpActor;
+
 /* Statut d'un dispatch de builtin. */
 typedef enum {
     SP_BUILTIN_NONE,   /* nom inconnu ou récepteur incompatible */
@@ -63,7 +67,9 @@ SpBuiltinStatus sp_builtin_dispatch(SpArena *a, SpDiag *diag,
                                     bool has_recv, SpValue recv,
                                     const SpValue *args, size_t argc,
                                     uint32_t line, uint32_t col,
-                                    SpValue *out, bool *ok);
+                                    SpValue *out, bool *ok,
+                                    SpActorSystem *actors,
+                                    SpActor *current_actor);
 
 /* Le nom est-il un builtin sans récepteur ? (utilisé par le resolver
  * pour accepter les appels nus `puts`/`print`.) */

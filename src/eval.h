@@ -52,6 +52,10 @@
 #include "diag.h"
 #include "resolve.h"
 
+/* CP-20 — déclarations anticipées (actor.h inclut vm.h). */
+typedef struct SpActorSystem SpActorSystem;
+typedef struct SpActor SpActor;
+
 /* Type de flux d'une instruction (CP-08 point 5). */
 typedef enum {
     SP_FLOW_VALUE = 0,  /* pas de sortie anticipée */
@@ -78,5 +82,19 @@ typedef struct SpEvalLimits {
  * finale du programme n'est pas publiée (sortie = builtins uniquement). */
 bool sp_eval_program(SpArena *arena, SpDiag *diag, SpAst *ast,
                      SpProgram *prog, const SpEvalLimits *limits);
+
+/* CP-20 — attache le contexte acteur à la prochaine évaluation
+ * (ordonnancement coopératif mono-thread : contexte de fichier).
+ * sys == NULL détache. */
+void sp_eval_attach_actors(SpActorSystem *sys, SpActor *current);
+
+/* CP-20 — exécute la méthode d'instance `method_name` de la classe
+ * `class_name` dans une VM d'acteur : instancie la classe et appelle la
+ * méthode sur l'instance (self = l'objet). true = méthode terminée ;
+ * false = diagnostic dans diag (crash de l'acteur). */
+bool sp_eval_run_actor(SpArena *arena, SpDiag *diag, SpAst *ast,
+                       SpProgram *prog, const SpEvalLimits *limits,
+                       const char *class_name, const char *method_name,
+                       SpActorSystem *sys, SpActor *actor);
 
 #endif /* SP_EVAL_H */
