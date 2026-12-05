@@ -408,3 +408,17 @@ légère que CRuby (~19-32 MiB) ; les 100 000 acteurs culminent à
 ~27 MiB — borné par les vagues de SP_ACTOR_MAX (l'arène alloue par
 blocs de 64 KiB à la demande, le budget 64 MiB/acteur est un plafond,
 jamais pré-alloué). Spinel natif : ~2,8 MiB.
+
+## CP-31 — REGAL, mini-framework web « Rack-like » (SPEC Rack adaptée)
+
+- `String#split(sep)` (séparateur littéral, champs vides conservés,
+  `""` -> `[]`, sep vide -> `SP_ERR_UNSUPPORTED`).
+- `examples/regal.rb` : `Request` (env), `RegalApp` (base acteur :
+  `handle` = read -> parse -> `call(env)` -> sérialise
+  `[status, headers, body]`), `RegalServer` (un acteur app par
+  connexion). `examples/regal_app.rb` : HelloApp (`/`, `/echo`, 404).
+- `tests/run_regal.sh` : concatène regal.rb + regal_app.rb (pas de
+  `require`), vérifie `/`, `/echo?x=1`, 404 via curl -> TOUT OK.
+- Vérifié : `make test` 29x TOUT OK, `make test-asan` TOUT OK,
+  `check-alloc` OK. Spec : `docs/regal_spec.md`, grammar §11,
+  LIM-042/043.

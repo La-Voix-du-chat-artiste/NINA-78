@@ -425,3 +425,17 @@ budget 64 MiB/acteur est un plafond). Voir `examples/each_demo.rb`,
 connexion) **8 349 req/s à -c 1, 21 813 req/s à -c 10, 0 échec** ;
 puma 8.1.4 (ruby 4.0.10) 7 190 req/s à -c 1, 5 975 req/s à -c 10.
 Détails : `DEVLOG.md` (CP-30 suite 2), `docs/grammar.md` §10.
+
+## REGAL : mini-framework web « Rack-like » (CP-31)
+
+Inspiré de la [SPEC Rack](https://rack.github.io/rack/main/SPEC_rdoc.html),
+adapté à NINA-78 (pas de Hash, pas de `require`) — spec complète :
+`docs/regal_spec.md`. Une app REGAL est une `class MonApp < RegalApp`
+avec `call(env) -> [status, headers, body]` ; `env` est un objet
+`Request` (`env.path`, `env.query`, `env.method`, `env.header("Host")`…).
+Nouveau builtin `String#split(sep)`. Le serveur spawne **un acteur par
+connexion** (l'app elle-même, héritant de `RegalApp#handle`) :
+
+```sh
+sh tests/run_regal.sh    # concatène examples/regal.rb + regal_app.rb, teste :8080
+```

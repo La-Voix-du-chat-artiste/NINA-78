@@ -1,0 +1,58 @@
+# SPEC REGAL — mini-framework web « Rack-like » pour NINA-78 (CP-31)
+
+Inspiré de la [SPEC Rack](https://rack.github.io/rack/main/SPEC_rdoc.html),
+adaptée à la grammaire NINA-78 (pas de Hash, pas de `def self`, pas de
+`require`, les objets ne passent pas entre acteurs).
+
+## 1. Contrat d'application
+
+Une application REGAL est une **classe** `class MonApp < RegalApp` qui
+implémente :
+
+```
+call(env) -> [status, headers, body]
+```
+
+- `status` : entier (ex. `200`, `404`).
+- `headers` : `Array` de paires `["Nom", "valeur"]` (remplace le Hash Rack).
+- `body` : `Array` de `String` — répond à `each`, comme le body Rack.
+- `env` : objet `Request` (§2).
+
+## 2. L'env (`Request`)
+
+| méthode Rack | méthode REGAL | contenu |
+|---|---|---|
+| `REQUEST_METHOD` | `env.method` | `"GET"`, `"POST"`, ... |
+| `PATH_INFO` | `env.path` | `"/echo"` |
+| `QUERY_STRING` | `env.query` | `"x=1"` (sans le `?`) |
+| `SERVER_PROTOCOL` | `env.version` | `"HTTP/1.1"` |
+| headers | `env.header("Host")` | recherche linéaire, `nil` si absent |
+| `rack.input` | `env.input` | descripteur TCP (entier) |
+| — | `env.raw` | requête HTTP brute |
+
+## 3. Le serveur (`RegalServer`)
+
+```
+server = RegalServer.new("MonApp", 8080)
+server.serve
+```
+
+Boucle `tcp_accept` bloquante ; **un acteur par connexion** :
+`actor_spawn("MonApp", "handle")` + `actor_send(h, fd)` + `actor_drain()`.
+La classe app hérite de `RegalApp#handle` : lecture (65 536 octets max),
+parsing, `call(env)`, sérialisation `HTTP/1.1 <status> <reason>` +
+`Content-Length` + headers + body, `tcp_close`.
+
+## 3. `String#split(sep)` (CP-31)
+
+Nouveau builtin : `"a,b".split(",")` -> `["a", "b"]`. Séparateur littéral
+1+ octets, sans regex ; champs vides conservés (`"a,b,"` -> 3 champs) ;
+`"".split(sep)` -> `[]` ; séparateur vide -> `SP_ERR_UNSUPPORTED`.
+
+## 4. Limitations propres à REGAL
+
+- Pas de Hash : headers en `Array` de paires, lookup linéaire (`LIM-042`).
+- Valeur d'header tronquée au premier `':'` après le nom (`LIM-042`).
+- Pas de `require` : `tests/run_regal.sh` concatène `examples/regal.rb`
+  + `examples/regal_app.rb` (LIM-043).
+- Sockets bloquants, un seul thread OS, `Connection: close` (LIM-041).

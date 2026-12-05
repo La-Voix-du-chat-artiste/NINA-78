@@ -417,3 +417,19 @@ Mesures de référence (CP-30, `ab` sur :8080, même corps 24 octets,
 -c 1, 21 813 req/s à -c 10, 0 échec** ; puma 8.1.4 (ruby 4.0.10) 7 190
 req/s à -c 1, 5 975 req/s à -c 10 — tableau complet dans `DEVLOG.md`
 (CP-30 suite 2).
+
+## 11. REGAL : mini-framework web « Rack-like » (CP-31)
+
+Nouveau builtin String : `s.split(sep)` -> Array de String (séparateur
+littéral 1+ octets, sans regex ; champs vides conservés ; `"".split(sep)`
+-> `[]` ; sep vide -> `SP_ERR_UNSUPPORTED`).
+
+Framework en pur NINA-78 (`examples/regal.rb`, spec complète :
+`docs/regal_spec.md`) : une application REGAL est une
+`class MonApp < RegalApp` implémentant `call(env) -> [status, headers,
+body]` (headers = Array de paires, body = Array de String). `RegalServer`
+spawne **un acteur (l'app elle-même) par connexion TCP** — les objets
+ne passant pas entre acteurs (LIM-033), la classe app hérite de
+`RegalApp#handle`. Démo : `examples/regal_app.rb` (concaténée à
+`examples/regal.rb` par `tests/run_regal.sh`, pas de `require` en
+NINA-78) — `sh tests/run_regal.sh` vérifie `/`, `/echo?x=1` et une 404.

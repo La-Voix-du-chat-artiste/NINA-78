@@ -176,6 +176,84 @@ static bool fn_length(SpBuiltinCtx *x)
     return false;
 }
 
+/* CP-31 : String#split(sep) -> Array de String. Séparateur littéral
+ * (1+ octets, sans regex). Tous les champs sont conservés, y compris
+ * les vides de fin ("a,b,".split(",") -> ["a","b",""]) ; une chaîne
+ * vide donne un tableau vide (comme CRuby). sep vide -> erreur. */
+static bool fn_split(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpString *sep = NULL;
+    SpArray *out;
+    const char *hay;
+    const char *sep_b;
+    size_t hay_len, sep_len, pos = 0;
+
+    if (!sp_value_as_string(x->recv, &s) ||
+        !sp_value_as_string(x->args[0], &sep)) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "split attend (String, String)");
+        return false;
+    }
+    hay = s->bytes;
+    hay_len = s->len;
+    sep_b = sep->bytes;
+    sep_len = sep->len;
+    if (sep_len == 0) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "split avec separateur vide non supporte");
+        return false;
+    }
+    out = sp_array_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (split)");
+        return false;
+    }
+    if (hay_len == 0) {
+        *x->out = sp_value_array(out); /* "".split(sep) -> [] */
+        return true;
+    }
+    for (;;) {
+        const char *hit = NULL;
+        size_t i;
+
+        for (i = pos; i + sep_len <= hay_len; i++) {
+            if (memcmp(hay + i, sep_b, sep_len) == 0) {
+                hit = hay + i;
+                break;
+            }
+        }
+        if (hit == NULL) {
+            break;
+        }
+        {
+            SpString *field = NULL;
+
+            if (!sp_string_from_bytes(x->arena, hay + pos, (size_t)(hit - (hay + pos)),
+                                     &field) ||
+                !sp_array_push(x->arena, out, sp_value_string(field))) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (split)");
+                return false;
+            }
+        }
+        pos = (size_t)(hit - hay) + sep_len;
+    }
+    {
+        SpString *tail = NULL;
+
+        if (!sp_string_from_bytes(x->arena, hay + pos, hay_len - pos, &tail) ||
+            !sp_array_push(x->arena, out, sp_value_string(tail))) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (split)");
+            return false;
+        }
+    }
+    *x->out = sp_value_array(out);
+    return true;
+}
+
 /* Array#push(*valeurs) : ajoute chaque argument en fin (croissance
  * contrôlée, ordre source) et retourne le récepteur (comme CRuby) ;
  * un échec en cours de route laisse les éléments déjà ajoutés (même
@@ -842,6 +920,8 @@ static const SpBuiltinInfo k_builtins[] = {
     /* String (CP-10) */
     { "length", 6, SP_RECV_STRING, 0, 0, fn_length, NULL },
     { "size",   4, SP_RECV_STRING, 0, 0, fn_length, NULL },
+    /* CP-31 : String#split(sep) -> Array (docs/regal_spec.md) */
+    { "split",  5, SP_RECV_STRING, 1, 1, fn_split,   NULL },
     /* + et == : opérateurs binaires seulement (eval.c : concaténation
      * dans une nouvelle chaîne ; égalité par octets, value.c) — la
      * grammaire refuse un opérateur après '.', aucune entrée ici.

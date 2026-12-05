@@ -752,3 +752,14 @@ source par acteur (~23 µs/acteur) : le prix mesuré de l'isolation.
 ### 16.5 Non-objectifs affirmés
 
 Pas de capture de fermeture (les blocs sont purs), pas de `yield`, pas de `Proc#lambda`/`&:sym`, pas de blocs sur méthodes utilisateur (seul `Array#each` les consomme en CP-26), pas de parallélisme : un seul thread OS, le scheduler coopératif reste le seul ordonnanceur (§15).
+
+## 17. REGAL : un contrat d'application web « Rack-like » (CP-31)
+
+Découverte : la SPEC Rack (app = `call(env)` -> `[status, headers,
+body]`) se transpose telle quelle en NINA-78, avec deux adaptations
+imposées par la grammaire : pas de Hash (env = objet `Request`,
+headers = Array de paires) et pas de passage d'objets entre acteurs
+(LIM-033) — donc **l'application est elle-même l'acteur**
+(`class MonApp < RegalApp`, un spawn par connexion). `String#split`
+(CP-31) suffit à parser la requête HTTP. Voir `docs/regal_spec.md`,
+`examples/regal.rb`, `tests/run_regal.sh`.
