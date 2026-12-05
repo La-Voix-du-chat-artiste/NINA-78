@@ -82,3 +82,12 @@ Chaque acteur possède sa propre VM : les contrats (`require`/`ensure`/`invarian
 - Une précondition/postcondition/invariant fausse **dans un acteur** est un crash d'acteur : l'acteur est détruit (VM + arène), un message d'erreur est déposé dans la mailbox du superviseur, les autres acteurs continuent (`docs/limitations.md` LIM-034).
 - Les clauses de contrat restent pures (pas d'appel utilisateur, pas d'allocation) dans les acteurs comme ailleurs : un contrat ne peut pas envoyer de message (`actor_send`) ni recevoir (`actor_receive()`).
 - `old(...)` capture dans la VM de l'acteur courant uniquement ; aucune capture ne traverse une mailbox (les messages sont des valeurs copiées, pas des références d'exécution).
+
+---
+
+## 8. Contrats et blocs (extension Blocs, CP-22+ — `BLOCK_CODING_PLAN.md`)
+
+- Un **littéral de bloc est interdit dans une clause de contrat** : la liste blanche de pureté (§2) ne l'admet pas -> `SP_ERR_RESOLVE` (« construction interdite dans un contrat »).
+- Un bloc ne peut contenir ni clause de contrat ni `result`/`old` : `return`/`break`/`next` y sont interdits (`SP_ERR_RESOLVE`, `docs/grammar.md` §9.2).
+- Les contrats d'une méthode s'exécutent **avant/après le corps de la méthode**, pas autour de chaque exécution d'un bloc appelé depuis ce corps : `b.call(...)` (CP-25) n'ouvre aucune frontière de contrat. Un bloc exécuté dans un **acteur-bloc** (spawned par `Array#each`, CP-26) s'exécute dans la VM de l'acteur avec les contrats actifs de cette VM, mais le bloc lui-même ne porte aucun contrat.
+- La pureté des blocs (aucune capture de locales englobantes, `DISCOVERY.md` §16.2) est vérifiée au resolver, indépendamment du mode `--contracts=off` : ce n'est pas un contrat, c'est une règle de portée.

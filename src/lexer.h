@@ -13,7 +13,6 @@
  * lexer (ticket point 7, docs/grammar.md §5).
  *
  * Erreurs (première gagne, via SpDiag, formes docs/grammar.md §6) :
- *   - `{`, `}`, `|`                    -> SP_ERR_UNSUPPORTED
  *   - caractère inconnu, NUL brut, chaîne non terminée, échappement
  *     inconnu, `\r` isolé, zéro de tête, ivar mal formé -> SP_ERR_SYNTAX
  *   - token > SP_MAX_TOKEN_BYTES, plus de SP_MAX_TOKENS tokens
@@ -88,6 +87,11 @@ typedef enum {
     SP_TOK_RPAREN,      /* )   */
     SP_TOK_LBRACKET,    /* [   */
     SP_TOK_RBRACKET,    /* ]   */
+    /* CP-23 — blocs (DISCOVERY.md §16) : littéraux { |x| ... } et
+     * blocs attachés à un appel. `|` seul ; `||` reste SP_TOK_OR_OR. */
+    SP_TOK_LBRACE,      /* {   */
+    SP_TOK_RBRACE,      /* }   */
+    SP_TOK_PIPE,        /* |   */
     SP_TOK_KIND_COUNT
 } SpTokenKind;
 

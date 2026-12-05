@@ -107,11 +107,51 @@ static void test_crash_isolated(void)
     sp_vm_destroy(&sup);
 }
 
+/* CP-26 — acteur-bloc : spawn avec noeud de bloc, pas de message
+ * « start », handle enregistré, destroy idempotent. */
+static void test_spawn_block(void)
+{
+    SpVm sup;
+    SpActorSystem sys;
+    SpActor *a;
+
+    ASSERT_TRUE(sp_vm_init(&sup, NULL, "sup.rb"));
+    ASSERT_TRUE(sp_actor_system_init(&sys, &sup));
+    a = sp_actor_spawn_block(&sys, NULL, "a.rb", 42);
+    ASSERT_TRUE(a != NULL);
+    ASSERT_EQ(a->block_node, 42);
+    ASSERT_EQ(a->state, SP_ACTOR_RUNNING);
+    ASSERT_TRUE(a->class_name[0] == '\0');
+    ASSERT_TRUE(a->method_name[0] == '\0');
+    /* pas de message « start » : le premier push est le message de
+     * travail (déposé par Array#each) */
+    ASSERT_TRUE(sp_mailbox_is_empty(&a->mailbox));
+    ASSERT_TRUE(sp_registry_get(&sys.reg, a->id) == a);
+    /* SP_NODE_INVALID refusé */
+    ASSERT_TRUE(sp_actor_spawn_block(&sys, NULL, "a.rb",
+                                     SP_NODE_INVALID) == NULL);
+    /* le mode méthode reste intact : message « start » présent */
+    {
+        SpActor *m = sp_actor_spawn(&sys, NULL, "a.rb", "C", "run");
+
+        ASSERT_TRUE(m != NULL);
+        ASSERT_EQ(m->block_node, SP_NODE_INVALID);
+        ASSERT_EQ(sp_mailbox_len(&m->mailbox), 1);
+        sp_actor_destroy(&sys, m);
+    }
+    sp_actor_destroy(&sys, a);
+    ASSERT_EQ(a->state, SP_ACTOR_DEAD);
+    sp_actor_destroy(&sys, a); /* idempotent */
+    sp_actor_system_destroy(&sys);
+    sp_vm_destroy(&sup);
+}
+
 int main(void)
 {
     test_spawn_destroy();
     test_spawn_limit();
     test_crash_isolated();
+    test_spawn_block();
     if (sp_test_failures == 0) {
         printf("actor_test : TOUT OK\n");
         return 0;

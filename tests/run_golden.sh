@@ -59,7 +59,8 @@ check "erreur arite methode"   9  "" "SP_ERR_ARITY"      "$B tests/errors/classe
 check "erreur ordre string"    5  "" "SP_ERR_UNSUPPORTED" "$B tests/errors/strings_order.rb"
 check "erreur ecriture oob"   10  "" "SP_ERR_INDEX"      "$B tests/errors/arrays_oob_write.rb"
 check "erreur arite builtin"   9  "" "SP_ERR_ARITY"      "$B tests/errors/builtins_bad_arity.rb"
-check "erreur each"            5  "" "Array#each non supporte" "$B tests/errors/arrays_each.rb"
+# CP-26 : `each` existe mais exige un bloc attaché (acteur-par-élément).
+check "erreur each sans bloc"   5  "" "Array#each exige un bloc" "$B tests/errors/arrays_each.rb"
 check "erreur ordre string msg" 5  "" "comparaison d'ordre" "$B tests/errors/strings_order.rb"
 # CP-11 : les contrats s'exécutent. `deposit(50)` réussit (require +
 # ensure + old), `withdraw(110)` réussit (150 -> 40), puis
@@ -109,6 +110,30 @@ fi
     failures=$((failures + 1))
 }
 rm -f "$demo_out" "$demo_err"
+
+# CP-27 : démo blocs — each acteur-par-élément + Block#call, verbatim.
+demo2_out=$(mktemp "${TMPDIR:-/tmp}/NINA-78-demo2.XXXXXX")
+demo2_err=$(mktemp "${TMPDIR:-/tmp}/NINA-78-demo2err.XXXXXX")
+"$B" examples/each_demo.rb >"$demo2_out" 2>"$demo2_err"
+demo2_status=$?
+[ "$demo2_status" -eq 0 ] || {
+    echo "ECHEC [exemple each_demo] : statut $demo2_status != 0"
+    failures=$((failures + 1))
+}
+if [ "$(cat "$demo2_out")" != "1
+2
+3
+42
+7" ]; then
+    echo "ECHEC [exemple each_demo] : stdout attendu '1/2/3/42/7' :"
+    cat "$demo2_out"
+    failures=$((failures + 1))
+fi
+[ ! -s "$demo2_err" ] || {
+    echo "ECHEC [exemple each_demo] : stderr non vide : $(head -1 "$demo2_err")"
+    failures=$((failures + 1))
+}
+rm -f "$demo2_out" "$demo2_err"
 check "steps zero accepte"     0  "" ""              "$B --max-steps=0 tests/golden/core_silent.rb"
 check "contracts off accepte"  0  "" ""              "$B --contracts=off tests/golden/core_silent.rb"
 
@@ -164,6 +189,12 @@ done
 
 # Fixtures actor CP-20 : feature Actor (tests/actor/, sémantique CP-15).
 for rb in tests/actor/*.rb; do
+    golden_fixture "$rb"
+done
+
+# Fixtures blocs CP-23…CP-26 : blocs vivants + Array#each
+# acteur-par-élément (tests/blocks/, sémantique DISCOVERY.md §16).
+for rb in tests/blocks/*.rb; do
     golden_fixture "$rb"
 done
 

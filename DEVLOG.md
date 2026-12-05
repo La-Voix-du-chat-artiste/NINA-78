@@ -203,3 +203,100 @@ contrats natifs (Design by Contract) et sûreté mémoire façon COBOL
   (`pizza+sauce+baked`), check verbatim dans `run_golden.sh`.
 - `README.md` : section « Feature Actor ». `tests/README.md` à jour.
 - `make test` et `make test-asan` verts, `check-alloc` OK.
+
+## CP-22 — Sémantique Blocs gelée (feature Blocs vivants)
+
+- `DISCOVERY.md` §16 : blocs purs (aucune capture de locales
+  englobantes — c'est ce qui rend un bloc délégable à un acteur sans
+  mémoire partagée), `Array#each` acteur-par-élément, benchmark
+  wall-clock 100 000 `while` vs 100 000 acteurs. `BLOCK_CODING_PLAN.md`
+  : tickets CP-22…CP-28.
+
+## CP-23 — Lexer/parser/AST des blocs
+
+- `src/lexer.{h,c}` : tokens `SP_TOK_LBRACE`/`SP_TOK_RBRACE`/`SP_TOK_PIPE`
+  (`|` seul ; `||` reste OR_OR — donc pas de `{|| ...}`, zéro paramètre
+  = `{ ... }`).
+- `src/ast.{h,c}` : `SP_NODE_BLOCK_LIT` (enfants `PARAM*` + `BLOCK`
+  corps) + champ `SpAstNode.block` (bloc attaché, hors liste d'enfants),
+  dump du bloc attaché.
+- `src/parser.c` : `parse_block_lit` en primaire, blocs attachés sur
+  `CALL`/`METHOD_CALL` (4 formes), `expect_terminator` accepte `}`.
+- Tests : `lexer_test` (matrice opérateurs +27), `parser_test`
+  (`test_block_literals`). `tests/errors/lex_pipe`/`lex_brace` passent
+  désormais en `SP_ERR_SYNTAX` côté parser.
+
+## CP-24 — Resolver : portées de blocs pures
+
+- `src/resolve.c` : `resolve_block_lit` (paramètres sans doublon,
+  locales internes au corps uniquement — `collect_assigned` ne descend
+  plus dans un `BLOCK_LIT`), noeud `BLOCK_LIT` : `op` = param_count,
+  `ival` = local_count ; `in_block` : `return`/`break`/`next` refusés ;
+  résolution du champ `block` des appels ; builtins `p`/`clock_ms`
+  acceptés. Tests : `resolve_test` (`test_block_scopes`).
+
+## CP-25 — Valeur bloc, `Block#call`, `p`/`clock_ms`
+
+- `src/value.{h,c}` : `SP_VAL_BLOCK` + `SpBlock { node }` (id de noeud
+  uint32, stable entre arènes), égalité par identité, deep-copy refusé
+  (`SP_COPY_UNSUPPORTED`).
+- `src/eval.c` : évaluation du littéral en valeur bloc ;
+  `eval_block_call` (frame dédié, arité exacte, self repris) ;
+  `sp_eval_run_block` (exécution dans la VM d'un acteur-bloc) ; bloc
+  attaché refusé hors `Array#each` (`SP_ERR_UNSUPPORTED`).
+- `src/builtins.{h,c}` : ctx gagne `ast` + `block` ; builtins `p`
+  (alias `puts`) et `clock_ms` (`CLOCK_MONOTONIC`, benchmark seul).
+  Tests : `eval_test` (`test_block_call`).
+
+## CP-26 — Acteur-bloc et `Array#each` acteur-par-élément
+
+- `src/actor.{h,c}` : `SpActor.block_node`, `sp_actor_spawn_block`
+  (pas de message « start » : le premier push est le message de
+  travail), `sp_actor_step` dispatche vers `sp_eval_run_block`
+  (0 param = ignoré, 1 = message, 2 = message `[élément, index]`).
+- `src/builtins.c` `fn_each` : un acteur spawned par élément,
+  deep-copy du message dans l'arène de l'acteur ; pool plein -> drain
+  du scheduler (vagues de `SP_ACTOR_MAX`) ; drain final avant retour ;
+  retourne le récepteur ; crash -> diagnostic du premier crash propagé.
+- Test standard : `[1,2,3].each { |x| p(x) }` -> 1/2/3, exit 0.
+  Test : `actor_test` (`test_spawn_block`).
+
+## CP-27 — Tests, exemples
+
+- 10 fixtures `tests/blocks/` câblées dans `run_golden.sh` (each
+  basique/index/vide/multi-lignes, `Block#call`, crash d'acteur-bloc
+  exit 12, bloc pur `SP_ERR_NAME`, `return` dans un bloc, bloc hors
+  each, arité `call`) + check verbatim `examples/each_demo.rb`
+  (1/2/3/42/7). Déterminisme vérifié : 1 000 éléments -> sortie
+  ordonnée 0..999, deux runs identiques.
+- `examples/bench_each.rb` : benchmark 100 000 vs 100 000.
+
+## CP-28 — Docs finales + benchmark mesuré
+
+- `docs/grammar.md` §9 (syntaxe/sémantique/erreurs des blocs + §9.4
+  benchmark), EBNF à jour, exemples §7 corrigés ; `docs/limitations.md`
+  LIM-036…LIM-040 + §6 ; `docs/contracts.md` §8 ; `README.md` section
+  « Feature Blocs vivants » ; `tests/README.md`.
+- **Benchmark mesuré** (macOS arm64, `-O2`, `examples/bench_each.rb`) :
+  100 000 itérations `while` ≈ **12 ms** ; 100 000 acteurs spawned par
+  `each` ≈ **2 295 ms** (~23 µs/acteur : VM + arène privées, re-parse
+  de la source par acteur — aucun AST partagé autorisé, §15.3). Soit
+  ~190x le coût d'une itération de boucle : le prix honnête de
+  l'isolation acteur. Hors fixtures golden (non déterministe).
+- **Comparaison CRuby mesurée** (même machine, `ruby 3.0.0p0`,
+  `tmp/bench_cruby.rb` équivalent, `CLOCK_MONOTONIC`) : boucle
+  `while` 100 000 ≈ **3,0 ms** (NINA-78 ≈ **4×** plus lent —
+  tree-walking vs VM à bytecode, écart attendu) ; `a.each { |x| ... }`
+  100 000 ≈ **3,8 ms** sous CRuby (bloc exécuté en ligne, boucle C,
+  zéro allocation par élément) contre **~2 290 ms** pour 100 000
+  acteurs NINA-78, soit ≈ **600×** le `each` de CRuby.
+- **Comparaison étendue (corps accumulant `s += i + 1`, contrôle
+  `10000100000`, 100 000 itérations)** :
+  NINA-78 : while **13 ms**, each-acteur **2 344 ms** ;
+  CRuby 3.0.0p0 : **3,6 / 4,0 ms** ; CRuby 4.0.10 (rvm) : **3,4 / 4,0 ms**
+  (`--yjit` : 3,4 / 3,2 ms) ; **Spinel AOT** (`spinel bench_fair.rb -o
+  bench_fair_spinel`, binaire natif `-O2`, inférence whole-program) :
+  **0,05 / 0,10 ms**. Soit NINA-78 while ≈ 4× CRuby 4.0.10 et ≈ 260×
+  Spinel ; each-acteur ≈ 580× CRuby et ≈ 23 000× Spinel.
+- `make test` : 29× TOUT OK ; `make test-asan` vert ; `check-alloc` OK
+  (allocation uniquement dans `arena.c`).

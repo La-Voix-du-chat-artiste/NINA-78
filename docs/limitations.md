@@ -93,9 +93,18 @@ Les tailles C passent par `checked.h` (jamais de `SIZE_MAX` implicite).
 
 GC, REPL, threads, Fibonacci de typing dynamique avancé, méthodes
 privées/publiques, modules/mixins, exceptions utilisateur (`raise`/
-`rescue`), blocs/`Proc`/lambda, symboles, hashes, splats, kwargs,
+`rescue`), captures de fermeture (`Proc`/lambda avec environnement),
+`yield`, symboles, hashes, splats, kwargs,
 chaînes mutables in-place (`String#<<`), lecture de flux non seekable
 (E-014/E-010), `--stats` (E-017), `--dump-tokens` réel (E-007).
+
+**Blocs (CP-22…CP-28, `DISCOVERY.md` §16) :** les blocs sont supportés
+mais **purs** — pas de capture de locales englobantes (LIM-036) ;
+`return`/`break`/`next` interdits dans un bloc (LIM-037) ; seul
+`Array#each` consomme un bloc attaché, et **un acteur est spawned par
+élément** (LIM-038) ; `clock_ms()` est non déterministe et réservé aux
+benchmarks (LIM-039) ; un bloc ne traverse pas entre acteurs par
+deep-copy (LIM-040).
 
 **Concurrence :** threads OS, fibres et mémoire partagée restent hors
 périmètre, y compris après la feature Actor. La seule forme de
@@ -147,4 +156,9 @@ utilisable dans ce document :
 - **LIM-032** (nombre d'acteurs borné à `SP_ACTOR_MAX` ; envoi vers acteur terminé → `SP_ERR_ACTOR_DEAD`) : §2.
 - **LIM-033** (messages = deep-copy inter-arènes, profondeur bornée `SP_COPY_DEPTH_MAX` ; aucun pointeur partagé ; copie abortée sans modifier la destination en cas d'OOM ; objets et classes refusés à la copie — `SP_COPY_UNSUPPORTED`) : §2/§3.
 - **LIM-034** (crash d'un acteur isolé : VM/arène détruites, erreur notifiée au superviseur, les autres acteurs continuent ; pas de « let it crash » avec reprise automatique) : §6.
-- **LIM-035** (`actor_spawn("Classe", "methode")` désigne une méthode d'instance par deux chaînes ; pas de `def` top-level ni de bloc passé à spawn, `{`/`}` restent `SP_ERR_UNSUPPORTED`) : `docs/grammar.md` §8.
+- **LIM-035** (`actor_spawn("Classe", "methode")` désigne une méthode d'instance par deux chaînes ; pas de `def` top-level) : `docs/grammar.md` §8. (Depuis CP-23, `{`/`}`/`|` sont des tokens de bloc valides — voir §9.)
+- **LIM-036** (blocs purs : aucune capture de locales/paramètres englobants ; référence -> `SP_ERR_NAME` au resolver) : `docs/grammar.md` §9.2, `DISCOVERY.md` §16.2.
+- **LIM-037** (`return`/`break`/`next` interdits dans un bloc -> `SP_ERR_RESOLVE`) : `docs/grammar.md` §9.2.
+- **LIM-038** (`Array#each { |x| ... }` spawne un acteur par élément, exécuté en vagues de `SP_ACTOR_MAX` avec drain du scheduler ; synchrone, ordre déterministe ; bloc `each` limité à 0/1/2 paramètres) : `docs/grammar.md` §9.3.
+- **LIM-039** (`clock_ms()` non déterministe : benchmark uniquement, jamais en fixture golden) : `docs/grammar.md` §9.4.
+- **LIM-040** (un bloc ne se deep-copy pas entre arènes — `SP_COPY_UNSUPPORTED` ; seul l'id de noeud, stable entre arènes, est transmis à un acteur-bloc) : `docs/grammar.md` §9.3, `src/value.c`.

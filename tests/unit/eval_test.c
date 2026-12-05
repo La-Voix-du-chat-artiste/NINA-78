@@ -634,6 +634,41 @@ static void test_api_guards(void)
     sp_arena_destroy(&a);
 }
 
+/* CP-25 — valeur bloc et Block#call (exécution locale synchrone).
+ * Array#each n'est pas testé ici : il exige le superviseur d'acteurs
+ * (couvert par les fixtures golden tests/blocks/). */
+static void test_block_call(void)
+{
+    SpArena a;
+    SpDiag diag = {0};
+
+    ASSERT_TRUE(sp_arena_init(&a, 1 << 20));
+    /* b.call(41) exécute le corps et retourne sa valeur implicite */
+    ASSERT_TRUE(eval_str(&a, &diag, "b = {|i| i + 1}\np(b.call(41))\n",
+                         NULL));
+    /* bloc sans paramètre */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(eval_str(&a, &diag, "c = { p(7) }\nc.call()\n", NULL));
+    /* arité exacte exigée */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(!eval_str(&a, &diag, "b = {|i| i}\nb.call(1, 2)\n", NULL));
+    ASSERT_STATUS(diag.code, sp_exit_code(SP_ERR_ARITY));
+    /* méthode inconnue sur un bloc */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(!eval_str(&a, &diag, "b = {|i| i}\nb.foo(1)\n", NULL));
+    ASSERT_STATUS(diag.code, sp_exit_code(SP_ERR_NAME));
+    /* bloc attaché sur un appel sans récepteur -> refusé */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(!eval_str(&a, &diag, "puts(1) { |x| p(x) }\n", NULL));
+    ASSERT_STATUS(diag.code, sp_exit_code(SP_ERR_UNSUPPORTED));
+    /* bloc attaché sur une méthode non-each -> refusé */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(!eval_str(&a, &diag, "a = [1]\na.push(2) { |x| p(x) }\n",
+                          NULL));
+    ASSERT_STATUS(diag.code, sp_exit_code(SP_ERR_UNSUPPORTED));
+    sp_arena_destroy(&a);
+}
+
 int main(void)
 {
     SP_TEST_BEGIN_RUN("eval_test");
@@ -648,5 +683,6 @@ int main(void)
     test_step_limit();
     test_oom_paths();
     test_api_guards();
+    test_block_call();
     SP_TEST_END_RUN();
 }

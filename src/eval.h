@@ -97,4 +97,14 @@ bool sp_eval_run_actor(SpArena *arena, SpDiag *diag, SpAst *ast,
                        const char *class_name, const char *method_name,
                        SpActorSystem *sys, SpActor *actor);
 
+/* CP-26 — exécute un littéral de bloc dans une VM d'acteur (acteur-bloc
+ * spawned par Array#each) : `message` est le paramètre du bloc
+ * (0 param = ignoré ; 1 param = message ; >= 2 params = message
+ * tableau, liaison positionnelle). true = bloc terminé ; false =
+ * diagnostic dans diag (crash de l'acteur). */
+bool sp_eval_run_block(SpArena *arena, SpDiag *diag, SpAst *ast,
+                       SpProgram *prog, const SpEvalLimits *limits,
+                       SpNodeId block_node, SpValue message,
+                       SpActorSystem *sys, SpActor *actor);
+
 #endif /* SP_EVAL_H */

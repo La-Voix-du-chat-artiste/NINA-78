@@ -693,3 +693,61 @@ La découverte retenue pour la concurrence de NINA-78 n'est pas un ajout de thre
 ### 15.4 Non-objectif affirmé
 
 Threads, fibres et toute forme de parallélisme à mémoire partagée restent des non-objectifs (cf. §3.2). Toute extension concurrente future devra passer par un nouvel acteur et sa mailbox, jamais par un flag ou un mutex.
+
+---
+
+## 16. Blocs « vraiment vivants » : `{|i| p(i)}` et `Array#each` acteur-par-élément
+
+### 16.1 Découverte
+
+Le MVP gelait les blocs (`{`, `}`, `|` -> `SP_ERR_UNSUPPORTED` au lexer) parce que la grammaire ne savait pas quoi en faire. La feature Actor (CP-15…CP-21) change la donne : puisqu'un acteur est déjà « un chef dans sa cuisine verrouillée » qui ne communique que par messages, un **bloc peut devenir l'unité de travail envoyée à un acteur**. Le pattern GCOS 8 `MSG$RECEIVE → traitement (variables locales uniquement) → MSG$SEND` se transpose exactement : le corps du bloc ne manipule que ses propres variables locales et son paramètre, exactement ce qu'un acteur peut exécuter isolément.
+
+Conséquence sémantique forte : un bloc NINA-78 est **pur** — aucune capture de locales englobantes. C'est une contrainte volontaire, pas une limitation subie : c'est ce qui garantit qu'un bloc est copiable/migrable vers n'importe quel acteur sans jamais partager de mémoire (cohérent avec §15.3 : zéro mémoire partagée).
+
+### 16.2 Sémantique retenue (gelée en CP-22)
+
+1. **Littéral de bloc** (expression primaire) : `{ |x, y| ... }` ou `{ ... }` (zéro paramètre ; `{|| ...}` n'existe pas car `||` lexique toujours en `SP_TOK_OR_OR`). Produit une **valeur de première classe** (`SP_VAL_BLOCK`).
+2. **Bloc attaché à un appel** : `recv.m(args) { |x| ... }`, `recv.m { |x| ... }`, `m(args) { ... }`, `m { ... }`.
+3. **Appel local d'un bloc** : `b = {|x| ...}` puis `b.call(args)` — exécution synchrone dans la VM courante, arité exacte (`SP_ERR_ARITY` sinon). Seul `call` existe sur un bloc.
+4. **Bloc pur** : le corps résout uniquement ses paramètres, ses locales internes (affectations du corps), les ivars de `self`, les méthodes de la classe de `self` et les builtins. Toute référence à une locale/paramètre englobant -> `SP_ERR_NAME` au resolve. `return`/`break`/`next` interdits dans un bloc (`SP_ERR_RESOLVE`).
+5. **`Array#each { |x| ... }` — le test standard — est acteur-par-élément** : pour chaque élément, `each` **spawne un acteur-bloc**, lui envoie l'élément comme message (deep-copy CP-18, jamais de pointeur partagé), l'acteur exécute le corps du bloc avec le paramètre lié puis meurt. `{|x, i| ...}` à deux paramètres reçoit `[élément, index]`. `each` retourne le récepteur (sémantique Ruby) et est **synchrone** : quand le pool atteint `SP_ACTOR_MAX`, le scheduler coopératif est drainé (exécution par vagues bornées), puis un drain final a lieu avant le retour — ordre de sortie déterministe = ordre du tableau, mémoire bornée.
+6. **Erreurs** : bloc attaché sur une autre méthode que `Array#each` -> `SP_ERR_UNSUPPORTED` ; `each` sans bloc -> `SP_ERR_UNSUPPORTED` ; bloc `each` de plus de 2 paramètres -> `SP_ERR_ARITY` ; crash d'un acteur-bloc pendant `each` -> le run échoue avec le code du **premier crash** (propagation du diagnostic superviseur, comme CP-20).
+7. **Builtins ajoutés** : `p(...)` (alias de `puts(...)`, pour écrire `{|i| p(i)}`) et `clock_ms()` (millisecondes monotones, **benchmark uniquement**, jamais en fixture golden car non déterministe).
+
+### 16.3 Pourquoi acteur-par-élément et pas une boucle interne
+
+Une boucle `while` interne serait plus rapide (c'est précisément ce que mesure le benchmark §16.4) mais elle réintroduirait du travail séquentiel partagé dans le thread principal, contraire à l'orientation « Actor first ». `each` délègue : le thread principal ne fait que poster des tickets (spawn + send), le scheduler coopératif exécute les acteurs un par un, chacun isolé dans sa VM/arène. Le coût mesuré est le prix honnête de l'isolation — c'est le compromis assumé du langage.
+
+### 16.4 Benchmark « mur » (wall-clock) : 100 000 `for` vs 100 000 acteurs
+
+Méthodologie (`examples/bench_each.rb`, hors golden) : un tableau de 100 000 entiers est construit une fois ; puis
+- (a) une boucle `while` de 100 000 itérations exécutant le même corps de commandes, encadrée par `clock_ms()` ;
+- (b) `a.each { |x| ... }` avec le même corps, soit **100 000 acteurs spawned** (en vagues de `SP_ACTOR_MAX`), encadrée par `clock_ms()`.
+
+Le script imprime les deux durées en ms. Les mesures constatées au gel de la feature sont consignées dans `DEVLOG.md` (CP-28) : elles varient selon la machine et ne figurent dans aucune fixture déterministe.
+
+**Comparaison mesurée** (même machine arm64, même corps accumulant
+`s += i + 1` / `t += x + 1` sur 100 000 itérations, valeur de contrôle
+`10000100000` ; `Process.clock_gettime(CLOCK_MONOTONIC)` côté CRuby,
+`clock_ms()` côté NINA-78) :
+
+| Runtime (100 000 itérations) | `while` | `each { |x| ... }` |
+|---|---:|---:|
+| NINA-78 (tree-walking, `-O2`) | ~13 ms | ~2 344 ms (**100 000 acteurs spawned**) |
+| CRuby 3.0.0p0 | ~3,6 ms | ~4,0 ms |
+| CRuby 4.0.10 | ~3,4 ms | ~4,0 ms |
+| CRuby 4.0.10 `--yjit` | ~3,4 ms | ~3,2 ms |
+| **Spinel AOT** (compilé en natif `-O2`) | **~0,05 ms** | **~0,10 ms** |
+
+Lecture : la boucle `while` de NINA-78 est ≈ 4× plus lente que CRuby
+4.0.10 (tree-walking vs VM à bytecode, écart attendu) et ≈ 260× plus
+lente que le binaire compilé par Spinel (inférence de types
+whole-program -> boucle C spécialisée int64). Le `each` acteur-par-élément
+de NINA-78 (~2,3 s) est ≈ 580× le `each` en ligne de CRuby (bloc appelé
+par une boucle C, zéro allocation par élément) et ≈ 23 000× le `each`
+compilé Spinel. Le surcoût acteur = VM + arène privées + re-parse de la
+source par acteur (~23 µs/acteur) : le prix mesuré de l'isolation.
+
+### 16.5 Non-objectifs affirmés
+
+Pas de capture de fermeture (les blocs sont purs), pas de `yield`, pas de `Proc#lambda`/`&:sym`, pas de blocs sur méthodes utilisateur (seul `Array#each` les consomme en CP-26), pas de parallélisme : un seul thread OS, le scheduler coopératif reste le seul ordonnanceur (§15).

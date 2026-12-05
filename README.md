@@ -358,3 +358,39 @@ actor_send(w, "hello")             # deep-copy dans la mailbox de w
 Voir `examples/actor_demo.rb` (chaîne de montage 3 acteurs) et
 `tests/actor/` (fixtures golden). Codes 19/20 : `SP_ERR_MAILBOX_FULL` /
 `SP_ERR_ACTOR_DEAD` (`docs/grammar.md` §6/§8).
+
+## Feature Blocs vivants (CP-22…CP-28)
+
+`{|i| p(i)}` fonctionne vraiment (`DISCOVERY.md` §16,
+`BLOCK_CODING_PLAN.md`) : un littéral de bloc est une **valeur de
+première classe** (`b = {|i| ...}` puis `b.call(i)`), et
+`Array#each { |x| ... }` — le test standard — **spawne un acteur par
+élément** : chaque élément est deep-copié dans la mailbox d'un
+acteur-bloc qui exécute le corps puis meurt. Les blocs sont **purs**
+(pas de capture de locales englobantes), ce qui les rend délégables à
+un acteur sans mémoire partagée. `each` est synchrone et déterministe
+(vagues de `SP_ACTOR_MAX`), retourne le récepteur.
+
+```ruby
+a = [1, 2, 3]
+a.each { |x| p(x) }        # 1 / 2 / 3 — un acteur spawned par élément
+b = {|i| i + 1}
+p(b.call(41))              # 42 — appel local synchrone du bloc
+```
+
+Benchmark wall-clock (`examples/bench_each.rb`, `clock_ms()`) —
+100 000 itérations, même corps accumulant, contrôle `10000100000` :
+
+| Runtime | `while` 100 000 | `each` 100 000 |
+|---|---:|---:|
+| NINA-78 (`-O2`) | ~13 ms | ~2 344 ms (100 000 acteurs spawned) |
+| CRuby 3.0.0p0 | ~3,6 ms | ~4,0 ms |
+| CRuby 4.0.10 (`--yjit` : 3,4 / 3,2 ms) | ~3,4 ms | ~4,0 ms |
+| Spinel AOT (natif `-O2`) | ~0,05 ms | ~0,10 ms |
+
+Le `each` acteur-par-élément coûte ~23 µs/acteur (VM + arène privées,
+re-parse de la source, message deep-copié) : ≈ 580× le `each` en ligne
+de CRuby, ≈ 23 000× le `each` compilé Spinel — le prix mesuré de
+l'isolation, aucun AST/mémoire partagée (§15.3). Voir
+`examples/each_demo.rb`, `tests/blocks/` (fixtures golden),
+`docs/grammar.md` §9 et `DISCOVERY.md` §16.4.

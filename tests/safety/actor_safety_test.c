@@ -110,11 +110,51 @@ static void test_registry_full_and_crash(void)
     sp_vm_destroy(&sup);
 }
 
+/* CP-26 — acteurs-bloc : pool plein avec spawn_block, pas de message
+ * « start », crash isolé d'un acteur-bloc, destroy idempotent. */
+static void test_block_actors(void)
+{
+    SpVm sup;
+    SpActorSystem sys;
+    size_t i;
+
+    ASSERT_TRUE(sp_vm_init(&sup, NULL, "sup.rb"));
+    ASSERT_TRUE(sp_actor_system_init(&sys, &sup));
+    for (i = 0; i < SP_ACTOR_MAX; i++) {
+        SpActor *a = sp_actor_spawn_block(&sys, NULL, "a.rb", 7);
+
+        ASSERT_TRUE(a != NULL);
+        ASSERT_EQ(a->block_node, 7);
+        /* pas de message « start » dans un acteur-bloc */
+        ASSERT_TRUE(sp_mailbox_is_empty(&a->mailbox));
+    }
+    ASSERT_TRUE(sp_actor_spawn_block(&sys, NULL, "a.rb", 7) == NULL);
+
+    /* crash du premier acteur-bloc : les autres restent RUNNING */
+    {
+        SpActor *first = sp_registry_get(&sys.reg, 1);
+
+        ASSERT_TRUE(first != NULL);
+        sp_vm_set_error(&first->vm, SP_ERR_DIVIDE_BY_ZERO, 1, 1, "zero");
+        sp_actor_crash(&sys, first, SP_ERR_DIVIDE_BY_ZERO);
+        ASSERT_EQ(first->state, SP_ACTOR_DEAD);
+        ASSERT_EQ(sp_registry_count(&sys.reg), SP_ACTOR_MAX - 1);
+        ASSERT_TRUE(sp_registry_get(&sys.reg, 2) != NULL);
+        ASSERT_EQ(sp_registry_get(&sys.reg, 2)->state, SP_ACTOR_RUNNING);
+    }
+    ASSERT_TRUE(sp_scheduler_run(&sys, noop_step) == SP_SCHED_CRASH);
+    ASSERT_EQ(sys.first_crash, SP_ERR_DIVIDE_BY_ZERO);
+
+    sp_actor_system_destroy(&sys);
+    sp_vm_destroy(&sup);
+}
+
 int main(void)
 {
     test_mailbox_full_and_oom();
     test_deep_copy_oom_midway();
     test_registry_full_and_crash();
+    test_block_actors();
     if (sp_test_failures == 0) {
         printf("safety_actor : TOUT OK\n");
         return 0;

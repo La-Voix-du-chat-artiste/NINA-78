@@ -39,6 +39,7 @@
 #include <stddef.h>
 
 #include "arena.h"
+#include "ast.h"
 #include "diag.h"
 #include "value.h"
 
@@ -61,7 +62,12 @@ typedef enum {
  * Les argc arguments sont déjà évalués (ordre source). En cas
  * d'arité incorrecte, la fonction C n'est jamais appelée (diag posé
  * avec la position line/col de l'appel). *out reçoit la valeur de
- * retour (nil pour puts/print). */
+ * retour (nil pour puts/print).
+ *
+ * CP-25/CP-26 — `ast` et `block` : AST courant et bloc attaché à
+ * l'appel (SP_NODE_INVALID si aucun). Seul `Array#each` consomme un
+ * bloc (acteur-par-élément) ; les autres builtins l'ignorent (l'éval
+ * refuse un bloc attaché hors each avant le dispatch). */
 SpBuiltinStatus sp_builtin_dispatch(SpArena *a, SpDiag *diag,
                                     const char *name, size_t name_len,
                                     bool has_recv, SpValue recv,
@@ -69,7 +75,8 @@ SpBuiltinStatus sp_builtin_dispatch(SpArena *a, SpDiag *diag,
                                     uint32_t line, uint32_t col,
                                     SpValue *out, bool *ok,
                                     SpActorSystem *actors,
-                                    SpActor *current_actor);
+                                    SpActor *current_actor,
+                                    const SpAst *ast, SpNodeId block);
 
 /* Le nom est-il un builtin sans récepteur ? (utilisé par le resolver
  * pour accepter les appels nus `puts`/`print`.) */

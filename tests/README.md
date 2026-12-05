@@ -46,6 +46,11 @@ Les programmes valides se terminent par le code `0`. Les refus statiques (syntax
   `actor_spawn` / `actor_send` / `actor_receive` en CP-20, **câblées
   dans `run_golden.sh` depuis CP-20**. Format `.expect` identique à
   `tests/golden/`.
+- `tests/blocks/` — fixtures de la feature Blocs vivants (CP-22…CP-28,
+  `BLOCK_CODING_PLAN.md`, `DISCOVERY.md` §16) : `Array#each`
+  acteur-par-élément, `Block#call`, blocs purs, erreurs (bloc sans
+  `each`, `return` dans un bloc, crash d'acteur-bloc…), **câblées dans
+  `run_golden.sh` depuis CP-27**. Format `.expect` identique.
 - `tests/golden/` — sorties de programmes complets. Les fixtures
   `core_*.rb` + `core_*.expect` (CP-08) sont exécutées par
   `tests/run_golden.sh` : code de sortie, stdout verbatim, motif stderr.

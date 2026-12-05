@@ -680,8 +680,10 @@ static void test_parser_fixtures(void)
     check_fixture("int64_min_negated", SP_ERR_INTEGER_OVERFLOW);
     check_fixture("unsupported_super", SP_ERR_SYNTAX);
     check_fixture("unsupported_float_literal", SP_ERR_SYNTAX);
-    check_fixture("lex_brace", SP_ERR_UNSUPPORTED);
-    check_fixture("lex_pipe", SP_ERR_UNSUPPORTED);
+    /* CP-23 : '{' et '|' lexient désormais (blocs) ; ces sources
+     * échouent au PARSE (pas de production hash / '|' binaire). */
+    check_fixture("lex_brace", SP_ERR_SYNTAX);
+    check_fixture("lex_pipe", SP_ERR_SYNTAX);
 }
 
 /* Deux classes avec des corps de méthodes : le premier corps ne doit
@@ -840,6 +842,106 @@ static void test_bang_precedence(void)
     sp_arena_destroy(&a);
 }
 
+/* CP-23 — littéraux de bloc et blocs attachés à un appel. */
+static void test_block_literals(void)
+{
+    SpArena a;
+    SpDiag diag = {0};
+    SpAst ast;
+    SpNodeId prog;
+    const char *src =
+        "a = [1, 2]\n"
+        "a.each { |x| puts(x) }\n"
+        "b = {|i| puts(i)}\n"
+        "c = { puts(1) }\n"
+        "a.each() { |x, i| puts(x) }\n"
+        "foo(1) { |x| puts(x) }\n";
+
+    ASSERT_TRUE(sp_arena_init(&a, 1 << 20));
+    prog = parse_str(&a, &diag, src, &ast);
+    ASSERT_TRUE(prog != SP_NODE_INVALID);
+    if (prog != SP_NODE_INVALID) {
+        SpAstNode *p = nodep(&ast, prog);
+        size_t n = 0;
+        SpNodeId c;
+
+        for (c = p->first_child; c != SP_NODE_INVALID;
+             c = nodep(&ast, c)->next_sibling) {
+            n++;
+        }
+        ASSERT_EQ(n, 6); /* 6 instructions de premier niveau */
+        /* stmt 1 : method_call each avec bloc attaché (1 param) */
+        {
+            SpNodeId s1 = sp_ast_child(&ast, p, 1);
+            SpAstNode *mc = nodep(&ast, sp_ast_child(&ast, nodep(&ast, s1), 0));
+            SpAstNode *bl;
+
+            ASSERT_EQ(mc->kind, SP_NODE_METHOD_CALL);
+            ASSERT_TRUE(mc->block != SP_NODE_INVALID);
+            bl = nodep(&ast, mc->block);
+            ASSERT_EQ(bl->kind, SP_NODE_BLOCK_LIT);
+            ASSERT_EQ(nodep(&ast, bl->first_child)->kind, SP_NODE_PARAM);
+            /* le bloc n'est PAS un enfant de l'appel (args = 0) */
+            ASSERT_EQ(sp_ast_child(&ast, mc, 1), SP_NODE_INVALID);
+        }
+        /* stmt 2 : assign avec littéral de bloc en valeur */
+        {
+            SpNodeId s2 = sp_ast_child(&ast, p, 2);
+            SpNodeId asg = sp_ast_child(&ast, nodep(&ast, s2), 0);
+            SpNodeId bl = sp_ast_child(&ast, nodep(&ast, asg), 1);
+
+            ASSERT_EQ(nodep(&ast, asg)->kind, SP_NODE_ASSIGN);
+            ASSERT_EQ(nodep(&ast, bl)->kind, SP_NODE_BLOCK_LIT);
+        }
+        /* stmt 3 : bloc sans paramètre (corps = seul enfant BLOCK) */
+        {
+            SpNodeId s3 = sp_ast_child(&ast, p, 3);
+            SpNodeId asg = sp_ast_child(&ast, nodep(&ast, s3), 0);
+            SpNodeId bl = sp_ast_child(&ast, nodep(&ast, asg), 1);
+            SpAstNode *bn = nodep(&ast, bl);
+
+            ASSERT_EQ(bn->kind, SP_NODE_BLOCK_LIT);
+            ASSERT_EQ(nodep(&ast, bn->first_child)->kind, SP_NODE_BLOCK);
+        }
+        /* stmt 4 : each() avec bloc à 2 paramètres */
+        {
+            SpNodeId s4 = sp_ast_child(&ast, p, 4);
+            SpAstNode *mc = nodep(&ast, sp_ast_child(&ast, nodep(&ast, s4), 0));
+            SpAstNode *bl = nodep(&ast, mc->block);
+            size_t params = 0;
+            SpNodeId k;
+
+            ASSERT_EQ(mc->kind, SP_NODE_METHOD_CALL);
+            for (k = bl->first_child; k != SP_NODE_INVALID;
+                 k = nodep(&ast, k)->next_sibling) {
+                if (nodep(&ast, k)->kind == SP_NODE_PARAM) {
+                    params++;
+                }
+            }
+            ASSERT_EQ(params, 2);
+        }
+        /* stmt 5 : appel sans récepteur avec bloc attaché */
+        {
+            SpNodeId s5 = sp_ast_child(&ast, p, 5);
+            SpAstNode *call = nodep(&ast, sp_ast_child(&ast, nodep(&ast, s5), 0));
+
+            ASSERT_EQ(call->kind, SP_NODE_CALL);
+            ASSERT_TRUE(call->block != SP_NODE_INVALID);
+            ASSERT_EQ(nodep(&ast, call->block)->kind, SP_NODE_BLOCK_LIT);
+        }
+    }
+    /* erreurs de syntaxe de blocs */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(parse_str(&a, &diag, "a = { |x puts(x) }\n", &ast) ==
+                SP_NODE_INVALID);
+    ASSERT_STATUS(diag.code, sp_exit_code(SP_ERR_SYNTAX));
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(parse_str(&a, &diag, "a = { |x| puts(x)\n", &ast) ==
+                SP_NODE_INVALID);
+    ASSERT_STATUS(diag.code, sp_exit_code(SP_ERR_SYNTAX));
+    sp_arena_destroy(&a);
+}
+
 int main(void)
 {
     SP_TEST_BEGIN_RUN("parser_test");
@@ -862,6 +964,7 @@ int main(void)
     test_pending_literal_position();
     test_super_reserved();
     test_bang_precedence();
+    test_block_literals();
     test_parser_fixtures();
     SP_TEST_END_RUN();
 }

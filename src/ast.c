@@ -68,6 +68,7 @@ SpNodeId sp_ast_new(SpAst *ast, SpNodeKind kind, uint32_t line,
     n->first_child = SP_NODE_INVALID;
     n->last_child = SP_NODE_INVALID;
     n->next_sibling = SP_NODE_INVALID;
+    n->block = SP_NODE_INVALID; /* CP-23 : pas de bloc attaché */
     return id;
 }
 
@@ -173,6 +174,7 @@ const char *sp_node_kind_name(SpNodeKind kind)
     case SP_NODE_BINARY:      return "binary";
     case SP_NODE_ASSIGN:      return "assign";
     case SP_NODE_OP_ASSIGN:   return "op_assign";
+    case SP_NODE_BLOCK_LIT:   return "block_lit";
     default:                  return "?";
     }
 }
@@ -281,6 +283,10 @@ static void dump_node(const SpAst *ast, SpNodeId id, size_t depth,
             break; /* table incohérente : jamais de déréférencement */
         }
         child = cn->next_sibling;
+    }
+    /* CP-23 : bloc attaché à un appel, dumpé après les enfants. */
+    if (n->block != SP_NODE_INVALID && g_dump_lines < max_lines) {
+        dump_node(ast, n->block, depth + 1, max_lines, out);
     }
 }
 

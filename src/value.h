@@ -21,6 +21,15 @@ typedef struct SpObject SpObject;
 typedef struct SpClass SpClass;
 typedef struct SpArena SpArena; /* CP-18 : deep-copy inter-arènes */
 
+/* CP-25 — valeur bloc (DISCOVERY.md §16) : littéral { |x| ... } de
+ * première classe. Le noeud SP_NODE_BLOCK_LIT est adressé par son id
+ * (uint32) : comme chaque VM d'acteur re-parse la même source de
+ * façon déterministe, l'id est stable entre arènes — aucun pointeur
+ * d'AST ne traverse jamais entre arènes. */
+typedef struct SpBlock {
+    uint32_t node;      /* noeud SP_NODE_BLOCK_LIT */
+} SpBlock;
+
 typedef enum {
     SP_VAL_NIL,
     SP_VAL_BOOL,
@@ -28,7 +37,8 @@ typedef enum {
     SP_VAL_STRING,
     SP_VAL_ARRAY,
     SP_VAL_OBJECT,
-    SP_VAL_CLASS
+    SP_VAL_CLASS,
+    SP_VAL_BLOCK        /* CP-25 : littéral de bloc */
 } SpValueTag;
 
 typedef struct SpValue {
@@ -40,6 +50,7 @@ typedef struct SpValue {
         SpArray *array;
         SpObject *object;
         SpClass *klass;
+        SpBlock *block; /* CP-25 */
     } as;
 } SpValue;
 
@@ -53,6 +64,7 @@ SpValue sp_value_string(SpString *s);
 SpValue sp_value_array(SpArray *a);
 SpValue sp_value_object(SpObject *o);
 SpValue sp_value_class(SpClass *k);
+SpValue sp_value_block(SpBlock *b); /* CP-25 */
 
 /* Vérité Ruby : seul nil et false sont faux ; 0, "" et [] sont vrais. */
 bool sp_value_truthy(SpValue v);
@@ -72,12 +84,15 @@ bool sp_value_as_string(SpValue v, SpString **out);
 bool sp_value_as_array(SpValue v, SpArray **out);
 bool sp_value_as_object(SpValue v, SpObject **out);
 bool sp_value_as_class(SpValue v, SpClass **out);
+bool sp_value_as_block(SpValue v, SpBlock **out); /* CP-25 */
 
 /* CP-18 — deep-copy inter-arènes (feature Actor) : copie une valeur
  * dans l'arène `dst`, récursivement pour les chaînes et tableaux.
  * nil/bool/int copiés tels quels ; string/array copiés en profondeur ;
- * objet/classe refusés (SP_COPY_UNSUPPORTED : jamais de pointeur
- * partagé entre arènes). En cas d'échec, *out n'est pas modifié.
+ * objet/classe/bloc refusés (SP_COPY_UNSUPPORTED : jamais de pointeur
+ * partagé entre arènes — un bloc ne traverse pas par valeur, seul son
+ * id de noeud est transmis à un acteur-bloc, CP-26). En cas d'échec,
+ * *out n'est pas modifié.
  * `depth` est la profondeur courante (0 à l'appel initial). */
 typedef enum {
     SP_COPY_OK,

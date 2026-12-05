@@ -611,12 +611,15 @@ bool sp_lexer_next(SpLexer *l, SpToken *out)
             advance(l, 2);
             return emit(l, out, SP_TOK_OR_OR, start, sline, scol, NULL, 0);
         }
-        return fail(l, SP_ERR_UNSUPPORTED, sline, scol,
-                    "bloc/hash non supportes : '|' sans production");
+        /* CP-23 : '|' seul = délimiteur de paramètres de bloc. */
+        advance(l, 1);
+        return emit(l, out, SP_TOK_PIPE, start, sline, scol, NULL, 0);
     case '{':
+        advance(l, 1);
+        return emit(l, out, SP_TOK_LBRACE, start, sline, scol, NULL, 0);
     case '}':
-        return fail(l, SP_ERR_UNSUPPORTED, sline, scol,
-                    "bloc/hash non supportes : '%c' sans production", c);
+        advance(l, 1);
+        return emit(l, out, SP_TOK_RBRACE, start, sline, scol, NULL, 0);
     case '.':
         advance(l, 1);
         return emit(l, out, SP_TOK_DOT, start, sline, scol, NULL, 0);
@@ -762,6 +765,12 @@ const char *sp_token_kind_name(SpTokenKind kind)
         return "[";
     case SP_TOK_RBRACKET:
         return "]";
+    case SP_TOK_LBRACE:
+        return "{";
+    case SP_TOK_RBRACE:
+        return "}";
+    case SP_TOK_PIPE:
+        return "|";
     default:
         return "?";
     }

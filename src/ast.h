@@ -80,6 +80,11 @@ typedef enum {
     SP_NODE_BINARY,         /* op = token d'opérateur binaire */
     SP_NODE_ASSIGN,         /* op = SP_TOK_ASSIGN */
     SP_NODE_OP_ASSIGN,      /* op = SP_TOK_PLUS_ASSIGN / MINUS_ASSIGN */
+    /* CP-23 — blocs (DISCOVERY.md §16) : littéral de bloc, expression
+     * primaire produisant une valeur bloc. Enfants : PARAM* (ordre
+     * source) puis un unique BLOCK (corps). Le resolver y écrit
+     * op = nombre de paramètres, ival = nombre de locales du corps. */
+    SP_NODE_BLOCK_LIT,
     SP_NODE_KIND_COUNT
 } SpNodeKind;
 
@@ -110,6 +115,11 @@ typedef struct SpAstNode {
     SpNodeId first_child;
     SpNodeId last_child;
     SpNodeId next_sibling;
+    /* CP-23 : bloc attaché à un appel (`recv.m(args) { |x| ... }`) —
+     * noeud SP_NODE_BLOCK_LIT, ou SP_NODE_INVALID si aucun. Jamais un
+     * enfant de la liste (les enfants de CALL/METHOD_CALL restent le
+     * récepteur puis les arguments). */
+    SpNodeId block;
 } SpAstNode;
 
 #define SP_AST_BLOCK_NODES ((size_t)256)

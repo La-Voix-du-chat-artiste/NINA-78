@@ -54,7 +54,8 @@ while_stmt       = "while" expression newline { statement }
 return_stmt      = "return" [ expression ] terminator ;
 break_stmt       = "break" terminator ;
 next_stmt        = "next" terminator ;
-terminator       = NEWLINE | EOF ;
+terminator       = NEWLINE | EOF | "}" ; (* CP-23 : '}' termine une
+                                  instruction de corps de bloc *)
 
 expression       = assignment ;
 assignment       = logical_or [ assign_op assignment ] ;
@@ -67,15 +68,23 @@ additive         = multiplicative { ( "+" | "-" ) multiplicative } ;
 multiplicative   = unary { ( "*" | "/" | "%" ) unary } ;
 unary            = ( "!" | "-" ) unary | postfix ;
 postfix          = primary { "[" expression "]"
-                           | "." METHOD_NAME [ "(" [ arg_list ] ")" ] } ;
+                           | "." METHOD_NAME [ "(" [ arg_list ] ")" ]
+                                          [ block_lit ]
+                           | block_lit } ;
 primary          = INTEGER | STRING | "nil" | "true" | "false"
-                 | "self" | METHOD_NAME [ "(" [ arg_list ] ")" ]
+                 | "self" | METHOD_NAME [ "(" [ arg_list ] ")" ] [ block_lit ]
                  | IVAR | CLASS_NAME
                  | "(" expression ")"
                  | "[" [ arg_list ] "]"
+                 | block_lit
                  | "old" "(" expression ")"
                  | "result" ;
 arg_list         = expression { "," expression } ;
+
+(* CP-23 — blocs vivants, §9. Zéro paramètre = `{ ... }` ; `{|| ...}`
+ * n'existe pas car `||` lexique toujours en SP_TOK_OR_OR. *)
+block_lit        = "{" [ "|" [ METHOD_NAME { "," METHOD_NAME } ] "|" ]
+                   { newline | statement } "}" ;
 ```
 
 ### Contraintes structurelles (contrôlées au parser/resolver)
@@ -87,6 +96,7 @@ arg_list         = expression { "," expression } ;
 - `break`/`next` : uniquement dans un `while`.
 - `old`/`result` : uniquement dans une clause de contrat ; `result` est interdit dans `initialize` ; `old(result)` est interdit.
 - Un appel avec argument exige des parenthèses ; `foo.bar(1)` oui, `foo.bar 1` non.
+- CP-23 : un bloc attaché (`recv.m(args) { |x| ... }`, `recv.m { ... }`, `m(args) { ... }`, `m { ... }`) est stocké hors de la liste d'arguments ; un littéral de bloc est une expression primaire (valeur de première classe, §9).
 
 ---
 
@@ -247,8 +257,7 @@ puts(f(21))               # 42
 
 | Source | Catégorie | Raison |
 |---|---|---|
-| `h = { "a" => 1 }` | `SP_ERR_UNSUPPORTED` | pas de Hash |
-| `[1,2].each { \|x\| }` | `SP_ERR_UNSUPPORTED` | pas de blocs |
+| `h = { "a" => 1 }` | `SP_ERR_SYNTAX` | pas de Hash : `{` ouvre un bloc, `"a" => 1` n'est pas une cible légale (CP-23) |
 | `x = 1.5` | `SP_ERR_SYNTAX` | pas de Float |
 | `super` | `SP_ERR_SYNTAX` | mot réservé sans production |
 | `eval("1")` | `SP_ERR_NAME` | nom non résolu ; pas de méta-programmation |
@@ -262,7 +271,7 @@ puts(f(21))               # 42
 
 ### Tokens reconnus mais non supportés
 
-`{`, `}`, `|`, `&`, `;` et `<` en dehors de `class A < B` n'ont aucune production. Le lexer émet `SP_ERR_UNSUPPORTED` pour `{`/`}` (hash, bloc) et `|` (paramètres de bloc) ; les autres caractères inconnus produisent `SP_ERR_SYNTAX`. Le resolver refuse `require "…"` au prologue (chargement de fichier) avec `SP_ERR_UNSUPPORTED`, avant toute évaluation.
+`&`, `;` et `<` en dehors de `class A < B` n'ont aucune production (caractères inconnus -> `SP_ERR_SYNTAX`). Depuis CP-23, `{`, `}` et `|` sont des tokens de bloc valides (§9) ; il n'existe pas de Hash (`h = { "a" => 1 }` échoue au parse, `SP_ERR_SYNTAX`). Le resolver refuse `require "…"` au prologue (chargement de fichier) avec `SP_ERR_UNSUPPORTED`, avant toute évaluation.
 
 `eval`, `send`, `method_missing` ne sont pas des mots réservés : ce sont des appels à des noms inconnus, rejetés au resolver avec `SP_ERR_NAME`.
 
@@ -299,3 +308,77 @@ Règles :
 - Limites associées : `SP_MAILBOX_CAP`, `SP_ACTOR_MAX`,
   `SP_ACTOR_STEP_BUDGET`, `SP_SCHED_TURN_MAX`, `SP_COPY_DEPTH_MAX`
   (`docs/limitations.md` §2).
+
+---
+
+## 9. Extension Blocs vivants (CP-22…CP-28 — voir `BLOCK_CODING_PLAN.md`, `DISCOVERY.md` §16)
+
+La grammaire MVP est étendue par les **blocs** (CP-23) : un littéral de
+bloc est une expression primaire produisant une **valeur de première
+classe**, et un appel peut recevoir un **bloc attaché**.
+
+### 9.1 Syntaxe
+
+| Forme | Sémantique |
+|---|---|
+| `{ |x, y\| ... }`, `{ ... }` | littéral de bloc (valeur `SP_VAL_BLOCK`) ; zéro paramètre = `{ ... }` (`{|| ...}` n'existe pas : `||` lexique en `SP_TOK_OR_OR`) |
+| `recv.m(args) { \|x\| ... }`, `recv.m { \|x\| ... }` | bloc attaché à un appel avec récepteur |
+| `m(args) { \|x\| ... }`, `m { \|x\| ... }` | bloc attaché à un appel sans récepteur |
+| `b.call(args)` | exécution **locale et synchrone** du bloc `b` (seule méthode d'un bloc) |
+| `a.each { \|x\| ... }` | **un acteur spawned par élément** (§9.3) |
+| `p(...)` | alias de `puts(...)` (pour écrire `{ \|i\| p(i) }`) |
+| `clock_ms()` | millisecondes de l'horloge monotone — **benchmark uniquement**, jamais en fixture golden (non déterministe) |
+
+### 9.2 Blocs purs (règle de portée, CP-24)
+
+Le corps d'un bloc résout uniquement : ses **paramètres**, ses
+**locales internes** (affectations du corps), les **ivars de `self`**,
+les **méthodes de la classe de `self`** et les **builtins**. Toute
+référence à une locale ou un paramètre englobant -> `SP_ERR_NAME` au
+resolver. `return`/`break`/`next` sont interdits dans un bloc
+(`SP_ERR_RESOLVE`). Cette pureté est volontaire : c'est ce qui permet
+de déléguer un bloc à un acteur sans jamais partager de mémoire
+(`DISCOVERY.md` §16.1).
+
+### 9.3 `Array#each` acteur-par-élément (CP-26)
+
+`a.each { |x| ... }` **spawne un acteur-bloc par élément** : l'élément
+est deep-copié (CP-18) dans la mailbox de l'acteur, qui exécute le
+corps du bloc avec le paramètre lié, puis meurt. `{|x, i| ...}` reçoit
+le message `[élément, index]`. `each` retourne le récepteur et est
+**synchrone** : quand le pool atteint `SP_ACTOR_MAX`, le scheduler
+coopératif est drainé (vagues bornées en mémoire), puis un drain final
+avant le retour — ordre de sortie déterministe = ordre du tableau.
+
+| Forme | Erreur |
+|---|---|
+| `a.each` sans bloc | `SP_ERR_UNSUPPORTED` (5) |
+| bloc attaché sur une autre méthode | `SP_ERR_UNSUPPORTED` (5) |
+| bloc `each` de plus de 2 paramètres | `SP_ERR_ARITY` (9) |
+| `b.call(args)` d'arité inexacte | `SP_ERR_ARITY` (9) |
+| méthode inconnue sur un bloc (`b.foo`) | `SP_ERR_NAME` (8) |
+| crash d'un acteur-bloc pendant `each` | le run échoue avec le code du **premier crash** (diagnostic propagé, comme §8) |
+| objet/classe/bloc passé entre acteurs | `SP_COPY_UNSUPPORTED` -> `SP_ERR_UNSUPPORTED` (5) |
+
+### 9.4 Benchmark wall-clock (DISCOVERY.md §16.4)
+
+`examples/bench_each.rb` compare 100 000 itérations `while` et
+100 000 acteurs spawned par `each` (même corps), via `clock_ms()`.
+Mesures constatées (CP-28, machine de développement, `-O2`) :
+~12 ms pour la boucle, ~2 295 ms pour 100 000 acteurs (~23 µs/acteur :
+VM + arène privées et re-parse de la source par acteur — le prix
+mesuré de l'isolation, aucun AST partagé n'étant autorisé §15.3).
+**Comparaison mesurée** (même machine arm64, même corps accumulant sur
+100 000 itérations, contrôle `10000100000`) :
+
+| Runtime | `while` 100 000 | `each` 100 000 |
+|---|---:|---:|
+| NINA-78 (`-O2`) | ~13 ms | ~2 344 ms (100 000 acteurs) |
+| CRuby 3.0.0p0 | ~3,6 ms | ~4,0 ms |
+| CRuby 4.0.10 (`--yjit` : ~3,4 / ~3,2 ms) | ~3,4 ms | ~4,0 ms |
+| Spinel AOT (natif `-O2`) | ~0,05 ms | ~0,10 ms |
+
+NINA-78 `while` ≈ 4× CRuby 4.0.10 (tree-walking vs VM à bytecode) et
+≈ 260× Spinel (boucle C spécialisée) ; `each` acteur-par-élément ≈
+580× le `each` en ligne de CRuby et ≈ 23 000× le `each` compilé Spinel.
+Hors fixtures golden (non déterministe).

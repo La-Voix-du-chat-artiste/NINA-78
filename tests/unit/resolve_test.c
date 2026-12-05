@@ -1359,6 +1359,64 @@ static void test_local_slots_after_params(void)
     sp_arena_destroy(&a);
 }
 
+/* CP-24 — portées de blocs pures : paramètres du bloc + locales
+ * internes uniquement ; return/break/next interdits ; le noeud
+ * BLOCK_LIT porte op = param_count, ival = local_count. */
+static void test_block_scopes(void)
+{
+    SpArena a;
+    SpDiag diag = {0};
+    SpAst ast;
+    SpNodeId prog = SP_NODE_INVALID;
+    SpProgram rp;
+
+    ASSERT_TRUE(sp_arena_init(&a, 1 << 20));
+    /* bloc valide : paramètre + locale interne résolus */
+    ASSERT_TRUE(resolve_str(&a, &diag,
+                            "a = [1]\na.each { |x| y = x + 1\np(y) }\n",
+                            &ast, &prog, &rp));
+    /* référence à une locale englobante -> SP_ERR_NAME (bloc pur) */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(!resolve_str(&a, &diag,
+                             "z = 5\na = [1]\na.each { |x| p(z) }\n",
+                             &ast, &prog, &rp));
+    ASSERT_STATUS(diag.code, sp_exit_code(SP_ERR_NAME));
+    /* return dans un bloc -> SP_ERR_RESOLVE */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(!resolve_str(&a, &diag,
+                             "a = [1]\na.each { |x| return x }\n",
+                             &ast, &prog, &rp));
+    ASSERT_STATUS(diag.code, sp_exit_code(SP_ERR_RESOLVE));
+    /* break dans un bloc -> SP_ERR_RESOLVE */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(!resolve_str(&a, &diag,
+                             "a = [1]\na.each { |x| break }\n",
+                             &ast, &prog, &rp));
+    ASSERT_STATUS(diag.code, sp_exit_code(SP_ERR_RESOLVE));
+    /* paramètre dupliqué -> SP_ERR_RESOLVE */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(!resolve_str(&a, &diag,
+                             "a = [1]\na.each { |x, x| p(x) }\n",
+                             &ast, &prog, &rp));
+    ASSERT_STATUS(diag.code, sp_exit_code(SP_ERR_RESOLVE));
+    /* op/ival du noeud BLOCK_LIT : 1 paramètre, 1 locale (y) */
+    memset(&diag, 0, sizeof(diag));
+    ASSERT_TRUE(resolve_str(&a, &diag, "b = {|x| y = x\np(y) }\n",
+                            &ast, &prog, &rp));
+    {
+        SpAstNode *p = sp_ast_get(&ast, prog);
+        SpNodeId s = sp_ast_child(&ast, p, 0);
+        SpNodeId asg = sp_ast_child(&ast, sp_ast_get(&ast, s), 0);
+        SpNodeId bl = sp_ast_child(&ast, sp_ast_get(&ast, asg), 1);
+        SpAstNode *bn = sp_ast_get(&ast, bl);
+
+        ASSERT_EQ(bn->kind, SP_NODE_BLOCK_LIT);
+        ASSERT_EQ(bn->op, 1);
+        ASSERT_EQ(bn->ival, 1);
+    }
+    sp_arena_destroy(&a);
+}
+
 int main(void)
 {
     SP_TEST_BEGIN_RUN("resolve_test");
@@ -1379,5 +1437,6 @@ int main(void)
     test_account_resolves();
     test_out_untouched_on_error();
     test_bad_program_node();
+    test_block_scopes();
     SP_TEST_END_RUN();
 }

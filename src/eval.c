@@ -729,6 +729,85 @@ static bool call_method(SpEval *ev, const SpMethodInfo *mi,
     return true;
 }
 
+/* CP-25 — `b.call(args)` : exécution locale et synchrone d'un bloc
+ * dans la VM courante. Frame dédié (paramètres 0..p-1 puis locales du
+ * bloc), self repris du frame appelant ; le corps est résolu en portée
+ * pure (CP-24), donc toutes ses références tiennent dans ce frame.
+ * Arité exacte (SP_ERR_ARITY sinon) ; return/break/next sont refusés
+ * au resolveur dans un bloc, donc flow == SP_FLOW_VALUE en sortie. */
+static bool eval_block_call(SpEval *ev, const SpAstNode *n, SpBlock *blk,
+                            SpValue *args, size_t argc, SpValue *out)
+{
+    const SpAstNode *bn = sp_ast_get(ev->ast, blk->node);
+    size_t param_count;
+    size_t local_count;
+    SpFrame *saved = ev->frame;
+    size_t saved_depth = ev->call_depth;
+    SpFrame *frame = NULL;
+    SpNodeId body;
+    SpFlowKind flow = SP_FLOW_VALUE;
+    SpValue value = sp_value_nil();
+    size_t i;
+    bool ok;
+
+    if (bn == NULL || bn->kind != SP_NODE_BLOCK_LIT) {
+        fail_node(ev, SP_ERR_INTERNAL, n, "valeur bloc illisible");
+        return false;
+    }
+    param_count = bn->op;
+    local_count = (size_t)bn->ival;
+    if (argc != param_count) {
+        fail_node(ev, SP_ERR_ARITY, n,
+                  "mauvaise arite pour 'call' du bloc : %zu argument(s) "
+                  "attendu(s), %zu fourni(s)", param_count, argc);
+        return false;
+    }
+    if (ev->call_depth >= ev->limits.max_call_depth) {
+        fail_node(ev, SP_ERR_LIMIT, n,
+                  "profondeur d'appel depassee (limite %zu)",
+                  ev->limits.max_call_depth);
+        return false;
+    }
+    if (ev->depth >= SP_EVAL_DEPTH_MAX) {
+        fail_node(ev, SP_ERR_LIMIT, n,
+                  "profondeur d'evaluation depassee (limite %zu)",
+                  SP_EVAL_DEPTH_MAX);
+        return false;
+    }
+    if (!sp_frame_new(ev->arena, saved, saved->self,
+                      param_count + local_count, &frame)) {
+        fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                  "budget d'arene epuise (frame de bloc)");
+        return false;
+    }
+    for (i = 0; i < param_count; i++) {
+        if (!sp_frame_set(frame, i, args[i])) {
+            fail_node(ev, SP_ERR_INTERNAL, n, "slot de parametre invalide");
+            return false;
+        }
+    }
+    ev->frame = frame;
+    ev->call_depth = saved_depth + 1;
+    ev->depth++;
+    body = bn->last_child; /* le parser pose le BLOCK corps en dernier */
+    ok = body != SP_NODE_INVALID &&
+         eval_block(ev, body, &flow, &value);
+    ev->depth--;
+    ev->frame = saved;
+    ev->call_depth = saved_depth;
+    if (!ok) {
+        return false;
+    }
+    if (flow != SP_FLOW_VALUE) {
+        /* le resolver refuse return/break/next dans un bloc (CP-24) */
+        fail_node(ev, SP_ERR_INTERNAL, n,
+                  "flux de controle hors bloc (resolver)");
+        return false;
+    }
+    *out = value; /* valeur implicite du corps */
+    return true;
+}
+
 /* Dispatch dynamique : méthode utilisateur de la classe réelle
  * d'abord (chaîne parent -> racine), puis builtins (sans récepteur
  * uniquement), sinon SP_ERR_NAME. `initialize` n'est jamais appelable
@@ -927,6 +1006,45 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
         if (!eval_expr(ev, recv_id, &recv_val)) {
             return false;
         }
+        {
+            SpBlock *blk = NULL;
+
+            /* CP-25 : récepteur bloc -> seul `call` est supporté. */
+            if (sp_value_as_block(recv_val, &blk)) {
+                SpValue *args = NULL;
+
+                if (n->block != SP_NODE_INVALID) {
+                    fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                              "bloc attache interdit sur Block#call");
+                    return false;
+                }
+                if (n->text_len != 4 || memcmp(n->text, "call", 4) != 0) {
+                    fail_node(ev, SP_ERR_NAME, n,
+                              "methode '%s' inconnue pour un bloc "
+                              "(seul call est supporte)",
+                              sym_name(ev, sym));
+                    return false;
+                }
+                if (argc > 0 && !eval_args(ev, n, 1, argc, &args)) {
+                    return false;
+                }
+                return eval_block_call(ev, n, blk, args, argc, out);
+            }
+        }
+        if (n->block != SP_NODE_INVALID) {
+            /* CP-26 : un bloc attaché n'est consommé que par
+             * Array#each (acteur-par-élément). */
+            bool is_each = recv_val.tag == SP_VAL_ARRAY &&
+                           n->text_len == 4 &&
+                           memcmp(n->text, "each", 4) == 0;
+
+            if (!is_each) {
+                fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                          "bloc attache supporte uniquement sur "
+                          "Array#each");
+                return false;
+            }
+        }
         if (sp_value_as_object(recv_val, &obj)) {
             SpValue *args = NULL;
 
@@ -949,7 +1067,8 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
             st = sp_builtin_dispatch(ev->arena, ev->diag, n->text,
                                      n->text_len, true, recv_val, args,
                                      argc, n->line, n->col, out, &ok,
-                                     ev->actors, ev->current_actor);
+                                     ev->actors, ev->current_actor,
+                                     ev->ast, n->block);
             if (st == SP_BUILTIN_NONE) {
                 fail_node(ev, SP_ERR_NAME, n,
                           "methode '%s' inconnue pour ce type",
@@ -976,6 +1095,13 @@ static bool eval_call(SpEval *ev, const SpAstNode *n, SpValue *out)
 
     if (name == NULL) {
         fail_node(ev, SP_ERR_INTERNAL, n, "appel sans nom");
+        return false;
+    }
+    if (n->block != SP_NODE_INVALID) {
+        /* CP-26 : pas de bloc attaché sur un appel sans récepteur. */
+        fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                  "bloc attache non supporte pour un appel sans "
+                  "recepteur (Array#each uniquement)");
         return false;
     }
     for (c = n->first_child; c != SP_NODE_INVALID;
@@ -1025,7 +1151,8 @@ static bool eval_call(SpEval *ev, const SpAstNode *n, SpValue *out)
         st = sp_builtin_dispatch(ev->arena, ev->diag, name, name_len,
                                  false, sp_value_nil(), args, argc,
                                  n->line, n->col, out, &ok,
-                                 ev->actors, ev->current_actor);
+                                 ev->actors, ev->current_actor,
+                                 ev->ast, n->block);
         if (st == SP_BUILTIN_DONE) {
             return ok;
         }
@@ -1437,6 +1564,21 @@ static bool eval_expr(SpEval *ev, SpNodeId e, SpValue *out)
             break;
         }
         break;
+    case SP_NODE_BLOCK_LIT: {
+        /* CP-25 : littéral de bloc -> valeur de première classe. Le
+         * SpBlock ne contient que l'id du noeud (stable entre arènes :
+         * même source re-parsée), jamais de pointeur d'AST. */
+        SpBlock *b = sp_arena_alloc(ev->arena, sizeof(SpBlock));
+
+        if (b == NULL) {
+            fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                      "budget d'arene epuise (valeur bloc)");
+            break;
+        }
+        b->node = e;
+        *out = sp_value_block(b);
+        break;
+    }
     case SP_NODE_CLASS_REF:
         /* une classe n'est pas une valeur : seulement Classe.new */
         fail_node(ev, SP_ERR_UNSUPPORTED, n,
@@ -1948,4 +2090,165 @@ bool sp_eval_run_actor(SpArena *arena, SpDiag *diag, SpAst *ast,
     }
     return call_method(&ev, &prog->methods[(size_t)mi], obj, NULL, 0, &out,
                        NULL, false);
+}
+
+/* CP-26 — exécute un littéral de bloc dans la VM d'un acteur-bloc
+ * (spawned par Array#each, DISCOVERY.md §16.2 point 5) : le message
+ * dépilé est le paramètre du bloc (0 param = ignoré ; 1 param =
+ * message ; 2 params = message tableau [élément, index], liaison
+ * positionnelle). self = l'objet principal de la VM acteur. Le corps
+ * est en portée pure (CP-24) : frame de bloc autonome, aucune lecture
+ * du frame racine hormis self. */
+bool sp_eval_run_block(SpArena *arena, SpDiag *diag, SpAst *ast,
+                       SpProgram *prog, const SpEvalLimits *limits,
+                       SpNodeId block_node, SpValue message,
+                       SpActorSystem *sys, SpActor *actor)
+{
+    SpEval ev;
+    SpFrame *root = NULL;
+    const SpAstNode *bn;
+    size_t param_count;
+    size_t local_count;
+    SpNodeId body;
+    SpFrame *bframe = NULL;
+    SpValue params[2];
+    size_t i;
+    SpFlowKind flow = SP_FLOW_VALUE;
+    SpValue value = sp_value_nil();
+    bool ok;
+
+    if (arena == NULL || diag == NULL || ast == NULL || prog == NULL) {
+        return false;
+    }
+    if (diag->has_error) {
+        return false;
+    }
+    memset(&ev, 0, sizeof(ev));
+    ev.arena = arena;
+    ev.diag = diag;
+    ev.ast = ast;
+    ev.prog = prog;
+    ev.actors = sys;
+    ev.current_actor = actor;
+    if (limits != NULL) {
+        ev.limits = *limits;
+    } else {
+        ev.limits.max_steps = SP_DEFAULT_MAX_STEPS;
+        ev.limits.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
+    }
+    if (ev.limits.max_call_depth == 0) {
+        fail_at(&ev, SP_ERR_INTERNAL, 0, 0,
+                "profondeur d'appel nulle (options)");
+        return false;
+    }
+    if (!ev.limits.contracts_disabled &&
+        !sp_contract_prepare(arena, diag, ast, prog, &ev.contract_lits,
+                             &ev.contract_lit_count)) {
+        return false;
+    }
+    if (!make_principal(&ev)) {
+        return false;
+    }
+    if (prog->class_count > 0) {
+        ev.klasses = sp_arena_alloc_array(arena, prog->class_count,
+                                          sizeof(SpClass *));
+        if (ev.klasses == NULL) {
+            fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                    "budget d'arene epuise (classes)");
+            return false;
+        }
+        for (i = 0; i < prog->class_count; i++) {
+            const SpClassInfo *ci_info = &prog->classes[i];
+            SpClass *k = sp_class_new(arena, ci_info->name,
+                                      ci_info->super >= 0
+                                          ? ev.klasses[(size_t)ci_info->super]
+                                          : NULL);
+            if (k == NULL) {
+                fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                        "budget d'arene epuise (classes)");
+                return false;
+            }
+            ev.klasses[i] = k;
+        }
+    }
+    ev.call_depth = 1;
+    if (!sp_frame_new(arena, NULL, ev.principal, prog->top_local_count,
+                      &root)) {
+        fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                "budget d'arene epuise (frame racine)");
+        return false;
+    }
+    ev.frame = root;
+
+    bn = sp_ast_get(ast, block_node);
+    if (bn == NULL || bn->kind != SP_NODE_BLOCK_LIT) {
+        fail_at(&ev, SP_ERR_INTERNAL, 0, 0, "acteur-bloc sans bloc");
+        return false;
+    }
+    param_count = bn->op;
+    local_count = (size_t)bn->ival;
+    body = bn->last_child; /* le parser pose le BLOCK corps en dernier */
+    if (body == SP_NODE_INVALID) {
+        fail_at(&ev, SP_ERR_INTERNAL, 0, 0, "bloc sans corps");
+        return false;
+    }
+    if (param_count > 2) {
+        /* défense : Array#each refuse déjà > 2 paramètres (CP-26) */
+        fail_at(&ev, SP_ERR_ARITY, 0, 0,
+                "acteur-bloc : 0, 1 ou 2 parametres max, %zu fourni(s)",
+                param_count);
+        return false;
+    }
+    /* liaison des paramètres depuis le message */
+    if (param_count == 1) {
+        params[0] = message;
+    } else if (param_count == 2) {
+        SpArray *marr = NULL;
+
+        if (!sp_value_as_array(message, &marr) ||
+            sp_array_length(marr) < 2) {
+            fail_at(&ev, SP_ERR_ARITY, 0, 0,
+                    "acteur-bloc a 2 parametres : message tableau "
+                    "[element, index] attendu");
+            return false;
+        }
+        for (i = 0; i < 2; i++) {
+            if (sp_array_get(marr, (int64_t)i, &params[i]) !=
+                SP_INDEX_OK) {
+                fail_at(&ev, SP_ERR_INTERNAL, 0, 0,
+                        "message acteur-bloc illisible (interne)");
+                return false;
+            }
+        }
+    }
+    if (!sp_frame_new(arena, root, ev.principal, param_count + local_count,
+                      &bframe)) {
+        fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                "budget d'arene epuise (frame de bloc acteur)");
+        return false;
+    }
+    for (i = 0; i < param_count; i++) {
+        if (!sp_frame_set(bframe, i, params[i])) {
+            fail_at(&ev, SP_ERR_INTERNAL, 0, 0,
+                    "slot de parametre de bloc invalide");
+            return false;
+        }
+    }
+    ev.frame = bframe;
+    ev.call_depth = 2;
+    ev.depth++;
+    ok = eval_block(&ev, body, &flow, &value);
+    ev.depth--;
+    ev.frame = root;
+    ev.call_depth = 1;
+    if (!ok) {
+        return false;
+    }
+    if (flow != SP_FLOW_VALUE) {
+        /* le resolver refuse return/break/next dans un bloc (CP-24) */
+        fail_at(&ev, SP_ERR_INTERNAL, 0, 0,
+                "flux de controle hors bloc (resolver)");
+        return false;
+    }
+    return true; /* la valeur du bloc est ignorée par l'acteur */
 }

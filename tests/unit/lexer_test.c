@@ -126,7 +126,7 @@ static void test_keywords_and_operators(void)
     {
         SpDiag d2 = {0};
         const char *ops =
-            "== != <= >= += -= && || ! < > = + - * / % . , : ( ) [ ]";
+            "== != <= >= += -= && || ! < > = + - * / % . , : ( ) [ ] { } |";
         SpLexer l2;
         SpToken t2[32];
         SpArena a3;
@@ -137,14 +137,16 @@ static void test_keywords_and_operators(void)
             SP_TOK_OR_OR, SP_TOK_BANG, SP_TOK_LT, SP_TOK_GT, SP_TOK_ASSIGN,
             SP_TOK_PLUS, SP_TOK_MINUS, SP_TOK_STAR, SP_TOK_SLASH,
             SP_TOK_PERCENT, SP_TOK_DOT, SP_TOK_COMMA, SP_TOK_COLON,
-            SP_TOK_LPAREN, SP_TOK_RPAREN, SP_TOK_LBRACKET, SP_TOK_RBRACKET
+            SP_TOK_LPAREN, SP_TOK_RPAREN, SP_TOK_LBRACKET, SP_TOK_RBRACKET,
+            /* CP-23 : délimiteurs de bloc */
+            SP_TOK_LBRACE, SP_TOK_RBRACE, SP_TOK_PIPE
         };
 
         ASSERT_TRUE(sp_arena_init(&a3, 1 << 20));
         ASSERT_TRUE(sp_lexer_init(&l2, ops, strlen(ops), &a3, &d2));
         n = lex_all(&l2, t2, 32);
-        ASSERT_EQ(n, 24);
-        for (int i = 0; i < 24 && i < n; i++) {
+        ASSERT_EQ(n, 27);
+        for (int i = 0; i < 27 && i < n; i++) {
             ASSERT_EQ(t2[i].kind, expected[i]);
         }
         sp_arena_destroy(&a3);
@@ -280,8 +282,10 @@ static void test_errors(void)
         { LIT("@1 = 2"),       SP_ERR_SYNTAX,      "bad ivar" },
         { LIT("$x = 1"),       SP_ERR_SYNTAX,      "unknown char $" },
         { LIT("x = 1 ; y"),    SP_ERR_SYNTAX,      "semicolon" },
-        { LIT("x = 1 | 2"),    SP_ERR_UNSUPPORTED, "single pipe" },
-        { LIT("h = { 1 }"),    SP_ERR_UNSUPPORTED, "hash brace" },
+        /* CP-23 : '|', '{' et '}' sont des tokens valides (blocs) ;
+         * remplacés ici par des caractères toujours inconnus. */
+        { LIT("x = 1 ~ 2"),    SP_ERR_SYNTAX,      "unknown char ~" },
+        { LIT("x = 1 ^ 2"),    SP_ERR_SYNTAX,      "unknown char ^" },
         { LIT("x = 1 & 2"),    SP_ERR_SYNTAX,      "single ampersand" },
     };
 #undef LIT
@@ -517,8 +521,9 @@ static void test_lex_fixtures(void)
         { "lex_bad_ivar",            SP_ERR_SYNTAX },
         { "lex_unknown_char",        SP_ERR_SYNTAX },
         { "lex_semicolon",           SP_ERR_SYNTAX },
-        { "lex_pipe",                SP_ERR_UNSUPPORTED },
-        { "lex_brace",               SP_ERR_UNSUPPORTED },
+        /* CP-23 : lex_pipe / lex_brace ne sont plus des erreurs de
+         * lexer ('|', '{', '}' sont des tokens de bloc) — couverts
+         * côté parser (SP_ERR_SYNTAX). */
         { "lex_token_too_long",      SP_ERR_LIMIT },
     };
 

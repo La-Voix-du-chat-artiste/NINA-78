@@ -230,6 +230,12 @@ static SpNodeId parse_int_tok(SpParser *p, const SpToken *t)
 
 static SpNodeId parse_expr(SpParser *p);
 static SpNodeId parse_statement(SpParser *p);
+/* CP-23 — blocs (DISCOVERY.md §16) : déclarations anticipées. */
+static SpNodeId parse_block_until(SpParser *p, const SpTokenKind *stops,
+                                  size_t nstops);
+static bool skip_newlines(SpParser *p);
+static SpNodeId parse_block_lit(SpParser *p);
+static bool attach_trailing_block(SpParser *p, SpNodeId call);
 
 /* arg_list jusqu'au fermant (consommé). */
 static bool parse_args(SpParser *p, SpNodeId owner, SpTokenKind close,
@@ -266,12 +272,125 @@ static bool parse_args(SpParser *p, SpNodeId owner, SpTokenKind close,
     return advance(p);
 }
 
+/* CP-23 — littéral de bloc : `{ |x, y| corps }`, `{ corps }` ou
+ * `{|| corps }` (zéro paramètre). Le '{' courant est consommé ici.
+ * Produit un noeud SP_NODE_BLOCK_LIT : enfants PARAM* (ordre source)
+ * puis un unique BLOCK (corps). */
+static SpNodeId parse_block_lit(SpParser *p)
+{
+    SpToken t = p->cur; /* '{' */
+    SpNodeId id;
+
+    if (!advance(p)) {
+        return SP_NODE_INVALID;
+    }
+    id = node_new(p, SP_NODE_BLOCK_LIT, &t);
+    if (id == SP_NODE_INVALID) {
+        return SP_NODE_INVALID;
+    }
+    if (p->cur.kind == SP_TOK_PIPE) {
+        if (!advance(p)) {
+            return SP_NODE_INVALID;
+        }
+        if (p->cur.kind != SP_TOK_PIPE) {
+            for (;;) {
+                SpToken name;
+                SpNodeId pn;
+
+                if (p->cur.kind != SP_TOK_IDENT) {
+                    fail(p, SP_ERR_SYNTAX, &p->cur,
+                         "nom de parametre de bloc attendu");
+                    return SP_NODE_INVALID;
+                }
+                name = p->cur;
+                if (name_reserved(p, &name)) {
+                    return SP_NODE_INVALID;
+                }
+                if (!advance(p)) {
+                    return SP_NODE_INVALID;
+                }
+                pn = node_new(p, SP_NODE_PARAM, &name);
+                if (pn == SP_NODE_INVALID) {
+                    return SP_NODE_INVALID;
+                }
+                set_name(p, pn, &name);
+                finish(p, pn, name.offset);
+                if (!add_kid(p, id, pn, &name)) {
+                    return SP_NODE_INVALID;
+                }
+                if (p->cur.kind != SP_TOK_COMMA) {
+                    break;
+                }
+                if (!advance(p)) {
+                    return SP_NODE_INVALID;
+                }
+            }
+        }
+        if (p->cur.kind != SP_TOK_PIPE) {
+            fail(p, SP_ERR_SYNTAX, &p->cur,
+                 "'|' fermant attendu apres les parametres du bloc");
+            return SP_NODE_INVALID;
+        }
+        if (!advance(p)) {
+            return SP_NODE_INVALID;
+        }
+    }
+    if (!skip_newlines(p)) {
+        return SP_NODE_INVALID;
+    }
+    {
+        static const SpTokenKind stops[] = { SP_TOK_RBRACE };
+        SpNodeId body = parse_block_until(p, stops, 1);
+
+        if (body == SP_NODE_INVALID) {
+            return SP_NODE_INVALID;
+        }
+        if (!add_kid(p, id, body, &t)) {
+            return SP_NODE_INVALID;
+        }
+    }
+    if (p->cur.kind != SP_TOK_RBRACE) {
+        fail(p, SP_ERR_SYNTAX, &p->cur, "'}' attendu en fin de bloc");
+        return SP_NODE_INVALID;
+    }
+    if (!advance(p)) {
+        return SP_NODE_INVALID;
+    }
+    finish(p, id, t.offset);
+    return id;
+}
+
+/* CP-23 — bloc attaché en fin d'appel : si le token courant est '{',
+ * parse un littéral de bloc et le pose dans le champ `block` du noeud
+ * d'appel (jamais dans la liste d'enfants). */
+static bool attach_trailing_block(SpParser *p, SpNodeId call)
+{
+    if (p->cur.kind == SP_TOK_LBRACE) {
+        SpNodeId bl = parse_block_lit(p);
+        SpAstNode *n;
+
+        if (bl == SP_NODE_INVALID) {
+            return false;
+        }
+        n = sp_ast_get(p->ast, call);
+        if (n == NULL) {
+            fail(p, SP_ERR_INTERNAL, &p->cur, "table AST incoherente");
+            return false;
+        }
+        n->block = bl;
+    }
+    return true;
+}
+
 static SpNodeId parse_primary(SpParser *p)
 {
     SpToken t = p->cur;
     SpNodeId id;
 
     switch (t.kind) {
+    case SP_TOK_LBRACE:
+        /* CP-23 : littéral de bloc en position d'expression. */
+        return parse_block_lit(p);
     case SP_TOK_INTEGER:
         if (!advance(p)) {
             return SP_NODE_INVALID;
@@ -390,6 +509,14 @@ static SpNodeId parse_primary(SpParser *p)
             if (!parse_args(p, id, SP_TOK_RPAREN, &t)) {
                 return SP_NODE_INVALID;
             }
+        } else if (p->cur.kind == SP_TOK_LBRACE) {
+            /* CP-23 : `m { ... }` = appel zéro argument avec bloc
+             * attaché (et non une référence nue suivie d'un bloc). */
+            id = node_new(p, SP_NODE_CALL, &t);
+            if (id == SP_NODE_INVALID) {
+                return SP_NODE_INVALID;
+            }
+            set_name(p, id, &t);
         } else {
             id = node_new(p, SP_NODE_NAME, &t);
             if (id == SP_NODE_INVALID) {
@@ -398,6 +525,10 @@ static SpNodeId parse_primary(SpParser *p)
             set_name(p, id, &t);
         }
         finish(p, id, t.offset);
+        /* CP-23 : bloc attaché en fin d'appel, ex. `m(args) { |x| }`. */
+        if (!attach_trailing_block(p, id)) {
+            return SP_NODE_INVALID;
+        }
         return id;
     case SP_TOK_LPAREN: {
         /* parenthèses transparentes ; marque l'expression pour
@@ -546,6 +677,12 @@ static SpNodeId parse_postfix(SpParser *p)
                 }
             }
             finish(p, n, t.offset);
+            /* CP-23 : bloc attaché, ex. `a.each { |x| ... }` ou
+             * `a.each() { |x| ... }`. */
+            if (!attach_trailing_block(p, n)) {
+                e = SP_NODE_INVALID;
+                break;
+            }
             e = n;
         } else {
             break;
@@ -909,6 +1046,11 @@ static bool expect_terminator(SpParser *p)
         return advance(p);
     }
     if (p->cur.kind == SP_TOK_EOF) {
+        return true;
+    }
+    if (p->cur.kind == SP_TOK_RBRACE) {
+        /* CP-23 : '}' termine aussi une instruction (corps de bloc
+         * sur une seule ligne, ex. `{ |x| p(x) }`). */
         return true;
     }
     fail(p, SP_ERR_SYNTAX, &p->cur,

@@ -5,10 +5,12 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "actor.h"
 #include "config.h"
 #include "object.h"
+#include "scheduler.h"
 
 /* ---------------------------------------------------------------- */
 /* Contexte passé aux fonctions natives                              */
@@ -25,6 +27,9 @@ typedef struct SpBuiltinCtx {
     SpValue *out;
     SpActorSystem *actors;  /* CP-20 : superviseur (NULL = hors feature) */
     SpActor *current_actor; /* CP-20 : acteur courant (NULL = main) */
+    const SpAst *ast;       /* CP-25/26 : AST courant (bloc attaché) */
+    SpNodeId block;         /* CP-25/26 : bloc attaché à l'appel
+                             * (SP_NODE_INVALID si aucun) */
 } SpBuiltinCtx;
 
 typedef enum {
@@ -98,6 +103,7 @@ static bool write_value(SpDiag *diag, SpValue v, uint32_t line,
     case SP_VAL_ARRAY:
     case SP_VAL_OBJECT:
     case SP_VAL_CLASS:
+    case SP_VAL_BLOCK: /* CP-25 */
         sp_diag_set(diag, SP_ERR_UNSUPPORTED, line, col,
                     "pas d'inspection textuelle pour ce type (MVP)");
         return false;
@@ -140,15 +146,6 @@ static bool fn_print(SpBuiltinCtx *x)
 /* ---------------------------------------------------------------- */
 /* Méthodes de String et Array (CP-10)                               */
 /* ---------------------------------------------------------------- */
-
-static bool fn_unsupported(SpBuiltinCtx *x)
-{
-    /* jamais atteint directement : intercepté dans sp_builtin_dispatch
-     * (après la vérification d'arité, avant tout effet de bord) */
-    sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col, "%s",
-                "operation non supportee (MVP)");
-    return false;
-}
 
 /* length / size : String -> octets utiles, Array -> éléments. */
 static bool fn_length(SpBuiltinCtx *x)
@@ -217,6 +214,178 @@ static bool fn_array_pop(SpBuiltinCtx *x)
         return true;
     }
     *x->out = v;
+    return true;
+}
+
+/* ---------------------------------------------------------------- */
+/* Horloge (CP-25) — benchmark uniquement, JAMAIS en fixture golden  */
+/* ---------------------------------------------------------------- */
+
+/* clock_ms() -> entier : millisecondes de l'horloge monotone
+ * (CLOCK_MONOTONIC). Non déterministe : réservé aux benchmarks
+ * (examples/bench_each.rb, DISCOVERY.md §16.4). */
+static bool fn_clock_ms(SpBuiltinCtx *x)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "clock_gettime indisponible");
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)ts.tv_sec * 1000 +
+                           (int64_t)(ts.tv_nsec / 1000000));
+    return true;
+}
+
+/* ---------------------------------------------------------------- */
+/* Array#each acteur-par-élément (CP-26, DISCOVERY.md §16.2 point 5) */
+/* ---------------------------------------------------------------- */
+
+/* Pour chaque élément : spawn d'un acteur-bloc + deep-copy de
+ * l'élément dans sa mailbox. Quand le pool atteint SP_ACTOR_MAX, le
+ * scheduler coopératif est drainé (vagues bornées en mémoire), puis
+ * retentative ; un drain final a lieu avant le retour (each est
+ * synchrone, ordre de sortie = ordre du tableau, déterministe).
+ * Retourne le récepteur (sémantique Ruby). Un crash d'acteur-bloc
+ * propage le diagnostic du premier crash dans le diag appelant. */
+static bool fn_each(SpBuiltinCtx *x)
+{
+    SpArray *arr = NULL;
+    SpVm *sup;
+    const SpAstNode *bn;
+    size_t param_count;
+    size_t len;
+    size_t i;
+
+    if (!sp_value_as_array(x->recv, &arr)) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "recepteur Array attendu");
+        return false;
+    }
+    if (x->actors == NULL || x->actors->supervisor_vm == NULL) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "Array#each avec bloc exige la feature Actor");
+        return false;
+    }
+    if (x->block == SP_NODE_INVALID || x->ast == NULL) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "Array#each exige un bloc : a.each { |x| ... }");
+        return false;
+    }
+    bn = sp_ast_get((SpAst *)x->ast, x->block);
+    if (bn == NULL || bn->kind != SP_NODE_BLOCK_LIT) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "bloc attache illisible (interne)");
+        return false;
+    }
+    param_count = bn->op;
+    if (param_count > 2) {
+        sp_diag_set(x->diag, SP_ERR_ARITY, x->line, x->col,
+                    "bloc de each : 0, 1 ou 2 parametres max, %zu "
+                    "fourni(s)", param_count);
+        return false;
+    }
+    sup = x->actors->supervisor_vm;
+    len = sp_array_length(arr);
+    for (i = 0; i < len; i++) {
+        SpValue elem = sp_value_nil();
+        SpValue msg = sp_value_nil();
+        SpActor *a;
+        SpValue copy;
+        SpCopyStatus st;
+
+        if (sp_array_get(arr, (int64_t)i, &elem) != SP_INDEX_OK) {
+            sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                        "element de tableau illisible (interne)");
+            return false;
+        }
+        if (param_count >= 2) {
+            /* |x, i| : message = [élément, index] */
+            SpArray *pair = sp_array_new(x->arena);
+
+            if (pair == NULL ||
+                !sp_array_push(x->arena, pair, elem) ||
+                !sp_array_push(x->arena, pair, sp_value_int((int64_t)i))) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line,
+                            x->col,
+                            "budget d'arene epuise (message [elem, "
+                            "index])");
+                return false;
+            }
+            msg = sp_value_array(pair);
+        } else {
+            msg = elem;
+        }
+        a = sp_actor_spawn_block(x->actors, &sup->opts, sup->source_path,
+                                 x->block);
+        if (a == NULL) {
+            /* pool plein : drainer le scheduler (vagues de
+             * SP_ACTOR_MAX), puis retenter le spawn */
+            SpSchedStatus s = sp_scheduler_run(x->actors, sp_actor_step);
+
+            if (s == SP_SCHED_CRASH) {
+                if (!x->diag->has_error) {
+                    *x->diag = x->actors->first_crash_diag;
+                }
+                return false;
+            }
+            a = sp_actor_spawn_block(x->actors, &sup->opts,
+                                     sup->source_path, x->block);
+            if (a == NULL) {
+                sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                            "nombre max d'acteurs atteint (max %zu)",
+                            SP_ACTOR_MAX);
+                return false;
+            }
+        }
+        /* le message traverse par deep-copy : jamais de pointeur
+         * partagé entre l'arène du main et celle de l'acteur (CP-18) */
+        st = sp_value_deep_copy(&a->vm.arena, msg, 0, &copy);
+        if (st == SP_COPY_OOM) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene de l'acteur epuise (copie du "
+                        "message)");
+            return false;
+        }
+        if (st == SP_COPY_DEPTH) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "profondeur max de copie de message atteinte "
+                        "(%zu)", SP_COPY_DEPTH_MAX);
+            return false;
+        }
+        if (st != SP_COPY_OK) {
+            sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                        "les objets/classes/blocs ne passent pas entre "
+                        "acteurs (deep-copy uniquement)");
+            return false;
+        }
+        if (!sp_mailbox_push(&a->mailbox, copy)) {
+            sp_diag_set(x->diag, SP_ERR_MAILBOX_FULL, x->line, x->col,
+                        "mailbox de l'acteur pleine (max %zu)",
+                        SP_MAILBOX_CAP);
+            return false;
+        }
+    }
+    /* drain final : tous les acteurs-bloc restants s'exécutent avant
+     * le retour de each (synchrone) */
+    {
+        SpSchedStatus s = sp_scheduler_run(x->actors, sp_actor_step);
+
+        if (s == SP_SCHED_CRASH) {
+            if (!x->diag->has_error) {
+                *x->diag = x->actors->first_crash_diag;
+            }
+            return false;
+        }
+        if (s == SP_SCHED_LIMIT) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "acteur bloque ou tours max du scheduler "
+                        "atteints");
+            return false;
+        }
+    }
+    *x->out = x->recv; /* each retourne le récepteur (comme CRuby) */
     return true;
 }
 
@@ -341,6 +510,11 @@ static const SpBuiltinInfo k_builtins[] = {
     /* sans récepteur (CP-08) */
     { "puts",  4, SP_RECV_NONE,   0, SIZE_MAX, fn_puts,  NULL },
     { "print", 5, SP_RECV_NONE,   0, SIZE_MAX, fn_print, NULL },
+    /* CP-25 : p = alias de puts (pour écrire { |i| p(i) },
+     * DISCOVERY.md §16.2 point 7) */
+    { "p",     1, SP_RECV_NONE,   0, SIZE_MAX, fn_puts,  NULL },
+    /* CP-25 : horloge monotone en ms — benchmark uniquement */
+    { "clock_ms", 8, SP_RECV_NONE, 0, 0, fn_clock_ms, NULL },
 
     /* Actor (CP-20, docs/grammar.md §8) */
     { "actor_spawn",   11, SP_RECV_NONE, 2, 2, fn_actor_spawn,   NULL },
@@ -362,10 +536,11 @@ static const SpBuiltinInfo k_builtins[] = {
     { "push",   4, SP_RECV_ARRAY, 1, SIZE_MAX, fn_array_push, NULL },
     { "pop",    3, SP_RECV_ARRAY, 0, 0, fn_array_pop, NULL },
     /* a[i] / a[i] = v passent par grammar.md §3, pas par la table
-     * (les noms [] / []= ne sont pas des identifiants) ; each reste
-     * explicitement refusé. */
-    { "each",   4, SP_RECV_ARRAY, 0, 0, fn_unsupported,
-      "Array#each non supporte (MVP : boucles while)" },
+     * (les noms [] / []= ne sont pas des identifiants). */
+    /* CP-26 : Array#each avec bloc = un acteur spawned par élément
+     * (DISCOVERY.md §16.2 point 5) ; sans bloc -> SP_ERR_UNSUPPORTED
+     * (fn_each). */
+    { "each",   4, SP_RECV_ARRAY, 0, 0, fn_each, NULL },
 };
 
 static const SpBuiltinInfo *lookup(const char *name, size_t name_len,
@@ -406,7 +581,8 @@ SpBuiltinStatus sp_builtin_dispatch(SpArena *a, SpDiag *diag,
                                     uint32_t line, uint32_t col,
                                     SpValue *out, bool *ok,
                                     SpActorSystem *actors,
-                                    SpActor *current_actor)
+                                    SpActor *current_actor,
+                                    const SpAst *ast, SpNodeId block)
 {
     const SpBuiltinInfo *b;
     SpBuiltinCtx x;
@@ -459,6 +635,8 @@ SpBuiltinStatus sp_builtin_dispatch(SpArena *a, SpDiag *diag,
     x.out = out;
     x.actors = actors;           /* CP-20 */
     x.current_actor = current_actor;
+    x.ast = ast;                 /* CP-25/26 */
+    x.block = block;             /* CP-25/26 */
     *ok = b->fn(&x);
     return SP_BUILTIN_DONE;
 }

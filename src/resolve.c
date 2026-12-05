@@ -247,6 +247,10 @@ typedef struct SpScope {
 static bool check_contract_clause(SpResolver *r, SpNodeId clause,
                                   const SpScope *sc, bool in_initialize);
 
+/* CP-24 — prototype (défini plus bas ; appelé depuis walk_expr). */
+static bool resolve_block_lit(SpResolver *r, SpNodeId bl,
+                              int32_t owner_class, size_t depth);
+
 /* ---------------------------------------------------------------- */
 /* 1. Classes : enregistrement ordonné + invariants                  */
 /* ---------------------------------------------------------------- */
@@ -656,7 +660,10 @@ static bool is_builtin_name(const SpAstNode *n)
     static const char *const k_builtins[] = { "puts", "print",
                                                /* CP-20 : feature Actor */
                                                "actor_spawn", "actor_send",
-                                               "actor_receive" };
+                                               "actor_receive",
+                                               /* CP-25 : blocs (DISCOVERY.md
+                                                * §16.2 point 7) */
+                                               "p", "clock_ms" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {
@@ -801,6 +808,9 @@ static bool walk_expr(SpResolver *r, SpNodeId e, const SpScope *sc,
         fail_node(r, SP_ERR_NAME, n, "methode '%s' inconnue", nb);
         return false;
     }
+    case SP_NODE_BLOCK_LIT:
+        /* CP-24 : littéral de bloc -> portée pure (resolve_block_lit) */
+        return resolve_block_lit(r, e, owner_class, depth);
     default:
         break;
     }
@@ -813,16 +823,24 @@ static bool walk_expr(SpResolver *r, SpNodeId e, const SpScope *sc,
             return false;
         }
     }
+    /* CP-24 : bloc attaché à un appel (`recv.m(args) { |x| ... }`) —
+     * résolu dans sa propre portée pure, hors liste d'enfants. */
+    if ((n->kind == SP_NODE_CALL || n->kind == SP_NODE_METHOD_CALL) &&
+        n->block != SP_NODE_INVALID) {
+        if (!resolve_block_lit(r, n->block, owner_class, depth + 1)) {
+            return false;
+        }
+    }
     return true;
 }
 
 static bool walk_block(SpResolver *r, SpNodeId block, const SpScope *sc,
                        int32_t owner_class, bool in_method,
-                       size_t loop_depth, size_t depth);
+                       size_t loop_depth, size_t depth, bool in_block);
 
 static bool walk_stmt(SpResolver *r, SpNodeId stmt, const SpScope *sc,
                       int32_t owner_class, bool in_method,
-                      size_t loop_depth, size_t depth)
+                      size_t loop_depth, size_t depth, bool in_block)
 {
     SpAstNode *n;
     SpNodeId c;
@@ -842,6 +860,13 @@ static bool walk_stmt(SpResolver *r, SpNodeId stmt, const SpScope *sc,
     }
     switch (n->kind) {
     case SP_NODE_RETURN:
+        /* CP-24 : un bloc est une unité de travail délégable à un
+         * acteur — aucun flux de contrôle ne peut en sortir. */
+        if (in_block) {
+            fail_node(r, SP_ERR_RESOLVE, n,
+                      "return interdit dans un bloc");
+            return false;
+        }
         if (!in_method) {
             fail_node(r, SP_ERR_RESOLVE, n,
                       "return hors methode interdit");
@@ -850,6 +875,12 @@ static bool walk_stmt(SpResolver *r, SpNodeId stmt, const SpScope *sc,
         break;
     case SP_NODE_BREAK:
     case SP_NODE_NEXT:
+        if (in_block) {
+            fail_node(r, SP_ERR_RESOLVE, n,
+                      "%s interdit dans un bloc",
+                      n->kind == SP_NODE_BREAK ? "break" : "next");
+            return false;
+        }
         /* seule la présence d'une boucle compte : un while de
          * premier niveau est une boucle comme une autre */
         if (loop_depth == 0) {
@@ -887,18 +918,18 @@ static bool walk_stmt(SpResolver *r, SpNodeId stmt, const SpScope *sc,
         }
         if (cn->kind == SP_NODE_BLOCK) {
             if (!walk_block(r, c, sc, owner_class, in_method, loop_depth,
-                            depth + 1)) {
+                            depth + 1, in_block)) {
                 return false;
             }
         } else if (cn->kind == SP_NODE_IF) {
             /* elsif : sous-if imbriqué comme « sinon » */
             if (!walk_stmt(r, c, sc, owner_class, in_method, loop_depth,
-                           depth + 1)) {
+                           depth + 1, in_block)) {
                 return false;
             }
         } else if (cn->kind == SP_NODE_WHILE) {
             if (!walk_stmt(r, c, sc, owner_class, in_method, loop_depth,
-                           depth + 1)) {
+                           depth + 1, in_block)) {
                 return false;
             }
         } else {
@@ -915,7 +946,7 @@ static bool walk_stmt(SpResolver *r, SpNodeId stmt, const SpScope *sc,
 
 static bool walk_block(SpResolver *r, SpNodeId block, const SpScope *sc,
                        int32_t owner_class, bool in_method,
-                       size_t loop_depth, size_t depth)
+                       size_t loop_depth, size_t depth, bool in_block)
 {
     SpAstNode *bn = node_at(r, block);
     SpNodeId c;
@@ -929,7 +960,7 @@ static bool walk_block(SpResolver *r, SpNodeId block, const SpScope *sc,
     for (c = first_child( bn); c != SP_NODE_INVALID;
          c = next_child(r, bn, c)) {
         if (!walk_stmt(r, c, sc, owner_class, in_method, loop_depth,
-                       depth + 1)) {
+                       depth + 1, in_block)) {
             return false;
         }
         if (r->failed) {
@@ -999,6 +1030,12 @@ static bool collect_assigned(SpResolver *r, SpNodeId e, uint32_t **syms,
                   SP_MAX_SYNTAX_DEPTH);
         return false;
     }
+    /* CP-24 : les affectations à l'intérieur d'un littéral de bloc
+     * déclarent des locales DU BLOC, jamais de la portée englobante
+     * (bloc pur, migration vers un acteur sans capture). */
+    if (n->kind == SP_NODE_BLOCK_LIT) {
+        return true;
+    }
     if (n->kind == SP_NODE_ASSIGN || n->kind == SP_NODE_OP_ASSIGN) {
         SpNodeId target = first_child( n);
         SpAstNode *tn = target != SP_NODE_INVALID ? node_at(r, target)
@@ -1036,6 +1073,97 @@ static bool collect_assigned(SpResolver *r, SpNodeId e, uint32_t **syms,
         }
     }
     return true;
+}
+
+/* CP-24 — résolution d'un littéral de bloc (DISCOVERY.md §16.2) :
+ * portée PURE — paramètres du bloc + locales internes au corps
+ * uniquement ; une référence à une locale/paramètre englobant tombe
+ * sur le SP_ERR_NAME habituel de walk_expr (bloc migrable vers
+ * un acteur sans capturer de mémoire). Le noeud BLOCK_LIT reçoit
+ * op = param_count et ival = local_count (taille du frame d'exécution
+ * posée par l'évaluateur). */
+static bool resolve_block_lit(SpResolver *r, SpNodeId bl,
+                              int32_t owner_class, size_t depth)
+{
+    SpAstNode *bn = node_at(r, bl);
+    SpNodeId c;
+    uint32_t *param_syms = NULL;
+    size_t param_count = 0;
+    size_t param_cap = 0;
+    uint32_t *local_syms = NULL;
+    size_t local_count = 0;
+    size_t local_cap = 0;
+    SpScope sc;
+    SpNodeId body = SP_NODE_INVALID;
+
+    if (r->failed) {
+        return false;
+    }
+    if (bn == NULL || bn->kind != SP_NODE_BLOCK_LIT) {
+        fail_at(r, SP_ERR_INTERNAL, 0, 0, "litteral de bloc illisible");
+        return false;
+    }
+    if (depth > SP_MAX_SYNTAX_DEPTH) {
+        fail_node(r, SP_ERR_LIMIT, bn,
+                  "bloc trop profond (limite %zu)", SP_MAX_SYNTAX_DEPTH);
+        return false;
+    }
+    /* paramètres (enfants PARAM, ordre source, sans doublon) */
+    for (c = first_child( bn); c != SP_NODE_INVALID;
+         c = next_child(r, bn, c)) {
+        SpAstNode *cn = node_at(r, c);
+        uint32_t sym = 0;
+        size_t j;
+
+        if (r->failed) {
+            return false;
+        }
+        if (cn == NULL) {
+            return false;
+        }
+        if (cn->kind == SP_NODE_PARAM) {
+            if (!intern_name(r, cn, &sym)) {
+                return false;
+            }
+            for (j = 0; j < param_count; j++) {
+                if (param_syms[j] == sym) {
+                    char pb[33];
+
+                    sym_of(r->prog, sym, pb, sizeof(pb));
+                    fail_node(r, SP_ERR_RESOLVE, cn,
+                              "parametre de bloc '%s' duplique", pb);
+                    return false;
+                }
+            }
+            if (!push_local(r, &param_syms, &param_count, &param_cap,
+                            sym, cn)) {
+                return false;
+            }
+        } else if (cn->kind == SP_NODE_BLOCK) {
+            body = c;
+        }
+    }
+    if (body == SP_NODE_INVALID) {
+        fail_node(r, SP_ERR_INTERNAL, bn, "bloc sans corps");
+        return false;
+    }
+    /* locales internes au corps uniquement (collect_assigned ne descend
+     * pas dans les BLOCK_LIT imbriqués) */
+    if (!collect_assigned(r, body, &local_syms, &local_count, &local_cap,
+                          0)) {
+        return false;
+    }
+    sc.param_syms = param_syms;
+    sc.param_count = param_count;
+    sc.local_syms = local_syms;
+    sc.local_count = local_count;
+    sc.local_offset = param_count;
+    bn->op = (uint32_t)param_count;
+    bn->ival = (int64_t)local_count;
+    /* corps : in_method = false et in_block = true -> return/break/next
+     * refusés (aucun flux de contrôle ne sort d'un bloc) */
+    return walk_block(r, body, &sc, owner_class, false, 0, depth + 1,
+                      true);
 }
 
 int32_t sp_resolve_find_method(const SpProgram *p, int32_t klass,
@@ -1279,7 +1407,7 @@ static bool resolve_method_body(SpResolver *r, int32_t owner,
                 return false;
             }
         } else if (kn->kind != SP_NODE_PARAM) {
-            if (!walk_stmt(r, k, &sc, owner, true, 0, 0)) {
+            if (!walk_stmt(r, k, &sc, owner, true, 0, 0, false)) {
                 return false;
             }
             if (r->failed) {
@@ -1460,7 +1588,7 @@ static bool resolve_top_level(SpResolver *r, SpNodeId program)
         if (cn == NULL || cn->kind == SP_NODE_CLASS_DEF) {
             continue;
         }
-        if (!walk_stmt(r, c, &sc, -1, false, 0, 0)) {
+        if (!walk_stmt(r, c, &sc, -1, false, 0, 0, false)) {
             return false;
         }
         if (r->failed) {

@@ -33,6 +33,11 @@ struct SpActor {
     /* CP-20 : méthode à exécuter = méthode d'instance de cette classe. */
     char class_name[SP_ACTOR_NAME_MAX];
     char method_name[SP_ACTOR_NAME_MAX];
+    /* CP-26 : acteur-bloc — exécute le littéral de bloc `block_node`
+     * (SP_NODE_INVALID = mode méthode CP-20). L'id de noeud est stable
+     * entre arènes : chaque VM re-parse la même source de façon
+     * déterministe, donc le noeud existe aussi dans la VM de l'acteur. */
+    SpNodeId block_node;
     bool prepared;          /* source lu/parsé/résolu dans la VM acteur */
     SpAst ast;
     SpProgram prog;
@@ -62,6 +67,15 @@ bool sp_actor_system_init(SpActorSystem *sys, SpVm *supervisor);
 SpActor *sp_actor_spawn(SpActorSystem *sys, const SpVmOptions *opts,
                         const char *source_path, const char *class_name,
                         const char *method_name);
+
+/* CP-26 — spawn d'un acteur-bloc : exécute le littéral de bloc
+ * `block_node` avec le premier message de sa mailbox comme paramètre
+ * (0 param = message ignoré ; 1 param = message ; 2 params = message
+ * tableau [élément, index]). AUCUN message « start » n'est déposé : le
+ * premier push est le message de travail. Retourne NULL si
+ * SP_ACTOR_MAX est atteint ou si l'initialisation échoue. */
+SpActor *sp_actor_spawn_block(SpActorSystem *sys, const SpVmOptions *opts,
+                              const char *source_path, SpNodeId block_node);
 
 /* Hook du scheduler (CP-19/CP-20) : prépare la VM de l'acteur (lecture,
  * parse, resolve — une fois), puis exécute sa méthode. true = acteur

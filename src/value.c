@@ -69,6 +69,15 @@ SpValue sp_value_class(SpClass *k)
     return v;
 }
 
+SpValue sp_value_block(SpBlock *b) /* CP-25 */
+{
+    SpValue v = sp_value_nil();
+
+    v.tag = SP_VAL_BLOCK;
+    v.as.block = b;
+    return v;
+}
+
 bool sp_value_truthy(SpValue v)
 {
     if (v.tag == SP_VAL_NIL) {
@@ -104,6 +113,8 @@ bool sp_value_equal(SpValue x, SpValue y)
         return x.as.object == y.as.object;
     case SP_VAL_CLASS:
         return x.as.klass == y.as.klass;
+    case SP_VAL_BLOCK: /* CP-25 : identité (pointeur arène) */
+        return x.as.block == y.as.block;
     default:
         return false;
     }
@@ -160,6 +171,15 @@ bool sp_value_as_class(SpValue v, SpClass **out)
         return false;
     }
     *out = v.as.klass;
+    return true;
+}
+
+bool sp_value_as_block(SpValue v, SpBlock **out) /* CP-25 */
+{
+    if (v.tag != SP_VAL_BLOCK || out == NULL) {
+        return false;
+    }
+    *out = v.as.block;
     return true;
 }
 
@@ -226,6 +246,7 @@ SpCopyStatus sp_value_deep_copy(SpArena *dst, SpValue src, size_t depth,
     }
     case SP_VAL_OBJECT:
     case SP_VAL_CLASS:
+    case SP_VAL_BLOCK: /* CP-25 : un bloc ne se copie pas entre arènes */
         /* Jamais de pointeur partagé entre arènes : refus explicite. */
         return SP_COPY_UNSUPPORTED;
     }

@@ -33,16 +33,16 @@ bool sp_actor_system_init(SpActorSystem *sys, SpVm *supervisor)
     return true;
 }
 
-SpActor *sp_actor_spawn(SpActorSystem *sys, const SpVmOptions *opts,
-                        const char *source_path, const char *class_name,
-                        const char *method_name)
+/* CP-26 — partie commune des deux spawn : trouve un slot libre du
+ * pool, initialise la VM + la mailbox privées, enregistre l'acteur.
+ * Les champs de mode (classe/méthode ou bloc) sont remis à zéro ici. */
+static SpActor *spawn_common(SpActorSystem *sys, const SpVmOptions *opts,
+                             const char *source_path)
 {
     size_t i;
     SpActor *a;
 
-    if (sys == NULL || sys->pool == NULL || class_name == NULL ||
-        method_name == NULL || strlen(class_name) >= SP_ACTOR_NAME_MAX ||
-        strlen(method_name) >= SP_ACTOR_NAME_MAX) {
+    if (sys == NULL || sys->pool == NULL || source_path == NULL) {
         return NULL;
     }
     for (i = 0; i < SP_ACTOR_MAX; i++) {
@@ -62,19 +62,58 @@ SpActor *sp_actor_spawn(SpActorSystem *sys, const SpVmOptions *opts,
                 sp_vm_destroy(&a->vm);
                 return NULL;
             }
-            (void)strcpy(a->class_name, class_name);
-            (void)strcpy(a->method_name, method_name);
+            a->class_name[0] = '\0';
+            a->method_name[0] = '\0';
+            a->block_node = SP_NODE_INVALID;
             a->prepared = false;
             a->state = SP_ACTOR_RUNNING;
-            /* message « start » : déclenche le premier tour du scheduler */
-            if (!sp_mailbox_push(&a->mailbox, sp_value_int(0))) {
-                sp_actor_destroy(sys, a);
-                return NULL;
-            }
             return a;
         }
     }
     return NULL; /* SP_ACTOR_MAX atteint */
+}
+
+SpActor *sp_actor_spawn(SpActorSystem *sys, const SpVmOptions *opts,
+                        const char *source_path, const char *class_name,
+                        const char *method_name)
+{
+    SpActor *a;
+
+    if (class_name == NULL || method_name == NULL ||
+        strlen(class_name) >= SP_ACTOR_NAME_MAX ||
+        strlen(method_name) >= SP_ACTOR_NAME_MAX) {
+        return NULL;
+    }
+    a = spawn_common(sys, opts, source_path);
+    if (a == NULL) {
+        return NULL;
+    }
+    (void)strcpy(a->class_name, class_name);
+    (void)strcpy(a->method_name, method_name);
+    /* message « start » : déclenche le premier tour du scheduler */
+    if (!sp_mailbox_push(&a->mailbox, sp_value_int(0))) {
+        sp_actor_destroy(sys, a);
+        return NULL;
+    }
+    return a;
+}
+
+/* CP-26 — acteur-bloc : pas de message « start », le premier message
+ * déposé (par Array#each) est le paramètre du bloc. */
+SpActor *sp_actor_spawn_block(SpActorSystem *sys, const SpVmOptions *opts,
+                              const char *source_path, SpNodeId block_node)
+{
+    SpActor *a;
+
+    if (block_node == SP_NODE_INVALID) {
+        return NULL;
+    }
+    a = spawn_common(sys, opts, source_path);
+    if (a == NULL) {
+        return NULL;
+    }
+    a->block_node = block_node;
+    return a;
 }
 
 void sp_actor_destroy(SpActorSystem *sys, SpActor *actor)
@@ -155,6 +194,13 @@ bool sp_actor_step(SpActorSystem *sys, SpActor *actor, SpValue message)
         actor->vm.opts.contracts == SP_CONTRACTS_OFF;
     actor->vm.actor_sys = sys;
     actor->vm.current_actor = actor;
+    /* CP-26 : acteur-bloc -> le message dépilé est le paramètre du
+     * bloc ; sinon mode méthode CP-20 (message = simple déclencheur). */
+    if (actor->block_node != SP_NODE_INVALID) {
+        return sp_eval_run_block(&actor->vm.arena, &actor->vm.diag,
+                                 &actor->ast, &actor->prog, &limits,
+                                 actor->block_node, message, sys, actor);
+    }
     return sp_eval_run_actor(&actor->vm.arena, &actor->vm.diag, &actor->ast,
                              &actor->prog, &limits, actor->class_name,
                              actor->method_name, sys, actor);
