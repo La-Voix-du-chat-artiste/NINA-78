@@ -1,0 +1,13 @@
+# CP-08 : vérité Ruby, court-circuit, égalité
+puts(true && false)
+puts(1 && 2)
+puts(nil || 5)
+puts(false || nil)
+puts(!nil)
+puts(!0)
+puts(nil == false)
+puts(1 == 1)
+puts("a" == "a")
+puts(1 != 2)
+puts(2 <= 2)
+puts(-1 < 1)

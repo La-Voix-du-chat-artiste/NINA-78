@@ -1,0 +1,131 @@
+# limitations.md — limites du MVP Spinelite et divergences Ruby (CP-13)
+
+Ce document recense les divergences Ruby **volontaires** et les limites
+connues du MVP. Il complète `grammar.md` (surface langage gelée) et
+`contracts.md` (sémantique des contrats, gelée). Les entrées renvoient
+au registre `enhancement.md` quand un suivi existe.
+
+## 1. Divergences Ruby volontaires
+
+| Divergence | Détail | Suivi |
+|---|---|---|
+| Contrats natifs | `require`/`ensure`/`invariant`/`old`/`result` n'existent pas en CRuby : extension Eiffel-style, erreur statique (`SP_ERR_RESOLVE`) hors prologue de méthode | `contracts.md` |
+| `and`/`or`/`not`, `super` | mots réservés **sans production** : toute utilisation -> `SP_ERR_SYNTAX` | E-021 |
+| `String#length`/`size` | comptent les **octets**, CRuby compte les caractères UTF-8 | E-032 |
+| `Array#pop(n)` | absent ; `pop` sans argument seulement | E-031 |
+| Appel bare d'une méthode du descendant | refusé au resolver (CRuby l'accepte : dispatch dynamique) ; passer par un récepteur explicite | E-029 |
+| `initialize` appelé explicitement | `SP_ERR_RESOLVE` (bare) / `SP_ERR_NAME` (récepteur explicite) ; CRuby le permet (méthode privée) | `contracts.md` §4 |
+| `Array#[]=` à l'index `length` | autorisé (append en fin, style Ruby) ; au-delà -> `SP_ERR_INDEX` | E-027 |
+| Vérité | Ruby : `0` et `""` sont vrais ; seule `false`/`nil` sont faux — conservé | — |
+| Continuations de ligne | `a +\n b`, `[1,\n 2]` refusés (une instruction par ligne) | E-024 |
+| Échappements octaux `\NNN` | hors grammaire gelée | E-019 |
+| Classes | top-level uniquement, avant tout code exécutable, parent avant enfant, pas de réouverture | `grammar.md` |
+| Pas de GC | arène monotone : les scripts doivent être de durée bornée ; la mémoire est rendue en bloc à `sp_vm_destroy` | E-001 |
+
+## 2. Limites de ressources (toutes configurables sauf mention contraire)
+
+| Limite | Défaut | CLI | Erreur |
+|---|---|---|---|
+| Taille du source | 16 MiB (`SP_MAX_SOURCE_BYTES`) | non (E-009) | `SP_ERR_LIMIT` |
+| Taille d'un token | 1 MiB | non | `SP_ERR_LIMIT` |
+| Nombre de tokens | 4 194 304 | non | `SP_ERR_LIMIT` |
+| Nombre de nœuds AST | 65 536 (`SP_MAX_NODES`) | non | `SP_ERR_LIMIT` |
+| Profondeur syntaxique | 512 (`SP_MAX_SYNTAX_DEPTH`) | non | `SP_ERR_LIMIT` |
+| Budget arène (mémoire) | 64 MiB | `--heap-bytes=N` | `SP_ERR_OUT_OF_MEMORY` |
+| Pas d'évaluation | illimité | `--max-steps=N` (0 = illimité) | `SP_ERR_LIMIT` |
+| Profondeur d'appel | 2048 | `--max-call-depth=N` | `SP_ERR_LIMIT` |
+| Profondeur d'éval | `SP_MAX_SYNTAX_DEPTH + 8` (dérivée) | non | `SP_ERR_LIMIT` |
+| Noms internés / ivars | 65 536 chacun | non | `SP_ERR_LIMIT` |
+| Longueur de chaîne | = `SP_MAX_SOURCE_BYTES` | non | `SP_ERR_LIMIT` |
+| Longueur de tableau | 4 194 304 éléments | non | `SP_ERR_LIMIT` |
+
+Toute arithmétique `int64_t` en débordement -> `SP_ERR_INTEGER_OVERFLOW`
+(seul le fold `- 2^63` est admis ; `INT64_MIN % -1` est un débordement).
+Les tailles C passent par `checked.h` (jamais de `SIZE_MAX` implicite).
+
+## 3. Memory safety (modèle COBOL-inspired)
+
+- **Un seul propriétaire** : toute allocation passe par `arena.c`
+  (`make check-alloc` le vérifie en porte de sortie) ; aucun
+  `malloc`/`free`/`strdup`/… hors de ce fichier.
+- Arène monotone bornée : dépassement -> `NULL` -> `SP_ERR_OUT_OF_MEMORY`
+  diagnostiqué, jamais un abort ; injection de faute testée à chaque
+  point d'allocation (`tests/safety/oom_inject_test.c`).
+- Aucun pointeur brut exposé au langage : nœuds AST par `SpNodeId`,
+  valeurs par `SpValue`.
+- `docs` : tout échec laisse le diagnostic propre, aucun fichier ouvert
+  ni VM non détruite (`tests/safety/oom_test.c`).
+
+## 4. Fuzzing et sanitizers (CP-13)
+
+- Harnais : `tests/fuzz/fuzz_{lexer,parser,eval}.c` — mode déterministe
+  (dans `make test`) et entrée `LLVMFuzzerTestOneInput` sous
+  `-DSP_LIBFUZZER` (E-012).
+- `sh tests/run_fuzz.sh` : compile les harnais en mode libFuzzer avec
+  ASan/UBSan quand le runtime est disponible (`FUZZ_SECS` secondes par
+  harnais, corpus `tests/fuzz/corpus/`), sinon **repli déterministe** :
+  rejeu du corpus sous ASan/UBSan. Sur une installation CommandLineTools
+  macOS sans `libclang_rt.fuzzer_osx.a`, le repli est la voie de fait.
+- Portes mémoire : `make test-asan` (ASan+UBSan+LSan sur toute la suite)
+  ; `make test-compilers` (compilateurs disponibles × debug/release,
+  `-Werror`). Sur macOS, `gcc` est généralement un **shim Apple clang** :
+  la cible détecte un vrai GCC (`gcc-14`…`gcc-11`) et l'annonce ; à
+  défaut elle le signale explicitement et ne teste que clang, plutôt que
+  de rejouer clang sous le nom gcc.
+- Corpus : programmes valides (`account.rb`, `invariants.rb`, …) et
+  soupes d'octets (`soup_*.bin`) ; tout crash/OOB/fuite est un échec.
+
+## 5. Limites de performance connues (assumées, P3)
+
+- Dispatch : `class_index_of` + internage du nom d'appel à chaque appel
+  (E-030).
+- Contrats : clauses et chaîne de classes collectées/allouées à chaque
+  appel ; invariants ~16 o par appel frontière (E-033).
+- Internage en liste (E-018), double copie des chaînes (E-020),
+  double lecture des tokens pour `- 2^63` (E-023).
+
+## 6. Hors périmètre MVP
+
+GC, REPL, threads, Fibonacci de typing dynamique avancé, méthodes
+privées/publiques, modules/mixins, exceptions utilisateur (`raise`/
+`rescue`), blocs/`Proc`/lambda, symboles, hashes, splats, kwargs,
+chaînes mutables in-place (`String#<<`), lecture de flux non seekable
+(E-014/E-010), `--stats` (E-017), `--dump-tokens` réel (E-007).
+
+## 7. Traçabilité LIM-001 à LIM-029 (`issues.md`)
+
+Le registre `issues.md` liste 29 limitations acceptées. Leur forme
+utilisable dans ce document :
+
+- **LIM-001 à LIM-003** (sous-ensemble, méta-programmation, bibliothèque) :
+  §1 et §6 ci-dessus.
+- **LIM-004** (classes top-level, parent avant enfant, pas de réouverture) :
+  §1 « Classes ».
+- **LIM-005** (identifiants ASCII, pas de `?`/`!`/`=` en suffixe) :
+  `docs/grammar.md`.
+- **LIM-006** (int64, overflow/erreurs, `INT64_MIN % -1`) : §2 ci-dessus.
+- **LIM-007** (chaînes = octets, `length` en octets) : §1 `String#length` (E-032).
+- **LIM-008** (égalité tableau/objet = identité) : §1.
+- **LIM-009/LIM-010** (contrats = extension, pas Eiffel certifié) :
+  `docs/contracts.md`.
+- **LIM-011** (pureté des clauses, pas d'appel utilisateur) :
+  `docs/contracts.md`.
+- **LIM-012/LIM-013** (`old` superficiel, captures avides) :
+  `docs/contracts.md`.
+- **LIM-014** (erreurs fatales, pas de post-invariant après erreur) :
+  `docs/contracts.md` §4.
+- **LIM-015** (frontière d'invariant = approximation) :
+  `docs/contracts.md` §4.
+- **LIM-016** (visibilité, `initialize` spécial) : §1 `initialize`.
+- **LIM-017** (`--contracts=all|off` uniquement) : §2/CLI.
+- **LIM-018** (contrats = assertions runtime, pas de preuve) : §3.
+- **LIM-019/LIM-020** (arène monotone, scripts bornés, pas de GC) : §3 et §6.
+- **LIM-021** (pas de concurrence) : §6.
+- **LIM-022** (pas d'objectif de performance) : §5.
+- **LIM-023** (sûreté = défenses + sanitizers, pas une preuve formelle) : §3/§4.
+- **LIM-024** (locale lue avant affectation exécutée = `nil`) : `docs/grammar.md` §4.
+- **LIM-025** (token 1 MiB, 4 194 304 tokens, copie arène ~2×) : §2.
+- **LIM-026** (échappements limités, pas d'octal `\NNN`) : `docs/grammar.md` (E-019).
+- **LIM-027** (`and`/`or`/`not` réservés sans production) : §1 (E-021).
+- **LIM-028** (pas de continuation de ligne) : §1 (E-024).
+- **LIM-029** (profondeur d'expression > 512 refusée au resolver) : §2 (E-026).

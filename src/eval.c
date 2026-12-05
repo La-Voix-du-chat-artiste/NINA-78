@@ -1,0 +1,1816 @@
+/* eval.c — évaluateur arbre-descendant (CP-08, CP-09).
+ *
+ * Parcours récursif de l'AST résolu : la profondeur est déjà garantie
+ * <= SP_MAX_SYNTAX_DEPTH par le resolver (LIM-029) ; un garde-fou
+ * propre (E-025) borne la récursion d'évaluation indépendamment.
+ */
+#include "eval.h"
+
+#include <stdarg.h>
+#include <string.h>
+
+#include "builtins.h"
+#include "checked.h"
+#include "config.h"
+#include "contract.h"
+#include "env.h"
+#include "lexer.h"
+
+/* ---------------------------------------------------------------- */
+/* État                                                              */
+/* ---------------------------------------------------------------- */
+
+typedef struct SpEval {
+    SpArena *arena;
+    SpDiag *diag;
+    SpAst *ast;
+    SpProgram *prog;
+    SpEvalLimits limits;
+    size_t steps;        /* pas d'évaluation consommés */
+    size_t depth;        /* récursion d'évaluation (E-025) */
+    size_t call_depth;   /* frames actifs (CP-09 : max_call_depth) */
+    SpFrame *frame;      /* frame courant (racine en CP-08, méthodes
+                          * en CP-09) */
+    SpObject *principal; /* self du programme */
+    SpClass **klasses;   /* classes runtime, indexées comme prog->classes
+                          * (CP-09) ; NULL si aucune classe */
+    SpString *contract_lits; /* littéraux chaîne de contrat (CP-11),
+                              * préparés une fois ; NULL si aucun */
+    size_t contract_lit_count;
+} SpEval;
+
+static void fail_at(SpEval *ev, SpErrorCode code, uint32_t line,
+                    uint32_t col, const char *fmt, ...)
+    __attribute__((format(printf, 5, 6)));
+
+static void fail_at(SpEval *ev, SpErrorCode code, uint32_t line,
+                    uint32_t col, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    sp_diag_set_v(ev->diag, code, line, col, fmt, ap);
+    va_end(ap);
+}
+
+/* Diagnostic positionné sur un noeud (première erreur gagne). */
+static void fail_node(SpEval *ev, SpErrorCode code, const SpAstNode *n,
+                      const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+
+static void fail_node(SpEval *ev, SpErrorCode code, const SpAstNode *n,
+                      const char *fmt, ...)
+{
+    va_list ap;
+    uint32_t line = n != NULL ? n->line : 0;
+    uint32_t col = n != NULL ? n->col : 0;
+
+    va_start(ap, fmt);
+    sp_diag_set_v(ev->diag, code, line, col, fmt, ap);
+    va_end(ap);
+}
+
+static SpAstNode *node_at(SpEval *ev, SpNodeId id)
+{
+    SpAstNode *n = sp_ast_get(ev->ast, id);
+
+    if (n == NULL) {
+        fail_at(ev, SP_ERR_INTERNAL, 0, 0, "table AST incoherente");
+    }
+    return n;
+}
+
+/* Frère suivant contrôlé (INVALID et diagnostic si table incohérente). */
+static SpNodeId next_sib(SpEval *ev, SpNodeId c)
+{
+    SpAstNode *cn = sp_ast_get(ev->ast, c);
+
+    if (cn == NULL) {
+        fail_at(ev, SP_ERR_INTERNAL, 0, 0, "table AST incoherente");
+        return SP_NODE_INVALID;
+    }
+    return cn->next_sibling;
+}
+
+/* Un pas d'évaluation ; false si la limite de pas est atteinte. */
+static bool step(SpEval *ev, const SpAstNode *n)
+{
+    if (ev->limits.max_steps > 0 && ev->steps >= ev->limits.max_steps) {
+        fail_node(ev, SP_ERR_LIMIT, n,
+                  "limite de pas d'evaluation atteinte (%zu)",
+                  ev->limits.max_steps);
+        return false;
+    }
+    ev->steps++;
+    return true;
+}
+
+/* Garde-fou de récursion (E-025) ; le resolver garantit déjà un AST
+ * de profondeur <= SP_MAX_SYNTAX_DEPTH, ceci est une défense en
+ * profondeur indépendante.
+ *
+ * Marge : l'évaluation ajoute ses propres trames à celles de l'AST
+ * (instruction englobante, affectation : +2 mesurés, cf. test de
+ * frontière). La borne est donc posée légèrement AU-DESSUS de la borne
+ * statique pour ne jamais refuser un programme accepté au resolver ;
+ * elle reste un plafond dur de la récursion C. */
+#define SP_EVAL_DEPTH_MAX (SP_MAX_SYNTAX_DEPTH + 8)
+
+static bool enter(SpEval *ev, const SpAstNode *n)
+{
+    if (ev->depth >= SP_EVAL_DEPTH_MAX) {
+        fail_node(ev, SP_ERR_LIMIT, n,
+                  "profondeur d'evaluation depassee (limite %zu)",
+                  SP_EVAL_DEPTH_MAX);
+        return false;
+    }
+    ev->depth++;
+    return true;
+}
+
+static void leave(SpEval *ev)
+{
+    ev->depth--;
+}
+
+/* ---------------------------------------------------------------- */
+/* Helpers de valeurs                                                */
+/* ---------------------------------------------------------------- */
+
+static bool value_as_int(SpEval *ev, const SpAstNode *n, SpValue v,
+                         int64_t *out)
+{
+    if (!sp_value_as_int(v, out)) {
+        fail_node(ev, SP_ERR_TYPE, n,
+                  "entier attendu pour cette operation");
+        return false;
+    }
+    return true;
+}
+
+/* Arithmétique binaire contrôlée ; statut -> diagnostic. */
+static bool apply_arith(SpEval *ev, const SpAstNode *n, uint32_t op,
+                        int64_t a, int64_t b, SpValue *out)
+{
+    SpArithStatus st;
+    int64_t r = 0;
+
+    switch (op) {
+    case SP_TOK_PLUS:
+    case SP_TOK_PLUS_ASSIGN: /* += : même arithmétique que + */
+        st = sp_checked_add_i64(a, b, &r);
+        break;
+    case SP_TOK_MINUS:
+    case SP_TOK_MINUS_ASSIGN: /* -= : même arithmétique que - */
+        st = sp_checked_sub_i64(a, b, &r);
+        break;
+    case SP_TOK_STAR:
+        st = sp_checked_mul_i64(a, b, &r);
+        break;
+    case SP_TOK_SLASH:
+        st = sp_checked_div_i64(a, b, &r);
+        break;
+    case SP_TOK_PERCENT:
+        st = sp_checked_mod_i64(a, b, &r);
+        break;
+    default:
+        fail_node(ev, SP_ERR_INTERNAL, n, "operateur arithmetique inconnu");
+        return false;
+    }
+    if (st == SP_ARITH_DIV_ZERO) {
+        fail_node(ev, SP_ERR_DIVIDE_BY_ZERO, n,
+                  "division ou modulo par zero");
+        return false;
+    }
+    if (st != SP_ARITH_OK) {
+        fail_node(ev, SP_ERR_INTEGER_OVERFLOW, n,
+                  "debordement arithmetique (int64)");
+        return false;
+    }
+    *out = sp_value_int(r);
+    return true;
+}
+
+/* Échec d'internage à l'évaluation : plafond de noms -> SP_ERR_LIMIT,
+ * sinon arène saturée -> SP_ERR_OUT_OF_MEMORY. */
+static void fail_intern(SpEval *ev, const SpAstNode *n)
+{
+    if (ev->prog->names.count >= SP_MAX_INTERNED_NAMES) {
+        fail_node(ev, SP_ERR_LIMIT, n,
+                  "limite de noms internes atteinte (max %zu)",
+                  SP_MAX_INTERNED_NAMES);
+    } else {
+        fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                  "budget d'arene epuise (internage)");
+    }
+}
+
+/* Symbole interné d'un nom d'appel ; false si diagnostic posé. Le nom
+ * est déjà interné par le resolver (méthodes), l'appel est donc un
+ * lookup en pratique ; seule une table saturée peut échouer. */
+static bool intern_call_name(SpEval *ev, const SpAstNode *n,
+                             uint32_t *sym)
+{
+    if (!sp_intern(&ev->prog->names, ev->arena, n->text, n->text_len,
+                   sym)) {
+        fail_intern(ev, n);
+        return false;
+    }
+    return true;
+}
+
+/* Index de classe runtime d'un objet ; -1 si classe hors programme
+ * (objet principal : aucune méthode utilisateur par construction). */
+static int32_t class_index_of(SpEval *ev, const SpClass *k)
+{
+    size_t i;
+
+    if (ev->klasses == NULL) {
+        return -1;
+    }
+    for (i = 0; i < ev->prog->class_count; i++) {
+        if (ev->klasses[i] == k) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+/* Nom lisible d'un symbole (jamais NULL : "?" en dernier recours). */
+static const char *sym_name(SpEval *ev, uint32_t sym)
+{
+    const char *b = NULL;
+
+    if (!sp_intern_name(&ev->prog->names, sym, &b, NULL) || b == NULL) {
+        return "?";
+    }
+    return b;
+}
+
+/* Mapping d'échec de croissance : limite de longueur vs arène. */
+static void fail_growth(SpEval *ev, const SpAstNode *n, size_t len,
+                        size_t max_len)
+{
+    if (len >= max_len) {
+        fail_node(ev, SP_ERR_LIMIT, n,
+                  "limite de taille atteinte (max %zu)", max_len);
+    } else {
+        fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                  "budget d'arene epuise");
+    }
+}
+
+/* Concaténation String#+ / += (CP-10) : nouvelle chaîne, opérandes
+ * inchangées ; les deux opérandes doivent être des chaînes. */
+static bool eval_str_concat(SpEval *ev, const SpAstNode *n, SpValue lhs,
+                            SpValue rhs, SpValue *out)
+{
+    SpString *a = NULL;
+    SpString *b = NULL;
+    SpString *s = NULL;
+
+    if (!sp_value_as_string(lhs, &a) || !sp_value_as_string(rhs, &b)) {
+        fail_node(ev, SP_ERR_TYPE, n,
+                  "chaine attendue pour la concatenation (String#+)");
+        return false;
+    }
+    if (!sp_string_from_bytes(ev->arena, a->bytes, a->len, &s)) {
+        if (a->len > SP_MAX_STRING_BYTES) {
+            fail_node(ev, SP_ERR_LIMIT, n,
+                      "chaine trop grande (max %zu octets)",
+                      SP_MAX_STRING_BYTES);
+        } else {
+            fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                      "budget d'arene epuise (chaine)");
+        }
+        return false;
+    }
+    if (!sp_string_append(ev->arena, s, b->bytes, b->len)) {
+        if (a->len + b->len > SP_MAX_STRING_BYTES) {
+            fail_node(ev, SP_ERR_LIMIT, n,
+                      "chaine trop grande (max %zu octets)",
+                      SP_MAX_STRING_BYTES);
+        } else {
+            fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                      "budget d'arene epuise (chaine)");
+        }
+        return false;
+    }
+    *out = sp_value_string(s);
+    return true;
+}
+
+/* ---------------------------------------------------------------- */
+/* Expressions                                                       */
+/* ---------------------------------------------------------------- */
+
+static bool eval_expr(SpEval *ev, SpNodeId e, SpValue *out);
+
+/* Évalue une liste d'arguments (enfants à partir de l'index from) dans
+ * l'ordre source ; args alloué dans l'arène. */
+static bool eval_args(SpEval *ev, const SpAstNode *n, size_t from,
+                      size_t count, SpValue **args_out)
+{
+    SpValue *args = NULL;
+    size_t i;
+
+    if (count > 0) {
+        args = sp_arena_alloc_array(ev->arena, count, sizeof(SpValue));
+        if (args == NULL) {
+            fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                      "budget d'arene epuise (arguments)");
+            return false;
+        }
+    }
+    for (i = 0; i < count; i++) {
+        SpNodeId c = sp_ast_child(ev->ast, n, from + i);
+
+        if (c == SP_NODE_INVALID) {
+            fail_node(ev, SP_ERR_INTERNAL, n, "argument absent");
+            return false;
+        }
+        if (!eval_expr(ev, c, &args[i])) {
+            return false;
+        }
+    }
+    *args_out = args;
+    return true;
+}
+
+/* self courant (objet du frame). */
+static SpValue current_self(SpEval *ev)
+{
+    return sp_value_object(ev->frame->self);
+}
+
+/* Lecture d'ivar : absente -> nil (jamais d'échec côté lecteur). */
+static bool eval_ivar_get(SpEval *ev, const SpAstNode *n, SpValue *out)
+{
+    SpObject *o = ev->frame->self;
+
+    if (n->op != (uint32_t)SP_RSLT_IVAR) {
+        fail_node(ev, SP_ERR_INTERNAL, n, "ivar non resolue (resolver)");
+        return false;
+    }
+    if (!sp_object_get_ivar(o, (uint32_t)n->ival, out)) {
+        fail_node(ev, SP_ERR_INTERNAL, n, "lecture d'ivar impossible");
+        return false;
+    }
+    return true;
+}
+
+/* Écriture d'ivar ; distingue limite d'ivars et arène saturée. */
+static bool eval_ivar_set(SpEval *ev, const SpAstNode *n, SpValue v)
+{
+    SpObject *o = ev->frame->self;
+
+    if (n->op != (uint32_t)SP_RSLT_IVAR) {
+        fail_node(ev, SP_ERR_INTERNAL, n, "ivar non resolue (resolver)");
+        return false;
+    }
+    if (!sp_object_set_ivar(ev->arena, o, (uint32_t)n->ival, v)) {
+        if (o->ivar_count >= SP_MAX_IVARS) {
+            fail_node(ev, SP_ERR_LIMIT, n,
+                      "trop d'ivars (max %zu)", SP_MAX_IVARS);
+        } else {
+            fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                      "budget d'arene epuise (ivar)");
+        }
+        return false;
+    }
+    return true;
+}
+
+/* Indexation en lecture : Array -> élément ou nil (hors bornes) ;
+ * String -> non supporté (MVP, SP_ERR_UNSUPPORTED) ; autre ->
+ * SP_ERR_TYPE. */
+static bool eval_index_read(SpEval *ev, const SpAstNode *n,
+                            SpValue recv, SpValue idx, SpValue *out)
+{
+    SpArray *arr;
+    int64_t i;
+
+    if (sp_value_as_array(recv, &arr)) {
+        if (!value_as_int(ev, n, idx, &i)) {
+            return false;
+        }
+        if (sp_array_get(arr, i, out) == SP_INDEX_OUT_OF_BOUNDS) {
+            *out = sp_value_nil(); /* lecture hors plage -> nil */
+        }
+        return true;
+    }
+    if (recv.tag == SP_VAL_STRING) {
+        fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                  "String#[] non supporte (MVP)");
+        return false;
+    }
+    fail_node(ev, SP_ERR_TYPE, n, "tableau attendu pour l'indexation");
+    return false;
+}
+
+/* Écriture par index (Array#[]=) ; hors bornes -> SP_ERR_INDEX,
+ * aucune écriture partielle (grammar.md §3). */
+static bool eval_index_write(SpEval *ev, const SpAstNode *n,
+                             SpValue recv, SpValue idx, SpValue v)
+{
+    SpArray *arr;
+    int64_t i;
+
+    if (!sp_value_as_array(recv, &arr)) {
+        if (recv.tag == SP_VAL_STRING) {
+            fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                      "String#[]= non supporte (MVP)");
+        } else {
+            fail_node(ev, SP_ERR_TYPE, n,
+                      "tableau attendu pour l'affectation indexee");
+        }
+        return false;
+    }
+    if (!value_as_int(ev, n, idx, &i)) {
+        return false;
+    }
+    {
+        SpIndexStatus st = SP_INDEX_OK;
+
+        /* CP-10 : index 0..len accepté (len ajoute en fin), index
+         * négatif valide modifie, tout autre index -> SP_ERR_INDEX */
+        if (!sp_array_set_extend(ev->arena, arr, i, v, &st)) {
+            fail_growth(ev, n, sp_array_length(arr), SP_MAX_ARRAY_LEN);
+            return false;
+        }
+        if (st == SP_INDEX_OUT_OF_BOUNDS) {
+            fail_node(ev, SP_ERR_INDEX, n,
+                      "index hors bornes en ecriture (longueur %zu)",
+                      sp_array_length(arr));
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Littéral tableau : éléments évalués dans l'ordre source. */
+static bool eval_array_lit(SpEval *ev, const SpAstNode *n, SpValue *out)
+{
+    SpArray *arr = sp_array_new(ev->arena);
+    SpNodeId c;
+
+    if (arr == NULL) {
+        fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                  "budget d'arene epuise (tableau)");
+        return false;
+    }
+    for (c = n->first_child; c != SP_NODE_INVALID;
+         c = next_sib(ev, c)) {
+        SpAstNode *cn = node_at(ev, c);
+        SpValue v = sp_value_nil();
+
+        if (cn == NULL) {
+            return false;
+        }
+        if (!eval_expr(ev, c, &v)) {
+            return false;
+        }
+        if (!sp_array_push(ev->arena, arr, v)) {
+            fail_growth(ev, cn, sp_array_length(arr), SP_MAX_ARRAY_LEN);
+            return false;
+        }
+    }
+    *out = sp_value_array(arr);
+    return true;
+}
+
+/* ---------------------------------------------------------------- */
+/* Méthodes, objets, classes (CP-09)                                 */
+/* ---------------------------------------------------------------- */
+
+static bool eval_block(SpEval *ev, SpNodeId block, SpFlowKind *flow,
+                       SpValue *value);
+static uint32_t initialize_sym(SpEval *ev, bool *ok);
+static bool eval_stmt(SpEval *ev, SpNodeId s, SpFlowKind *flow,
+                      SpValue *value);
+
+/* Appel d'une méthode utilisateur : frame dédié (paramètres puis
+ * locales), self = récepteur, retour = valeur du bloc (implicite) ou
+ * valeur du `return` (explicite ; traverse les boucles du corps).
+ * La valeur de `initialize` reste ignorée par l'appelant (`new`).
+ * Contrats (CP-11/CP-12) : préconditions avant le corps,
+ * postconditions après ; invariants de classe vérifiés uniquement à
+ * une FRONTIÈRE dynamique (aucune frame active avec le même self),
+ * avant la précondition et après la postcondition ; un échec de
+ * précondition saute la vérification de sortie. `in_ctor` : appel
+ * depuis `new` — pas de vérification d'invariant (l'objet est en
+ * construction) ; `eval_class_new` la fait après la postcondition. */
+static bool call_method(SpEval *ev, const SpMethodInfo *mi,
+                        SpObject *self, SpValue *args, size_t argc,
+                        SpValue *out, const SpAstNode *call_node,
+                        bool in_ctor)
+{
+    /* diagnostic : position de l'appel (utile), repli sur la définition
+     * pour les appels internes sans noeud (new / initialize) */
+    const SpAstNode *at = call_node != NULL ? call_node : NULL;
+    const SpAstNode *def = sp_ast_get(ev->ast, mi->node);
+    SpFrame *saved = ev->frame;
+    size_t saved_depth = ev->call_depth;
+    SpFrame *frame = NULL;
+    SpNodeId c;
+    size_t param_i = 0;
+    SpFlowKind flow = SP_FLOW_VALUE;
+    SpValue value = sp_value_nil();
+    bool ok;
+    bool boundary = true; /* frontière dynamique (CP-12), cf. plus bas */
+
+    if (def == NULL || def->kind != SP_NODE_METHOD_DEF) {
+        fail_at(ev, SP_ERR_INTERNAL, 0, 0,
+                "definition de methode illisible (resolver)");
+        return false;
+    }
+    if (argc != mi->param_count) {
+        fail_at(ev, SP_ERR_ARITY, at != NULL ? at->line : def->line,
+                at != NULL ? at->col : def->col,
+                "mauvaise arite pour '%s' : %zu argument(s) attendu(s), "
+                "%zu fourni(s)", sym_name(ev, mi->name), mi->param_count,
+                argc);
+        return false;
+    }
+    /* Profondeur : l'appel consomme un niveau des deux compteurs.
+     *  - max_call_depth (option CLI) borne les frames simultanes ;
+     *  - le garde E-025 borne la recursion C totale (expressions +
+     *    appels) : chaque niveau d'appel empile une demi-douzaine de
+     *    frames C, la borne combinee garantit la pile. */
+    if (ev->call_depth >= ev->limits.max_call_depth) {
+        fail_at(ev, SP_ERR_LIMIT, at != NULL ? at->line : def->line,
+                at != NULL ? at->col : def->col,
+                "profondeur d'appel depassee (limite %zu)",
+                ev->limits.max_call_depth);
+        return false;
+    }
+    if (ev->depth >= SP_EVAL_DEPTH_MAX) {
+        fail_at(ev, SP_ERR_LIMIT, at != NULL ? at->line : def->line,
+                at != NULL ? at->col : def->col,
+                "profondeur d'evaluation depassee (limite %zu)",
+                SP_EVAL_DEPTH_MAX);
+        return false;
+    }
+    if (!sp_frame_new(ev->arena, saved, self,
+                      mi->param_count + mi->local_count, &frame)) {
+        fail_at(ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                "budget d'arene epuise (frame de methode)");
+        return false;
+    }
+    /* liaison positionnelle des paramètres */
+    for (c = def->first_child; c != SP_NODE_INVALID && param_i < argc;
+         c = next_sib(ev, c)) {
+        const SpAstNode *cn = sp_ast_get(ev->ast, c);
+
+        if (cn == NULL) {
+            fail_at(ev, SP_ERR_INTERNAL, 0, 0, "table AST incoherente");
+            return false;
+        }
+        if (cn->kind == SP_NODE_PARAM) {
+            if (!sp_frame_set(frame, param_i, args[param_i])) {
+                fail_at(ev, SP_ERR_INTERNAL, 0, 0,
+                        "slot de parametre invalide");
+                return false;
+            }
+            param_i++;
+        }
+    }
+    if (param_i != argc || argc != mi->param_count) {
+        /* défense : le resolver garantit param_count PARAM enfants */
+        fail_at(ev, SP_ERR_INTERNAL, 0, 0,
+                "liaison de parametres incoherente");
+        return false;
+    }
+
+    ev->frame = frame;
+    ev->call_depth = saved_depth + 1;
+    ev->depth++;
+    /* CP-11 : contrats de méthode. Préconditions effectives (groupes
+     * parent -> enfant, OR entre groupes, AND interne) puis captures
+     * `old()` avides. Une précondition fausse (ou une erreur de
+     * capture) empêche TOUT effet de bord du corps : on sort avant la
+     * boucle d'instructions. Les postconditions s'évaluent après le
+     * corps, sur le résultat normalisé. */
+    {
+        SpContractCtx cx;
+        int32_t ci = class_index_of(ev, self->klass);
+
+        if (ci < 0) {
+            fail_at(ev, SP_ERR_INTERNAL, 0, 0,
+                    "classe du recepteur introuvable");
+            ev->depth--;
+            ev->frame = saved;
+            ev->call_depth = saved_depth;
+            return false;
+        }
+        memset(&cx, 0, sizeof(cx));
+        cx.arena = ev->arena;
+        cx.diag = ev->diag;
+        cx.ast = ev->ast;
+        cx.prog = ev->prog;
+        cx.self = self;
+        cx.real_class = ci;
+        cx.method_sym = mi->name;
+        cx.frame = frame;
+        cx.call_line = at != NULL ? at->line : def->line;
+        cx.call_col = at != NULL ? at->col : def->col;
+        cx.lit_strings = ev->contract_lits;
+        cx.lit_count = ev->contract_lit_count;
+        /* frontière dynamique (CP-12) : l'invariant ne s'applique que
+         * si AUCUNE frame active (déjà empilés avant cet appel) ne
+         * sert le même objet ; un appel interne (bare, self.helper,
+         * récursion) reste transitoirement libre de violer
+         * l'invariant. Calculé une fois : les frames actifs au retour
+         * sont exactement ceux d'ici. */
+        {
+            const SpFrame *af;
+
+            for (af = saved; af != NULL; af = af->caller) {
+                if (af->self == self) {
+                    boundary = false;
+                    break;
+                }
+            }
+        }
+        if (!ev->limits.contracts_disabled && !in_ctor) {
+            if (boundary && !sp_contract_check_invariant(&cx)) {
+                ev->depth--;
+                ev->frame = saved;
+                ev->call_depth = saved_depth;
+                return false; /* objet invalide à l'entrée */
+            }
+        }
+        if (!ev->limits.contracts_disabled) {
+            if (!sp_contract_check_pre(&cx)) {
+                ev->depth--;
+                ev->frame = saved;
+                ev->call_depth = saved_depth;
+                return false; /* corps jamais exécuté */
+            }
+            if (!sp_contract_capture_old(&cx)) {
+                ev->depth--;
+                ev->frame = saved;
+                ev->call_depth = saved_depth;
+                return false; /* captures : le corps ne s'exécute pas */
+            }
+        }
+        /* corps : les instructions sont des enfants directs (PARAM et
+         * clauses de contrat exclus) ; la valeur implicite est celle de
+         * la dernière instruction évaluée, ou nil pour un corps vide. */
+        ok = true;
+        for (c = def->first_child; c != SP_NODE_INVALID;
+             c = next_sib(ev, c)) {
+            const SpAstNode *cn = sp_ast_get(ev->ast, c);
+
+            if (cn == NULL) {
+                fail_at(ev, SP_ERR_INTERNAL, 0, 0,
+                        "table AST incoherente");
+                ok = false;
+                break;
+            }
+            if (cn->kind == SP_NODE_PARAM ||
+                cn->kind == SP_NODE_CONTRACT) {
+                continue; /* déjà liés / contrats (CP-11) */
+            }
+            if (!eval_stmt(ev, c, &flow, &value)) {
+                ok = false;
+                break;
+            }
+            if (flow != SP_FLOW_VALUE) {
+                break; /* return (ou break/next consommé plus bas) */
+            }
+        }
+        ev->depth--;
+        ev->frame = saved;
+        ev->call_depth = saved_depth;
+        if (!ok) {
+            return false;
+        }
+        if (flow == SP_FLOW_BREAK || flow == SP_FLOW_NEXT) {
+            /* le resolver n'admet break/next que dans un while du corps :
+             * ils sont consommés par la boucle, jamais visibles ici */
+            fail_at(ev, SP_ERR_INTERNAL, 0, 0,
+                    "flux de controle hors boucle (resolver)");
+            return false;
+        }
+        /* postconditions : `result` = valeur de retour normalisée
+         * (explicite ou implicite) ; un échec est fatal après calcul. */
+        if (!ev->limits.contracts_disabled) {
+            cx.result = value;
+            if (!sp_contract_check_post(&cx)) {
+                return false;
+            }
+            if (!in_ctor && boundary) {
+                /* frontière de sortie : invariant restauré avant le
+                 * retour (un échec de précondition a déjà sorti plus
+                 * haut : pas de vérification de sortie alors) */
+                if (!sp_contract_check_invariant(&cx)) {
+                    return false;
+                }
+            }
+        }
+    }
+    *out = value; /* SP_FLOW_RETURN ou fin de corps (valeur implicite) */
+    return true;
+}
+
+/* Dispatch dynamique : méthode utilisateur de la classe réelle
+ * d'abord (chaîne parent -> racine), puis builtins (sans récepteur
+ * uniquement), sinon SP_ERR_NAME. `initialize` n'est jamais appelable
+ * explicitement (CP-09 point 6 ; `new` le traite à part). */
+static bool dispatch_object(SpEval *ev, const SpAstNode *n,
+                            SpObject *self, uint32_t sym,
+                            SpValue *args, size_t argc, SpValue *out)
+{
+    int32_t ci = class_index_of(ev, self->klass);
+    int32_t mi_idx;
+    bool intern_ok;
+    uint32_t init_sym;
+
+    if (ci < 0) {
+        /* objet principal (aucune méthode) : le resolver n'aurait pas
+         * marqué l'appel -> défense */
+        fail_node(ev, SP_ERR_NAME, n,
+                  "methode '%s' inconnue pour cet objet",
+                  sym_name(ev, sym));
+        return false;
+    }
+    init_sym = initialize_sym(ev, &intern_ok);
+    if (!intern_ok) {
+        return false;
+    }
+    if (sym == init_sym) {
+        fail_node(ev, SP_ERR_NAME, n,
+                  "initialize ne peut pas etre appele explicitement");
+        return false;
+    }
+    mi_idx = sp_resolve_find_method(ev->prog, ci, sym, NULL);
+    if (mi_idx < 0) {
+        fail_node(ev, SP_ERR_NAME, n,
+                  "methode '%s' inconnue pour un objet de classe %s",
+                  sym_name(ev, sym), sym_name(ev, self->klass->name));
+        return false;
+    }
+    return call_method(ev, &ev->prog->methods[(size_t)mi_idx], self,
+                       args, argc, out, n, false);
+}
+
+/* `initialize` interné une fois (identifiant stable) ; le symbole est
+ * comparé sans nouvel internage grâce à ce cache par évaluation. */
+static uint32_t initialize_sym(SpEval *ev, bool *ok)
+{
+    uint32_t sym = 0;
+
+    *ok = true;
+    if (!sp_intern(&ev->prog->names, ev->arena, "initialize", 10,
+                   &sym)) {
+        fail_at(ev, ev->prog->names.count >= SP_MAX_INTERNED_NAMES
+                        ? SP_ERR_LIMIT
+                        : SP_ERR_OUT_OF_MEMORY,
+                0, 0, "internage de 'initialize' impossible");
+        *ok = false;
+    }
+    return sym;
+}
+
+/* Class#new : allocation de l'objet, `initialize` (s'il existe) avec
+ * les arguments, valeur de retour ignorée. En cas d'échec (arité,
+ * erreur dans le constructeur), l'objet n'est jamais publié : aucune
+ * référence partielle ne sort de `new` (CP-09 point 7). */
+static bool eval_class_new(SpEval *ev, const SpAstNode *n,
+                           int32_t klass_idx, SpNodeId args_from,
+                           size_t argc, SpValue *out)
+{
+    SpObject *obj = NULL;
+    SpValue *args = NULL;
+    uint32_t sym = 0;
+    int32_t mi_idx;
+    bool intern_ok;
+
+    if (klass_idx < 0 || (size_t)klass_idx >= ev->prog->class_count) {
+        fail_node(ev, SP_ERR_INTERNAL, n, "index de classe invalide");
+        return false;
+    }
+    if (!eval_args(ev, n, args_from, argc, &args)) {
+        return false; /* l'objet n'existe pas encore : rien publié */
+    }
+    obj = sp_object_new(ev->arena, ev->klasses[klass_idx]);
+    if (obj == NULL) {
+        fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                  "budget d'arene epuise (objet)");
+        return false;
+    }
+    sym = initialize_sym(ev, &intern_ok);
+    if (!intern_ok) {
+        return false;
+    }
+    mi_idx = sp_resolve_find_method(ev->prog, klass_idx, sym, NULL);
+    if (mi_idx >= 0) {
+        SpValue init_result = sp_value_nil();
+
+        /* valeur d'initialize ignorée ; arité et erreurs contrôlées */
+        if (!call_method(ev, &ev->prog->methods[(size_t)mi_idx], obj,
+                         args, argc, &init_result, n, true)) {
+            return false; /* objet jamais publié */
+        }
+    } else if (argc != 0) {
+        fail_node(ev, SP_ERR_ARITY, n,
+                  "mauvaise arite pour 'new' : 0 argument attendu "
+                  "(pas d'initialize), %zu fourni(s)", argc);
+        return false;
+    }
+    /* CP-12 : invariant vérifié APRÈS le constructeur (postconditions
+     * d'initialize déjà évaluées dans call_method) ; jamais avant
+     * (l'objet est en construction). Un échec : objet jamais publié. */
+    if (!ev->limits.contracts_disabled) {
+        SpContractCtx cx;
+        bool intern_ok2;
+        uint32_t init_sym2 = initialize_sym(ev, &intern_ok2);
+
+        if (!intern_ok2) {
+            return false;
+        }
+        memset(&cx, 0, sizeof(cx));
+        cx.arena = ev->arena;
+        cx.diag = ev->diag;
+        cx.ast = ev->ast;
+        cx.prog = ev->prog;
+        cx.self = obj;
+        cx.real_class = klass_idx;
+        cx.method_sym = init_sym2;
+        cx.frame = NULL; /* invariant : aucun paramètre (resolver) */
+        cx.call_line = n->line;
+        cx.call_col = n->col;
+        cx.lit_strings = ev->contract_lits;
+        cx.lit_count = ev->contract_lit_count;
+        if (!sp_contract_check_invariant(&cx)) {
+            return false;
+        }
+    }
+    *out = sp_value_object(obj);
+    return true;
+}
+
+/* Appel avec récepteur : `Classe.new(args)` ou `obj.methode(args)`.
+ * Récepteur Class -> uniquement `new` ; récepteur String/Array ->
+ * méthodes natives (table unique builtins.c, CP-10) ; récepteur
+ * objet -> dispatch dynamique ;
+ * autre type -> SP_ERR_NAME (aucune méthode sur nil/bool/entier). */
+static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
+{
+    SpNodeId recv_id = sp_ast_child(ev->ast, n, 0);
+    const SpAstNode *recv;
+    size_t argc;
+    uint32_t sym = 0;
+
+    if (recv_id == SP_NODE_INVALID || n->text == NULL) {
+        fail_node(ev, SP_ERR_INTERNAL, n, "appel de methode illisible");
+        return false;
+    }
+    recv = sp_ast_get(ev->ast, recv_id);
+    if (recv == NULL) {
+        fail_node(ev, SP_ERR_INTERNAL, n, "table AST incoherente");
+        return false;
+    }
+    argc = 0;
+    {
+        SpNodeId c;
+
+        for (c = next_sib(ev, recv_id); c != SP_NODE_INVALID;
+             c = next_sib(ev, c)) {
+            argc++;
+        }
+    }
+    if (!intern_call_name(ev, n, &sym)) {
+        return false;
+    }
+    if (recv->kind == SP_NODE_CLASS_REF) {
+        if (n->text_len == 3 && memcmp(n->text, "new", 3) == 0) {
+            /* le resolver a marque CLASS_REF (SP_RSLT_CLASS, ival =
+             * index de classe) ; défense sinon */
+            if (recv->op != (uint32_t)SP_RSLT_CLASS) {
+                fail_node(ev, SP_ERR_INTERNAL, n,
+                          "classe non resolue (resolver)");
+                return false;
+            }
+            return eval_class_new(ev, n, (int32_t)recv->ival, 1, argc,
+                                  out);
+        }
+        fail_node(ev, SP_ERR_NAME, n,
+                  "methode de classe '%.*s' inconnue (seule new est "
+                  "supportee)",
+                  n->text != NULL ? (int)n->text_len : 0,
+                  n->text != NULL ? n->text : "");
+        return false;
+    }
+    {
+        SpValue recv_val = sp_value_nil();
+        SpObject *obj = NULL;
+        SpArray *arr = NULL;
+        SpString *str = NULL;
+
+        if (!eval_expr(ev, recv_id, &recv_val)) {
+            return false;
+        }
+        if (sp_value_as_object(recv_val, &obj)) {
+            SpValue *args = NULL;
+
+            if (argc > 0 && !eval_args(ev, n, 1, argc, &args)) {
+                return false;
+            }
+            return dispatch_object(ev, n, obj, sym, args, argc, out);
+        }
+        if (sp_value_as_array(recv_val, &arr) ||
+            sp_value_as_string(recv_val, &str)) {
+            /* méthodes natives String/Array (CP-10) : table unique,
+             * arité vérifiée avant tout appel de fn */
+            SpValue *args = NULL;
+            SpBuiltinStatus st;
+            bool ok = false;
+
+            if (argc > 0 && !eval_args(ev, n, 1, argc, &args)) {
+                return false;
+            }
+            st = sp_builtin_dispatch(ev->arena, ev->diag, n->text,
+                                     n->text_len, true, recv_val, args,
+                                     argc, n->line, n->col, out, &ok);
+            if (st == SP_BUILTIN_NONE) {
+                fail_node(ev, SP_ERR_NAME, n,
+                          "methode '%s' inconnue pour ce type",
+                          sym_name(ev, sym));
+                return false;
+            }
+            return st == SP_BUILTIN_ARITY ? false : ok;
+        }
+        fail_node(ev, SP_ERR_NAME, n, "methode '%s' inconnue pour ce "
+                                      "type", sym_name(ev, sym));
+        return false;
+    }
+}
+
+/* Appel sans récepteur : builtin (CP-08) ou méthode utilisateur
+ * (jamais atteignable avant CP-09 : aucun frame de méthode). */
+static bool eval_call(SpEval *ev, const SpAstNode *n, SpValue *out)
+{
+    const char *name = n->text;
+    size_t name_len = n->text_len;
+    size_t argc = 0;
+    SpNodeId c;
+    SpValue *args = NULL;
+
+    if (name == NULL) {
+        fail_node(ev, SP_ERR_INTERNAL, n, "appel sans nom");
+        return false;
+    }
+    for (c = n->first_child; c != SP_NODE_INVALID;
+         c = next_sib(ev, c)) {
+        argc++;
+    }
+    if (!eval_args(ev, n, 0, argc, &args)) {
+        return false;
+    }
+    {
+        /* méthode utilisateur sur le self courant d'abord (une méthode
+         * utilisateur prime sur un builtin homonyme, cf. resolver) ;
+         * au premier niveau, le self principal n'a aucune méthode. */
+        uint32_t sym = 0;
+        SpObject *self = ev->frame->self;
+        int32_t ci = class_index_of(ev, self->klass);
+        int32_t mi_idx;
+        bool intern_ok;
+        uint32_t init_sym;
+
+        if (!intern_call_name(ev, n, &sym)) {
+            return false;
+        }
+        init_sym = initialize_sym(ev, &intern_ok);
+        if (!intern_ok) {
+            return false;
+        }
+        if (sym == init_sym) {
+            fail_node(ev, SP_ERR_NAME, n,
+                      "initialize ne peut pas etre appele explicitement");
+            return false;
+        }
+        mi_idx = ci >= 0
+                     ? sp_resolve_find_method(ev->prog, ci, sym, NULL)
+                     : -1;
+        if (mi_idx >= 0) {
+            return call_method(ev, &ev->prog->methods[(size_t)mi_idx],
+                               self, args, argc, out, n, false);
+        }
+    }
+    {
+        /* builtins sans récepteur (puts, print) : table unique CP-10,
+         * arité vérifiée avant tout appel de fn */
+        SpBuiltinStatus st;
+        bool ok = false;
+
+        st = sp_builtin_dispatch(ev->arena, ev->diag, name, name_len,
+                                 false, sp_value_nil(), args, argc,
+                                 n->line, n->col, out, &ok);
+        if (st == SP_BUILTIN_DONE) {
+            return ok;
+        }
+        if (st == SP_BUILTIN_ARITY) {
+            return false;
+        }
+    }
+    /* le resolver ne laisse passer que méthodes connues ou builtins :
+     * atteindre ici serait un bug */
+    fail_node(ev, SP_ERR_NAME, n, "methode '%.*s' inconnue",
+              n->text != NULL ? (int)n->text_len : 0,
+              n->text != NULL ? n->text : "");
+    return false;
+}
+
+static bool eval_binary(SpEval *ev, const SpAstNode *n, SpValue *out)
+{
+    SpNodeId lhs_id = sp_ast_child(ev->ast, n, 0);
+    SpNodeId rhs_id = sp_ast_child(ev->ast, n, 1);
+    SpValue lhs = sp_value_nil(), rhs = sp_value_nil();
+    int64_t a, b;
+    bool eq;
+
+    if (lhs_id == SP_NODE_INVALID || rhs_id == SP_NODE_INVALID) {
+        fail_node(ev, SP_ERR_INTERNAL, n, "operande binaire absent");
+        return false;
+    }
+    /* && et || : court-circuit, valeur = opérande (Ruby) */
+    if (n->op == (uint32_t)SP_TOK_AND_AND) {
+        if (!eval_expr(ev, lhs_id, &lhs)) {
+            return false;
+        }
+        if (!sp_value_truthy(lhs)) {
+            *out = lhs;
+            return true;
+        }
+        return eval_expr(ev, rhs_id, out);
+    }
+    if (n->op == (uint32_t)SP_TOK_OR_OR) {
+        if (!eval_expr(ev, lhs_id, &lhs)) {
+            return false;
+        }
+        if (sp_value_truthy(lhs)) {
+            *out = lhs;
+            return true;
+        }
+        return eval_expr(ev, rhs_id, out);
+    }
+    if (!eval_expr(ev, lhs_id, &lhs) || !eval_expr(ev, rhs_id, &rhs)) {
+        return false;
+    }
+    switch (n->op) {
+    case SP_TOK_EQ:
+        eq = sp_value_equal(lhs, rhs);
+        *out = sp_value_bool(eq);
+        return true;
+    case SP_TOK_NEQ:
+        eq = sp_value_equal(lhs, rhs);
+        *out = sp_value_bool(!eq);
+        return true;
+    case SP_TOK_LT:
+    case SP_TOK_LE:
+    case SP_TOK_GT:
+    case SP_TOK_GE:
+        /* comparaison d'ordre : entiers seulement ; String et autres
+         * types référentiels -> SP_ERR_UNSUPPORTED (divergence MVP
+         * documentée, CP-10 point 7) */
+        if (lhs.tag != SP_VAL_INT || rhs.tag != SP_VAL_INT) {
+            fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                      "comparaison d'ordre supportee pour les entiers "
+                      "uniquement (MVP)");
+            return false;
+        }
+        a = lhs.as.integer;
+        b = rhs.as.integer;
+        switch (n->op) {
+        case SP_TOK_LT:
+            *out = sp_value_bool(a < b);
+            break;
+        case SP_TOK_LE:
+            *out = sp_value_bool(a <= b);
+            break;
+        case SP_TOK_GT:
+            *out = sp_value_bool(a > b);
+            break;
+        default:
+            *out = sp_value_bool(a >= b);
+            break;
+        }
+        return true;
+    case SP_TOK_PLUS:
+    case SP_TOK_MINUS:
+    case SP_TOK_STAR:
+    case SP_TOK_SLASH:
+    case SP_TOK_PERCENT: {
+        /* String#+ (CP-10) : concaténation dans une nouvelle chaîne */
+        if (n->op == (uint32_t)SP_TOK_PLUS &&
+            (lhs.tag == SP_VAL_STRING || rhs.tag == SP_VAL_STRING)) {
+            return eval_str_concat(ev, n, lhs, rhs, out);
+        }
+        /* tableaux/objets/classes : opérations arithmétiques hors MVP
+         * (addition/multiplication de tableaux, opérateurs d'objet) ->
+         * refus explicite, pas un « entier attendu » trompeur */
+        if (lhs.tag == SP_VAL_ARRAY || rhs.tag == SP_VAL_ARRAY ||
+            lhs.tag == SP_VAL_OBJECT || rhs.tag == SP_VAL_OBJECT ||
+            lhs.tag == SP_VAL_CLASS || rhs.tag == SP_VAL_CLASS) {
+            fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                      "operation arithmetique non supportee pour ce "
+                      "type (MVP)");
+            return false;
+        }
+        if (!value_as_int(ev, n, lhs, &a) ||
+            !value_as_int(ev, n, rhs, &b)) {
+            return false;
+        }
+        return apply_arith(ev, n, n->op, a, b, out);
+    }
+    default:
+        fail_node(ev, SP_ERR_INTERNAL, n, "operateur binaire inconnu");
+        return false;
+    }
+}
+
+static bool eval_assign(SpEval *ev, const SpAstNode *n, bool is_op,
+                        SpValue *out)
+{
+    SpNodeId target_id = sp_ast_child(ev->ast, n, 0);
+    SpNodeId value_id = sp_ast_child(ev->ast, n, 1);
+    SpAstNode *target;
+    SpValue value = sp_value_nil();
+    uint32_t op = is_op ? n->op : (uint32_t)SP_TOK_ASSIGN;
+
+    if (target_id == SP_NODE_INVALID || value_id == SP_NODE_INVALID) {
+        fail_node(ev, SP_ERR_INTERNAL, n, "affectation incomplete");
+        return false;
+    }
+    target = node_at(ev, target_id);
+    if (target == NULL) {
+        return false;
+    }
+
+    /* Cible élément de tableau : ordre grammar.md §3 */
+    if (target->kind == SP_NODE_INDEX) {
+        SpNodeId recv_id = sp_ast_child(ev->ast, target, 0);
+        SpNodeId idx_id = sp_ast_child(ev->ast, target, 1);
+        SpValue recv = sp_value_nil(), idx = sp_value_nil();
+
+        if (recv_id == SP_NODE_INVALID || idx_id == SP_NODE_INVALID) {
+            fail_node(ev, SP_ERR_INTERNAL, n, "cible index incomplete");
+            return false;
+        }
+        if (!eval_expr(ev, recv_id, &recv) ||
+            !eval_expr(ev, idx_id, &idx)) {
+            return false;
+        }
+        if (!is_op) {
+            /* = : récepteur, index, valeur, bornes, écriture */
+            if (!eval_expr(ev, value_id, &value)) {
+                return false;
+            }
+            if (!eval_index_write(ev, n, recv, idx, value)) {
+                return false;
+            }
+            *out = value;
+            return true;
+        }
+        /* += / -= : lire l'ancien élément puis évaluer la valeur */
+        {
+            SpValue old_elem = sp_value_nil(), result = sp_value_nil();
+            int64_t a, b;
+
+            if (!eval_index_read(ev, n, recv, idx, &old_elem)) {
+                return false;
+            }
+            if (!eval_expr(ev, value_id, &value)) {
+                return false;
+            }
+            if (!value_as_int(ev, n, old_elem, &a) ||
+                !value_as_int(ev, n, value, &b)) {
+                return false;
+            }
+            if (!apply_arith(ev, n, op, a, b, &result)) {
+                return false;
+            }
+            if (!eval_index_write(ev, n, recv, idx, result)) {
+                return false;
+            }
+            *out = result;
+            return true;
+        }
+    }
+
+    /* Cible ivar : @x = v / @x += v */
+    if (target->kind == SP_NODE_IVAR_REF) {
+        if (!is_op) {
+            if (!eval_expr(ev, value_id, &value)) {
+                return false;
+            }
+            if (!eval_ivar_set(ev, target, value)) {
+                return false;
+            }
+            *out = value;
+            return true;
+        }
+        {
+            SpValue old_val = sp_value_nil(), result = sp_value_nil();
+            int64_t a, b;
+
+            if (!eval_ivar_get(ev, target, &old_val) ||
+                !eval_expr(ev, value_id, &value)) {
+                return false;
+            }
+            if ((op == (uint32_t)SP_TOK_PLUS ||
+                 op == (uint32_t)SP_TOK_PLUS_ASSIGN) &&
+                (old_val.tag == SP_VAL_STRING ||
+                 value.tag == SP_VAL_STRING)) {
+                if (!eval_str_concat(ev, n, old_val, value, &result)) {
+                    return false;
+                }
+            } else {
+                if (!value_as_int(ev, n, old_val, &a) ||
+                    !value_as_int(ev, n, value, &b)) {
+                    return false;
+                }
+                if (!apply_arith(ev, n, op, a, b, &result)) {
+                    return false;
+                }
+            }
+            if (!eval_ivar_set(ev, target, result)) {
+                return false;
+            }
+            *out = result;
+            return true;
+        }
+    }
+
+    /* Cible slot (paramètre ou locale) : seule forme restante (les
+     * autres formes sont refusées au parser). Un paramètre est une
+     * locale comme une autre en Ruby : `x = x + 1` réaffecte son slot
+     * (le resolver décale les locales après les paramètres, aucun
+     * chevauchement possible). */
+    if (target->kind == SP_NODE_NAME &&
+        (target->op == (uint32_t)SP_RSLT_LOCAL ||
+         target->op == (uint32_t)SP_RSLT_PARAM)) {
+        size_t slot = (size_t)target->ival;
+
+        if (!is_op) {
+            if (!eval_expr(ev, value_id, &value)) {
+                return false;
+            }
+            if (!sp_frame_set(ev->frame, slot, value)) {
+                fail_node(ev, SP_ERR_INTERNAL, n, "slot de locale invalide");
+                return false;
+            }
+            *out = value;
+            return true;
+        }
+        {
+            SpValue old_val = sp_value_nil(), result = sp_value_nil();
+            int64_t a, b;
+
+            if (!sp_frame_get(ev->frame, slot, &old_val)) {
+                fail_node(ev, SP_ERR_INTERNAL, n, "slot de locale invalide");
+                return false;
+            }
+            if (!eval_expr(ev, value_id, &value)) {
+                return false;
+            }
+            if ((op == (uint32_t)SP_TOK_PLUS ||
+                 op == (uint32_t)SP_TOK_PLUS_ASSIGN) &&
+                (old_val.tag == SP_VAL_STRING ||
+                 value.tag == SP_VAL_STRING)) {
+                if (!eval_str_concat(ev, n, old_val, value, &result)) {
+                    return false;
+                }
+            } else {
+                if (!value_as_int(ev, n, old_val, &a) ||
+                    !value_as_int(ev, n, value, &b)) {
+                    return false;
+                }
+                if (!apply_arith(ev, n, op, a, b, &result)) {
+                    return false;
+                }
+            }
+            if (!sp_frame_set(ev->frame, slot, result)) {
+                fail_node(ev, SP_ERR_INTERNAL, n, "slot de locale invalide");
+                return false;
+            }
+            *out = result;
+            return true;
+        }
+    }
+
+    fail_node(ev, SP_ERR_INTERNAL, n, "cible d'affectation inattendue");
+    return false;
+}
+
+static bool eval_expr(SpEval *ev, SpNodeId e, SpValue *out)
+{
+    SpAstNode *n;
+
+    n = node_at(ev, e);
+    if (n == NULL) {
+        return false;
+    }
+    if (!step(ev, n)) {
+        return false;
+    }
+    if (!enter(ev, n)) {
+        return false;
+    }
+    switch (n->kind) {
+    case SP_NODE_INT_LIT:
+        if (n->flags & SP_NODEFLAG_PEND) {
+            fail_node(ev, SP_ERR_INTEGER_OVERFLOW, n,
+                      "magnitude 2^63 sans moins unaire (interne)");
+            break;
+        }
+        *out = sp_value_int(n->ival);
+        break;
+    case SP_NODE_STR_LIT:
+        {
+            SpString *s = NULL;
+
+            if (!sp_string_from_bytes(ev->arena, n->text, n->text_len,
+                                      &s)) {
+                if (n->text_len > SP_MAX_STRING_BYTES) {
+                    fail_node(ev, SP_ERR_LIMIT, n,
+                              "chaine trop grande (max %zu octets)",
+                              SP_MAX_STRING_BYTES);
+                } else {
+                    fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                              "budget d'arene epuise (chaine)");
+                }
+                break;
+            }
+            *out = sp_value_string(s);
+        }
+        break;
+    case SP_NODE_NIL_LIT:
+        *out = sp_value_nil();
+        break;
+    case SP_NODE_TRUE_LIT:
+        *out = sp_value_bool(true);
+        break;
+    case SP_NODE_FALSE_LIT:
+        *out = sp_value_bool(false);
+        break;
+    case SP_NODE_SELF:
+        *out = current_self(ev);
+        break;
+    case SP_NODE_NAME:
+        switch (n->op) {
+        case SP_RSLT_PARAM:
+        case SP_RSLT_LOCAL:
+            if (!sp_frame_get(ev->frame, (size_t)n->ival, out)) {
+                fail_node(ev, SP_ERR_INTERNAL, n, "slot invalide");
+                break;
+            }
+            break;
+        case SP_RSLT_CALL:
+            /* appel zéro argument sans récepteur */
+            if (!eval_call(ev, n, out)) {
+                break;
+            }
+            break;
+        default:
+            fail_node(ev, SP_ERR_INTERNAL, n,
+                      "nom non resolu (resolver) ou hors contexte");
+            break;
+        }
+        break;
+    case SP_NODE_IVAR_REF:
+        if (!eval_ivar_get(ev, n, out)) {
+            break;
+        }
+        break;
+    case SP_NODE_ARRAY_LIT:
+        if (!eval_array_lit(ev, n, out)) {
+            break;
+        }
+        break;
+    case SP_NODE_INDEX:
+        {
+            SpNodeId recv_id = sp_ast_child(ev->ast, n, 0);
+            SpNodeId idx_id = sp_ast_child(ev->ast, n, 1);
+            SpValue recv = sp_value_nil(), idx = sp_value_nil();
+
+            if (recv_id == SP_NODE_INVALID || idx_id == SP_NODE_INVALID) {
+                fail_node(ev, SP_ERR_INTERNAL, n, "index incomplet");
+                break;
+            }
+            if (!eval_expr(ev, recv_id, &recv) ||
+                !eval_expr(ev, idx_id, &idx)) {
+                break;
+            }
+            if (!eval_index_read(ev, n, recv, idx, out)) {
+                break;
+            }
+        }
+        break;
+    case SP_NODE_CALL:
+        if (!eval_call(ev, n, out)) {
+            break;
+        }
+        break;
+    case SP_NODE_METHOD_CALL:
+        if (!eval_method_call(ev, n, out)) {
+            break;
+        }
+        break;
+    case SP_NODE_CLASS_REF:
+        /* une classe n'est pas une valeur : seulement Classe.new */
+        fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                  "valeur de classe non supportee (utilisez Classe.new)");
+        break;
+    case SP_NODE_UNARY:
+        {
+            SpNodeId operand_id = sp_ast_child(ev->ast, n, 0);
+            SpValue v = sp_value_nil();
+
+            if (operand_id == SP_NODE_INVALID) {
+                fail_node(ev, SP_ERR_INTERNAL, n, "operande unaire absent");
+                break;
+            }
+            if (!eval_expr(ev, operand_id, &v)) {
+                break;
+            }
+            if (n->op == (uint32_t)SP_TOK_BANG) {
+                *out = sp_value_bool(!sp_value_truthy(v));
+                break;
+            }
+            if (n->op == (uint32_t)SP_TOK_MINUS) {
+                int64_t a, r = 0;
+
+                if (!value_as_int(ev, n, v, &a)) {
+                    break;
+                }
+                if (sp_checked_neg_i64(a, &r) != SP_ARITH_OK) {
+                    fail_node(ev, SP_ERR_INTEGER_OVERFLOW, n,
+                              "debordement arithmetique (int64)");
+                    break;
+                }
+                *out = sp_value_int(r);
+                break;
+            }
+            fail_node(ev, SP_ERR_INTERNAL, n, "operateur unaire inconnu");
+        }
+        break;
+    case SP_NODE_BINARY:
+        if (!eval_binary(ev, n, out)) {
+            break;
+        }
+        break;
+    case SP_NODE_ASSIGN:
+        if (!eval_assign(ev, n, false, out)) {
+            break;
+        }
+        break;
+    case SP_NODE_OP_ASSIGN:
+        if (!eval_assign(ev, n, true, out)) {
+            break;
+        }
+        break;
+    /* jamais évalués comme expressions (réservés aux contrats) */
+    case SP_NODE_RESULT:
+    case SP_NODE_OLD:
+        fail_node(ev, SP_ERR_INTERNAL, n,
+                  "reference de contrat hors contrat");
+        break;
+    default:
+        fail_node(ev, SP_ERR_INTERNAL, n,
+                  "noeud inattendu en position d'expression");
+        break;
+    }
+    leave(ev);
+    return !ev->diag->has_error;
+}
+
+/* ---------------------------------------------------------------- */
+/* Instructions                                                      */
+/* ---------------------------------------------------------------- */
+
+static bool eval_stmt(SpEval *ev, SpNodeId s, SpFlowKind *flow,
+                      SpValue *value);
+
+/* Corps de bloc : la première sortie anticipée (return/break/next)
+ * traverse les instructions restantes sans les exécuter. */
+static bool eval_block(SpEval *ev, SpNodeId block, SpFlowKind *flow,
+                       SpValue *value)
+{
+    SpAstNode *bn = node_at(ev, block);
+    SpNodeId c;
+
+    if (bn == NULL) {
+        return false;
+    }
+    if (!step(ev, bn)) {
+        return false;
+    }
+    *flow = SP_FLOW_VALUE;
+    *value = sp_value_nil();
+    for (c = bn->first_child; c != SP_NODE_INVALID;
+         c = next_sib(ev, c)) {
+        if (!eval_stmt(ev, c, flow, value)) {
+            return false;
+        }
+        if (*flow != SP_FLOW_VALUE) {
+            return true; /* sortie anticipée : reste non exécuté */
+        }
+    }
+    return true;
+}
+
+static bool eval_stmt(SpEval *ev, SpNodeId s, SpFlowKind *flow,
+                      SpValue *value)
+{
+    SpAstNode *n;
+
+    n = node_at(ev, s);
+    if (n == NULL) {
+        return false;
+    }
+    if (!step(ev, n) || !enter(ev, n)) {
+        return false;
+    }
+    *flow = SP_FLOW_VALUE;
+    *value = sp_value_nil();
+    switch (n->kind) {
+    case SP_NODE_BLOCK:
+        if (!eval_block(ev, s, flow, value)) {
+            break;
+        }
+        break;
+    case SP_NODE_IF:
+        {
+            SpNodeId cond_id = sp_ast_child(ev->ast, n, 0);
+            SpNodeId then_id = sp_ast_child(ev->ast, n, 1);
+            SpNodeId else_id = sp_ast_child(ev->ast, n, 2);
+            SpValue cond = sp_value_nil();
+
+            if (cond_id == SP_NODE_INVALID || then_id == SP_NODE_INVALID) {
+                fail_node(ev, SP_ERR_INTERNAL, n, "if incomplet");
+                break;
+            }
+            if (!eval_expr(ev, cond_id, &cond)) {
+                break;
+            }
+            if (sp_value_truthy(cond)) {
+                if (!eval_block(ev, then_id, flow, value)) {
+                    break;
+                }
+            } else if (else_id != SP_NODE_INVALID) {
+                SpAstNode *en = node_at(ev, else_id);
+
+                if (en == NULL) {
+                    break;
+                }
+                /* elsif : sous-if imbriqué ; else : bloc */
+                if (en->kind == SP_NODE_IF) {
+                    if (!eval_stmt(ev, else_id, flow, value)) {
+                        break;
+                    }
+                } else if (!eval_block(ev, else_id, flow, value)) {
+                    break;
+                }
+            }
+        }
+        break;
+    case SP_NODE_WHILE:
+        {
+            SpNodeId cond_id = sp_ast_child(ev->ast, n, 0);
+            SpNodeId body_id = sp_ast_child(ev->ast, n, 1);
+            bool ok = true;
+
+            if (cond_id == SP_NODE_INVALID || body_id == SP_NODE_INVALID) {
+                fail_node(ev, SP_ERR_INTERNAL, n, "while incomplet");
+                break;
+            }
+            for (;;) {
+                SpValue cond = sp_value_nil();
+                SpFlowKind body_flow = SP_FLOW_VALUE;
+                SpValue body_value = sp_value_nil();
+
+                if (!eval_expr(ev, cond_id, &cond)) {
+                    ok = false;
+                    break;
+                }
+                if (!sp_value_truthy(cond)) {
+                    break; /* valeur : nil */
+                }
+                if (!eval_block(ev, body_id, &body_flow, &body_value)) {
+                    ok = false;
+                    break;
+                }
+                if (body_flow == SP_FLOW_BREAK) {
+                    break; /* valeur : nil */
+                }
+                if (body_flow == SP_FLOW_RETURN) {
+                    /* return traverse la boucle */
+                    *flow = SP_FLOW_RETURN;
+                    *value = body_value;
+                    break;
+                }
+                /* SP_FLOW_NEXT : itération suivante */
+            }
+            if (!ok) {
+                break;
+            }
+        }
+        break;
+    case SP_NODE_RETURN:
+        {
+            SpNodeId v_id = sp_ast_child(ev->ast, n, 0);
+
+            if (v_id != SP_NODE_INVALID && !eval_expr(ev, v_id, value)) {
+                break;
+            }
+            *flow = SP_FLOW_RETURN;
+        }
+        break;
+    case SP_NODE_BREAK:
+        *flow = SP_FLOW_BREAK;
+        break;
+    case SP_NODE_NEXT:
+        *flow = SP_FLOW_NEXT;
+        break;
+    case SP_NODE_EXPR_STMT:
+        {
+            SpNodeId e = sp_ast_child(ev->ast, n, 0);
+
+            if (e == SP_NODE_INVALID) {
+                fail_node(ev, SP_ERR_INTERNAL, n, "instruction vide");
+                break;
+            }
+            if (!eval_expr(ev, e, value)) {
+                break;
+            }
+        }
+        break;
+    default:
+        fail_node(ev, SP_ERR_INTERNAL, n,
+                  "noeud inattendu en position d'instruction");
+        break;
+    }
+    leave(ev);
+    return !ev->diag->has_error;
+}
+
+/* ---------------------------------------------------------------- */
+/* Entrée                                                            */
+/* ---------------------------------------------------------------- */
+
+/* Objet principal : self du programme, sans méthode utilisateur,
+ * porte les @ivar de premier niveau. */
+static bool make_principal(SpEval *ev)
+{
+    uint32_t name = 0;
+    SpClass *klass = NULL;
+
+    if (!sp_intern(&ev->prog->names, ev->arena, "Object", 6, &name)) {
+        if (ev->prog->names.count >= SP_MAX_INTERNED_NAMES) {
+            fail_at(ev, SP_ERR_LIMIT, 0, 0,
+                    "limite de noms internes atteinte (max %zu)",
+                    SP_MAX_INTERNED_NAMES);
+        } else {
+            fail_at(ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                    "budget d'arene epuise (self principal)");
+        }
+        return false;
+    }
+    klass = sp_class_new(ev->arena, name, NULL);
+    if (klass == NULL) {
+        fail_at(ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                "budget d'arene epuise (self principal)");
+        return false;
+    }
+    ev->principal = sp_object_new(ev->arena, klass);
+    if (ev->principal == NULL) {
+        fail_at(ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                "budget d'arene epuise (self principal)");
+        return false;
+    }
+    return true;
+}
+
+bool sp_eval_program(SpArena *arena, SpDiag *diag, SpAst *ast,
+                     SpProgram *prog, const SpEvalLimits *limits)
+{
+    SpEval ev;
+    SpFrame *root = NULL;
+    SpNodeId c;
+    SpAstNode *prog_node;
+
+    if (arena == NULL || diag == NULL || ast == NULL || prog == NULL) {
+        return false;
+    }
+    if (diag->has_error) {
+        /* contrat de eval.h : exécution sur diagnostic vierge ; un
+         * diagnostic préexistant n'est jamais écrasé (première erreur
+         * gagne) et rien n'est exécuté. */
+        return false;
+    }
+    memset(&ev, 0, sizeof(ev));
+    ev.arena = arena;
+    ev.diag = diag;
+    ev.ast = ast;
+    ev.prog = prog;
+    if (limits != NULL) {
+        ev.limits = *limits;
+    } else {
+        ev.limits.max_steps = SP_DEFAULT_MAX_STEPS;
+        ev.limits.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
+    }
+    if (ev.limits.max_call_depth == 0) {
+        fail_at(&ev, SP_ERR_INTERNAL, 0, 0,
+                "profondeur d'appel nulle (options)");
+        return false;
+    }
+
+    prog_node = sp_ast_get(ast, prog->program_node);
+    if (prog_node == NULL || prog_node->kind != SP_NODE_PROGRAM) {
+        fail_at(&ev, SP_ERR_INTERNAL, 0, 0, "programme absent");
+        return false;
+    }
+    /* CP-11 : littéraux chaîne des contrats, préparés UNE fois
+     * (SpString stables ; aucune structure transitoire en pile).
+     * --contracts=off ne paie ni la table ni les clauses. */
+    if (!ev.limits.contracts_disabled &&
+        !sp_contract_prepare(arena, diag, ast, prog, &ev.contract_lits,
+                             &ev.contract_lit_count)) {
+        return false;
+    }
+    if (!make_principal(&ev)) {
+        return false;
+    }
+    /* classes runtime : mêmes index que prog->classes ; le parent est
+     * toujours défini avant l'enfant (resolver), donc klasses[super]
+     * existe déjà. Un objet utilisateur référence ces SpClass. */
+    if (prog->class_count > 0) {
+        size_t i;
+
+        ev.klasses = sp_arena_alloc_array(arena, prog->class_count,
+                                          sizeof(SpClass *));
+        if (ev.klasses == NULL) {
+            fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                    "budget d'arene epuise (classes)");
+            return false;
+        }
+        for (i = 0; i < prog->class_count; i++) {
+            const SpClassInfo *ci = &prog->classes[i];
+            SpClass *k;
+
+            if (ci->super >= (int32_t)i) {
+                fail_at(&ev, SP_ERR_INTERNAL, 0, 0,
+                        "ordre de classes incoherent (resolver)");
+                return false;
+            }
+            k = sp_class_new(arena, ci->name,
+                             ci->super >= 0 ? ev.klasses[(size_t)ci->super]
+                                            : NULL);
+            if (k == NULL) {
+                fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                        "budget d'arene epuise (classes)");
+                return false;
+            }
+            ev.klasses[i] = k;
+        }
+    }
+
+    ev.call_depth = 1; /* frame racine */
+    if (!sp_frame_new(arena, NULL, ev.principal, prog->top_local_count,
+                      &root)) {
+        fail_at(&ev, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                "budget d'arene epuise (frame racine)");
+        return false;
+    }
+    ev.frame = root;
+
+    for (c = prog_node->first_child; c != SP_NODE_INVALID;
+         c = next_sib(&ev, c)) {
+        SpAstNode *cn = sp_ast_get(ast, c);
+        SpFlowKind flow = SP_FLOW_VALUE;
+        SpValue value = sp_value_nil();
+
+        if (cn == NULL) {
+            fail_at(&ev, SP_ERR_INTERNAL, 0, 0, "table AST incoherente");
+            return false;
+        }
+        if (cn->kind == SP_NODE_CLASS_DEF) {
+            continue; /* enregistré au resolver ; rien à exécuter */
+        }
+        if (!eval_stmt(&ev, c, &flow, &value)) {
+            return false; /* erreur : la suite n'est jamais exécutée */
+        }
+        if (flow != SP_FLOW_VALUE) {
+            /* le resolver refuse return/break/next hors contexte ;
+             * atteindre ici serait un bug */
+            fail_at(&ev, SP_ERR_INTERNAL, 0, 0,
+                    "flux de controle non resolu au premier niveau");
+            return false;
+        }
+    }
+    return true;
+}

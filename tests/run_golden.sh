@@ -1,0 +1,173 @@
+#!/bin/sh
+# run_golden.sh — tests CLI CP-01 : help, version, refus d'usage.
+# Sortie programme sur stdout, diagnostics sur stderr (docs/grammar.md §6).
+set -u
+cd "$(dirname "$0")/.."
+
+failures=0
+
+check() {
+    desc="$1"; shift
+    expected_status="$1"; shift
+    stdout_pattern="$1"; shift
+    stderr_pattern="$1"; shift
+
+    stdout_file=$(mktemp "${TMPDIR:-/tmp}/spinelite-out.XXXXXX")
+    stderr_file=$(mktemp "${TMPDIR:-/tmp}/spinelite-err.XXXXXX")
+    sh -c "$*" >"$stdout_file" 2>"$stderr_file"
+    status=$?
+
+    ok=1
+    [ "$status" -eq "$expected_status" ] || { echo "ECHEC [$desc] : statut $status != $expected_status"; ok=0; }
+    if [ -n "$stdout_pattern" ]; then
+        grep -q "$stdout_pattern" "$stdout_file" || { echo "ECHEC [$desc] : stdout sans '$stdout_pattern'"; ok=0; }
+    else
+        [ ! -s "$stdout_file" ] || { echo "ECHEC [$desc] : stdout non vide"; ok=0; }
+    fi
+    if [ -n "$stderr_pattern" ]; then
+        grep -q "$stderr_pattern" "$stderr_file" || { echo "ECHEC [$desc] : stderr sans '$stderr_pattern'"; ok=0; }
+    else
+        [ ! -s "$stderr_file" ] || { echo "ECHEC [$desc] : stderr non vide : $(cat "$stderr_file")"; ok=0; }
+    fi
+    [ "$ok" -eq 1 ] || failures=$((failures + 1))
+    rm -f "$stdout_file" "$stderr_file"
+}
+
+B="./${SP_BUILD:-build}/spinelite"
+
+check "help"                    0  "contracts" ""  "$B --help"
+check "version"                 0  "spinelite" ""  "$B --version"
+check "pas de fichier"          2  "" "SP_ERR_USAGE"  "$B"
+check "option inconnue"         2  "" "SP_ERR_USAGE"  "$B --nope script.rb"
+check "fichier absent"          2  "" "SP_ERR_USAGE"  "$B does-not-exist.rb"
+check "contracts invalide"      2  "" "SP_ERR_USAGE"  "$B --contracts=maybe examples/account.rb"
+check "heap zero"               2  "" "SP_ERR_USAGE"  "$B --heap-bytes=0 examples/account.rb"
+check "heap negatif"            2  "" "SP_ERR_USAGE"  "$B --heap-bytes=-1 examples/account.rb"
+check "heap non numerique"      2  "" "SP_ERR_USAGE"  "$B --heap-bytes=abc examples/account.rb"
+check "heap vide"               2  "" "SP_ERR_USAGE"  "$B --heap-bytes= examples/account.rb"
+check "heap depassement"        2  "" "SP_ERR_USAGE"  "$B --heap-bytes=99999999999999999999999 examples/account.rb"
+check "depth zero"              2  "" "SP_ERR_USAGE"  "$B --max-call-depth=0 examples/account.rb"
+check "steps invalide"          2  "" "SP_ERR_USAGE"  "$B --max-steps=x examples/account.rb"
+check "steps zero accepte"      0  "" ""              "$B --max-steps=0 tests/golden/core_silent.rb"
+check "contracts off accepte"   0  "" ""              "$B --contracts=off tests/golden/core_silent.rb"
+check "deux fichiers"           2  "" "SP_ERR_USAGE"  "$B examples/account.rb examples/account.rb"
+check "dump-ast account"       0  "class_def" ""  "$B --dump-ast examples/account.rb"
+check "erreur syntaxe parser"  4  "" "SP_ERR_SYNTAX"  "$B tests/errors/syntax_missing_end.rb"
+check "erreur litteral"        11 "" "SP_ERR_INTEGER_OVERFLOW" "$B tests/errors/int_literal_too_large.rb"
+check "erreur classe inconnue" 8  "" "SP_ERR_NAME"       "$B tests/errors/classes_unknown_method.rb"
+check "erreur arite methode"   9  "" "SP_ERR_ARITY"      "$B tests/errors/classes_bad_arity.rb"
+check "erreur ordre string"    5  "" "SP_ERR_UNSUPPORTED" "$B tests/errors/strings_order.rb"
+check "erreur ecriture oob"   10  "" "SP_ERR_INDEX"      "$B tests/errors/arrays_oob_write.rb"
+check "erreur arite builtin"   9  "" "SP_ERR_ARITY"      "$B tests/errors/builtins_bad_arity.rb"
+check "erreur each"            5  "" "Array#each non supporte" "$B tests/errors/arrays_each.rb"
+check "erreur ordre string msg" 5  "" "comparaison d'ordre" "$B tests/errors/strings_order.rb"
+# CP-11 : les contrats s'exécutent. `deposit(50)` réussit (require +
+# ensure + old), `withdraw(110)` réussit (150 -> 40), puis
+# `withdraw(200)` échoue avec la précondition `sufficient_funds`
+# (comportement final documenté dans l'en-tête de l'exemple) ; le
+# solde reste inchangé (40) car le corps n'est jamais exécuté.
+# Sortie EXACTE de l'exemple (CP-12 : invariants actifs) : 150 puis
+# 40 sur stdout, échec de précondition `sufficient_funds` sur stderr,
+# aucune autre sortie (le corps de withdraw(200) n'est jamais exécuté).
+acct_out=$(mktemp "${TMPDIR:-/tmp}/spinelite-acct.XXXXXX")
+acct_err=$(mktemp "${TMPDIR:-/tmp}/spinelite-accterr.XXXXXX")
+"$B" examples/account.rb >"$acct_out" 2>"$acct_err"
+acct_status=$?
+[ "$acct_status" -eq 13 ] || {
+    echo "ECHEC [exemple account] : statut $acct_status != 13"
+    failures=$((failures + 1))
+}
+if [ "$(cat "$acct_out")" != "150
+40" ]; then
+    echo "ECHEC [exemple account] : stdout exact attendu '150/40' :"
+    cat "$acct_out"
+    failures=$((failures + 1))
+fi
+grep -q "SP_ERR_PRECONDITION: precondition 'sufficient_funds'" \
+    "$acct_err" || {
+    echo "ECHEC [exemple account] : stderr sans sufficient_funds"
+    failures=$((failures + 1))
+}
+rm -f "$acct_out" "$acct_err"
+check "steps zero accepte"     0  "" ""              "$B --max-steps=0 tests/golden/core_silent.rb"
+check "contracts off accepte"  0  "" ""              "$B --contracts=off tests/golden/core_silent.rb"
+
+# Fixtures golden CP-08 : programmes complets, sortie comparée verbatim.
+# Format .expect (tests/README.md) : ligne 1 = code de sortie, section
+# optionnelle `stdout:` (verbatim jusqu'a `stderr-pattern:`), puis
+# `stderr-pattern: <motif>` (vide = stderr doit etre vide).
+golden_fixture() {
+    rb="$1"
+    expect="${rb%.rb}.expect"
+    expected_code=$(head -n 1 "$expect")
+    stdout_file=$(mktemp "${TMPDIR:-/tmp}/spinelite-out.XXXXXX")
+    stderr_file=$(mktemp "${TMPDIR:-/tmp}/spinelite-err.XXXXXX")
+    expected_stdout=$(mktemp "${TMPDIR:-/tmp}/spinelite-exp.XXXXXX")
+    "$B" "$rb" >"$stdout_file" 2>"$stderr_file"
+    status=$?
+    ok=1
+    [ "$status" -eq "$expected_code" ] || { echo "ECHEC [$rb] : statut $status != $expected_code"; ok=0; }
+    if grep -q '^stdout:$' "$expect"; then
+        sed -n '/^stdout:$/,/^stderr-pattern:/p' "$expect" | sed '1d;$d' \
+            >"$expected_stdout"
+        if ! cmp -s "$expected_stdout" "$stdout_file"; then
+            echo "ECHEC [$rb] : stdout attendu :"
+            diff "$expected_stdout" "$stdout_file" | head -10
+            ok=0
+        fi
+    else
+        [ ! -s "$stdout_file" ] || { echo "ECHEC [$rb] : stdout non vide"; ok=0; }
+    fi
+    stderr_pattern=$(sed -n 's/^stderr-pattern: //p' "$expect")
+    if [ -n "$stderr_pattern" ]; then
+        grep -q "$stderr_pattern" "$stderr_file" || { echo "ECHEC [$rb] : stderr sans '$stderr_pattern'"; ok=0; }
+    else
+        [ ! -s "$stderr_file" ] || { echo "ECHEC [$rb] : stderr non vide : $(head -1 "$stderr_file")"; ok=0; }
+    fi
+    [ "$ok" -eq 1 ] || failures=$((failures + 1))
+    rm -f "$stdout_file" "$stderr_file" "$expected_stdout"
+}
+
+for rb in tests/golden/core_*.rb; do
+    golden_fixture "$rb"
+done
+
+# Fixtures golden CP-09 : classes, objets, héritage.
+for rb in tests/golden/cls_*.rb; do
+    golden_fixture "$rb"
+done
+
+# Fixtures golden CP-10 : String/Array builtins.
+for rb in tests/golden/strings_*.rb tests/golden/arrays_*.rb; do
+    golden_fixture "$rb"
+done
+
+# Fixtures contrats CP-11/CP-12 : préconditions, postconditions,
+# old/result, héritage require-OR / ensure-AND, invariants de classe
+# (AND parent -> enfant) et frontière dynamique.
+for rb in tests/contracts/*.rb; do
+    golden_fixture "$rb"
+done
+
+# --contracts=off : désactive les contrats (jamais les contrôles
+# mémoire) ; le programme à précondition fausse s'exécute normalement.
+check "contracts off execute"  0  "42" "" \
+    "$B --contracts=off tests/errors/contracts_off.rb"
+
+# Limite de pas : programme infini arrete (CP-08 porte de sortie).
+check "max-steps arrete"       16 "" "SP_ERR_LIMIT"  \
+    "$B --max-steps=500 tests/golden/limit_max_steps.rb"
+
+# Fichier vide : accepte, sortie 0, rien execute (CP-03/vm.h).
+: > "$(mktemp -d)/empty.rb" 2>/dev/null || true
+empty_file=$(mktemp /tmp/spinelite-empty.XXXXXX).rb
+: > "$empty_file"
+check "fichier vide"           0  "" ""              "$B $empty_file"
+rm -f "${empty_file%.rb}"
+
+if [ "$failures" -eq 0 ]; then
+    echo "GOLDEN CLI : TOUT OK"
+    exit 0
+fi
+echo "GOLDEN CLI : $failures ECHEC(S)"
+exit 1

@@ -1,0 +1,5 @@
+0
+stdout:
+150
+40
+stderr-pattern: SP_ERR_PRECONDITION sufficient_funds Account#withdraw

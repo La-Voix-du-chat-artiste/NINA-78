@@ -1,0 +1,4 @@
+14
+stdout:
+4
+stderr-pattern: SP_ERR_POSTCONDITION: postcondition 'small' echouee

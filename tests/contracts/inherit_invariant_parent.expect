@@ -1,0 +1,4 @@
+15
+stdout:
+0
+stderr-pattern: SP_ERR_INVARIANT: invariant 'non_negative'.*classe .Parent.

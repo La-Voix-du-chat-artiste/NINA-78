@@ -1,0 +1,4 @@
+13
+stdout:
+10
+stderr-pattern: SP_ERR_PRECONDITION: precondition .positive.

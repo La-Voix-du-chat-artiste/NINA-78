@@ -1,0 +1,337 @@
+/* builtins_test.c — builtins puts/print (CP-08) et méthodes natives
+ * String/Array (CP-10).
+ *
+ * Vérifie par valeurs (pattern « erreur si faux ») :
+ *  - String : length/size (octets), + (nouvelle chaîne, opérandes
+ *    inchangées), == via l'opérateur (égalité par octets), += ;
+ *  - Array : length/size, push (retourne le récepteur, croissance),
+ *    pop (nil si vide), [] lecture (hors plage -> nil, négatifs),
+ *    []= écriture (0..len accepté, len ajoute en fin, négatif modifie,
+ *    hors bornes -> SP_ERR_INDEX) ;
+ *  - arité : refusée AVANT tout appel de la fonction C (pas d'effet
+ *    de bord visible) ;
+ *  - non supporté : String#[], Array#each, String#push,
+ *    comparaison d'ordre sur String -> SP_ERR_UNSUPPORTED ;
+ *  - récepteurs sans builtin : entier/nil -> SP_ERR_NAME.
+ * La sortie programme (puts/print) est couverte par les golden.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "config.h"
+#include "eval.h"
+#include "parser.h"
+#include "resolve.h"
+#include "test.h"
+
+int sp_test_failures = 0;
+
+static bool run_l(SpArena *a, SpDiag *diag, const char *src,
+                  const SpEvalLimits *limits)
+{
+    SpParser p;
+    SpAst ast;
+    SpNodeId prog = SP_NODE_INVALID;
+    SpProgram rp;
+
+    if (!sp_ast_init(&ast, a) ||
+        !sp_parser_init(&p, src, strlen(src), a, diag, &ast)) {
+        return false;
+    }
+    if (!sp_parser_run(&p, &prog)) {
+        return false;
+    }
+    if (!sp_resolve(a, diag, &ast, prog, &rp)) {
+        return false;
+    }
+    return sp_eval_program(a, diag, &ast, &rp, limits);
+}
+
+static bool run(SpArena *a, SpDiag *diag, const char *src)
+{
+    return run_l(a, diag, src, NULL);
+}
+
+static void expect_ok(const char *what, const char *src)
+{
+    SpArena a;
+    SpDiag diag = {0};
+
+    ASSERT_TRUE(sp_arena_init(&a, 1 << 20));
+    if (!run(&a, &diag, src)) {
+        printf("ECHEC %s : %s\n", what,
+               diag.has_error ? diag.msg : "(sans diagnostic)");
+        sp_test_failures++;
+    }
+    sp_arena_destroy(&a);
+}
+
+static void expect_error(const char *what, const char *src,
+                         SpErrorCode code)
+{
+    SpArena a;
+    SpDiag diag = {0};
+
+    ASSERT_TRUE(sp_arena_init(&a, 1 << 20));
+    if (run(&a, &diag, src)) {
+        printf("ECHEC %s : programme accepté\n", what);
+        sp_test_failures++;
+    } else {
+        if (!diag.has_error) {
+            printf("ECHEC %s : échec sans diagnostic\n", what);
+            sp_test_failures++;
+        }
+        ASSERT_EQ(diag.code, code);
+    }
+    sp_arena_destroy(&a);
+}
+
+/* Si `expr` est fausse, le programme divise par zéro : réussir prouve
+ * que l'expression vaut vrai. */
+static void expect_true(const char *what, const char *setup,
+                        const char *expr)
+{
+    char src[2048];
+
+    snprintf(src, sizeof(src),
+             "%sif (%s)\n"
+             "else\n"
+             "  z = 1 / 0\n"
+             "end\n",
+             setup != NULL ? setup : "", expr);
+    expect_ok(what, src);
+}
+
+/* ---------------------------------------------------------------- */
+/* String                                                            */
+/* ---------------------------------------------------------------- */
+
+static void test_string_basics(void)
+{
+    expect_true("string length",
+                "s = \"abc\"\n", "s.length == 3 && s.size == 3");
+    expect_true("string vide", "", "\"\".length == 0");
+    expect_true("string length appel parens", "s = \"abcd\"\n",
+                "s.length() == 4");
+
+    /* + : nouvelle chaîne, opérandes inchangées */
+    expect_true("string plus nouvelle chaine",
+                "a = \"ab\"\n"
+                "b = \"cd\"\n"
+                "c = a + b\n",
+                "c == \"abcd\" && a == \"ab\" && b == \"cd\"");
+    expect_true("string plus chaine vide",
+                "a = \"x\"\n",
+                "(a + \"\") == \"x\" && (\"\" + a) == \"x\"");
+    expect_true("string opassign",
+                "s = \"a\"\n", "(s += \"b\") == \"ab\"");
+    expect_true("string opassign reassignee",
+                "s = \"a\"\ns += \"b\"\ns = s + \"c\"\n",
+                "s == \"abc\" && s.length == 3");
+
+    /* == : égalité par octets via l'opérateur */
+    expect_true("string egalite octets", "",
+                "\"ab\" == \"ab\" && !(\"ab\" == \"ac\")");
+    expect_true("string egalite longueur", "",
+                "!(\"ab\" == \"abc\") && !(\"\" == nil)");
+}
+
+static void test_string_errors(void)
+{
+    expect_error("string plus non chaine", "\"a\" + 1", SP_ERR_TYPE);
+    expect_error("string ordre", "\"a\" < \"b\"", SP_ERR_UNSUPPORTED);
+    expect_error("string index read", "\"ab\"[0]", SP_ERR_UNSUPPORTED);
+    expect_error("string methode inconnue", "\"ab\".foo", SP_ERR_NAME);
+    expect_error("string push", "\"ab\".push(1)", SP_ERR_NAME);
+    expect_error("string length arite", "\"ab\".length(1)",
+                 SP_ERR_ARITY);
+    expect_error("int receiver", "5.length", SP_ERR_NAME);
+    expect_error("nil receiver", "nil.length", SP_ERR_NAME);
+}
+
+/* ---------------------------------------------------------------- */
+/* Array                                                             */
+/* ---------------------------------------------------------------- */
+
+static void test_array_basics(void)
+{
+    expect_true("array length", "a = [1, 2, 3]\n",
+                "a.length == 3 && a.size == 3 && [].length == 0");
+
+    /* push : retourne le récepteur, croissance correcte */
+    expect_true("array push chaine",
+                "a = [1]\nb = a.push(2).push(3)\n",
+                "a.length == 3 && b.length == 3 && a[2] == 3");
+    expect_true("array push vide", "a = []\na.push(7)\n",
+                "a.length == 1 && a[0] == 7");
+    /* push variadique (CRuby : push(*objects)) */
+    expect_true("array push variadique",
+                "a = []\n", "a.push(1, 2, 3).length == 3 && a[2] == 3");
+    expect_true("array push variadique cumul",
+                "a = [0]\n", "a.push(1, 2).push(3).length == 4");
+
+    /* pop : dernier élément, nil si vide, taille décrémentée */
+    expect_true("array pop",
+                "a = [1, 2]\nx = a.pop\n",
+                "x == 2 && a.length == 1 && a[0] == 1");
+    expect_true("array pop jusqu'a vide",
+                "a = [1]\na.pop\nv = a.pop\n",
+                "v == nil && a.length == 0");
+    expect_true("array pop vide direct", "a = []\n",
+                "a.pop == nil && a.length == 0");
+
+    /* lecture : hors plage -> nil, index négatifs */
+    expect_true("array lecture hors plage", "a = [1]\n",
+                "a[5] == nil && a[1] == nil");
+    expect_true("array lecture negative", "a = [10, 20, 30]\n",
+                "a[-1] == 30 && a[-3] == 10");
+
+    /* écriture : 0..len accepté (len ajoute en fin), négatif modifie */
+    expect_true("array ecriture append", "a = [1, 2]\n",
+                "(a[2] = 3) == 3 && a.length == 3 && a[2] == 3");
+    expect_true("array ecriture append length",
+                "a = [1]\na[a.length] = 9\n",
+                "a.length == 2 && a[1] == 9");
+    expect_true("array ecriture negative", "a = [1, 2, 3]\n",
+                "(a[-1] = 9) == 9 && a[2] == 9 && a.length == 3");
+    expect_true("array ecriture append sur vide",
+                "a = []\na[0] = 5\n", "a.length == 1 && a[0] == 5");
+    expect_true("append ivar (E-027)",
+                "class P\n"
+                "  def initialize\n"
+                "    @items = []\n"
+                "  end\n"
+                "  def push(v)\n"
+                "    @items[@items.length] = v\n"
+                "    self\n"
+                "  end\n"
+                "  def get(i)\n"
+                "    @items[i]\n"
+                "  end\n"
+                "end\n"
+                "p = P.new\n"
+                "p.push(4).push(8)\n",
+                "p.get(0) == 4 && p.get(1) == 8 && p.get(2) == nil");
+}
+
+static void test_array_errors(void)
+{
+    expect_error("array ecriture hors bornes", "a = [1]\na[2] = 5",
+                 SP_ERR_INDEX);
+    expect_error("array ecriture negative hors bornes",
+                 "a = [1]\na[-2] = 5", SP_ERR_INDEX);
+    expect_error("array index non entier", "a = [1]\na[\"x\"]",
+                 SP_ERR_TYPE);
+    expect_error("array push arite 0", "a = [1]\na.push", SP_ERR_ARITY);
+    expect_error("array pop arite", "[1].pop(1)", SP_ERR_ARITY);
+    expect_error("array length arite", "[1].length(1)", SP_ERR_ARITY);
+    expect_error("array each", "[1].each", SP_ERR_UNSUPPORTED);
+    expect_error("array methode inconnue", "[1].foo", SP_ERR_NAME);
+    /* opérations arithmétiques sur tableaux/objets : refus explicite
+     * (pas un « entier attendu » trompeur) */
+    expect_error("array plus tableau", "[1] + [2]", SP_ERR_UNSUPPORTED);
+    expect_error("array fois entier", "[1] * 2", SP_ERR_UNSUPPORTED);
+    expect_error("objet plus objet",
+                 "class A\n"
+                 "end\n"
+                 "A.new + A.new\n",
+                 SP_ERR_UNSUPPORTED);
+}
+
+/* ---------------------------------------------------------------- */
+/* Croissance, limites, OOM                                          */
+/* ---------------------------------------------------------------- */
+
+static void test_growth_and_oom(void)
+{
+    SpEvalLimits lim = {0};
+    SpArena a;
+    SpDiag diag = {0};
+
+    /* croissance contrôlée : 10 000 push/pops corrects */
+    expect_true("array croissance 10000",
+                "a = []\ni = 0\n"
+                "while i < 10000\n"
+                "  a.push(i)\n"
+                "  i += 1\n"
+                "end\n"
+                "ok = a.length == 10000 && a[0] == 0 && a[9999] == 9999\n"
+                "i = 0\n"
+                "while i < 5000\n"
+                "  a.pop\n"
+                "  i += 1\n"
+                "end\n",
+                "ok && a.length == 5000 && a[4999] == 4999");
+
+    /* OOM injecté : l'arène doit laisser passer le parsing et la
+     * boucle, puis échouer dans push (message runtime, pas parsing) */
+    ASSERT_TRUE(sp_arena_init(&a, 1 << 15));
+    lim.max_steps = SP_DEFAULT_MAX_STEPS;
+    lim.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
+    if (run_l(&a, &diag,
+              "a = []\ni = 0\n"
+              "while i < 100000\n"
+              "  a.push(i)\n"
+              "  i += 1\n"
+              "end\n",
+              &lim)) {
+        printf("ECHEC oom push : programme accepte\n");
+        sp_test_failures++;
+    } else {
+        if (diag.code != SP_ERR_OUT_OF_MEMORY &&
+            diag.code != SP_ERR_LIMIT) {
+            printf("ECHEC oom push : code inattendu %d msg=%s\n", (int)diag.code, diag.msg);
+            sp_test_failures++;
+        }
+        /* l'échec doit venir de l'exécution (push), pas du parsing */
+        if (strstr(diag.msg, "parsing") != NULL) {
+            printf("ECHEC oom push : echec au parsing, pas dans push\n");
+            sp_test_failures++;
+        }
+    }
+    sp_arena_destroy(&a);
+}
+
+/* ---------------------------------------------------------------- */
+/* puts / print restent intacts (CP-08, sortie couverte par golden)   */
+/* ---------------------------------------------------------------- */
+
+static void test_puts_print(void)
+{
+    SpArena a;
+    SpDiag diag = {0};
+
+    expect_ok("puts builtins", "puts(1)\nputs(\"x\")\nprint(2)\n");
+
+    /* puts d'un tableau : refus positionné sur l'appel (CP-10) */
+    ASSERT_TRUE(sp_arena_init(&a, 1 << 20));
+    if (run(&a, &diag, "x = 1\nputs([1])\n")) {
+        printf("ECHEC puts tableau : programme accepte\n");
+        sp_test_failures++;
+    } else {
+        ASSERT_EQ(diag.code, SP_ERR_UNSUPPORTED);
+        ASSERT_EQ(diag.line, 2);
+        ASSERT_EQ(diag.col, 1);
+    }
+    sp_arena_destroy(&a);
+    expect_ok("puts sans argument", "puts\n");
+    expect_ok("puts methode utilisateur prime",
+              "class A\n"
+              "  def puts(x)\n"
+              "    x * 2\n"
+              "  end\n"
+              "end\n"
+              "A.new().puts(21) == 42\n");
+}
+
+int main(void)
+{
+    SP_TEST_BEGIN_RUN("builtins_test");
+    test_string_basics();
+    test_string_errors();
+    test_array_basics();
+    test_array_errors();
+    test_growth_and_oom();
+    test_puts_print();
+    SP_TEST_END_RUN();
+}

@@ -1,0 +1,670 @@
+# Discovery — un petit interpréteur Ruby en C, avec contrats Eiffel et sécurité inspirée de COBOL
+
+**Statut :** proposition d’architecture, pas encore une implémentation  
+**Nom de travail :** Spinelite (projet distinct de Spinel)  
+**Référence consultée :** Spinel `master`, commit `a376f87618e2e5461fae3e9541d53dd89de84270`, 4 décembre 2026  
+**Langage cible implémenté :** sous-ensemble de Ruby accepté par Spinel, augmenté de clauses de contrat
+
+## 1. Résumé de la recommandation
+
+Construire un **interpréteur arboré** (*tree-walking interpreter*) en **C17**, sans génération de C, sans bytecode et sans dépendance à CRuby :
+
+```text
+source .rb
+    │
+    ▼
+Lexer borné → Parser récursif/Pratt → NodeTable + tables de classes/contrats
+                                          │
+                                          ▼
+                                  Évaluateur de l’AST
+                                  + enveloppe d’appel
+                                    require / ensure
+                                    / invariant
+                                          │
+                                          ▼
+                                Runtime C à valeurs taguées
+                                + allocations centralisées
+                                + contrôles toujours actifs
+```
+
+Les idées reprises de Spinel sont :
+
+- un front-end C qui produit une table de nœuds stable ;
+- des références de nœuds par identifiants, pas une multiplication de pointeurs opaques ;
+- des valeurs dynamiques à tag explicite lorsque les types ne sont pas connus ;
+- un refus explicite et localisé de toute construction non supportée ;
+- des entiers à largeur fixe dont le dépassement lève une erreur par défaut.
+
+Les idées volontairement **non reprises** sont l’AOT, l’inférence de types interprocédurale, la génération de C, les optimisations et l’appel au compilateur système. Elles rendraient le projet plus complexe sans aider l’objectif.
+
+Les trois garanties centrales sont :
+
+1. **Contrats natifs :** `require`, `ensure`, `invariant`, `result` et `old(...)` font partie de l’AST, pas d’une bibliothèque Ruby simulée.
+2. **Aucun dépassement silencieux :** bornes, conversions, tailles, arithmétique et profondeur d’appels sont contrôlés avant chaque opération dangereuse.
+3. **Aucun chemin d’erreur ne contourne le nettoyage :** chaque runtime possède ses allocations et `vm_destroy()` les libère sur tous les chemins de sortie.
+
+> La sécurité mémoire ne peut pas être obtenue simplement en « programmant comme en COBOL ». Les règles COBOL proposées — vérification des bornes, descriptions partagées, paires allocation/libération et `ON SIZE ERROR` — deviennent ici des règles C non optionnelles. ASan/UBSan et le fuzzing valident ensuite l’implémentation ; ils ne remplacent pas ces règles.
+
+---
+
+## 2. Ce que Spinel apporte réellement
+
+Spinel actuel est un compilateur AOT complet et non un petit interpréteur. Son périmètre comprend notamment les classes, héritage, mixins, blocs, exceptions, collections, regexp, bigints, fibres, threads et GC. Il utilise Prism pour parser Ruby, une `NodeTable` comme frontend stable, puis produit du C.
+
+Il serait donc incorrect de promettre « le Ruby de Spinel » tout entier dans un interpréteur minimal. Ce projet définit un **sous-ensemble strict des constructions que Spinel accepte**. La branche historique `c-version` confirme aussi l’intérêt d’une architecture C simple, mais ses nombreuses tables fixes (`MAX_PARAMS`, `MAX_CLASSES`, etc.) ne doivent pas être copiées telles quelles : chez Spinelite, toute limite fixe doit produire une erreur explicite, jamais une troncature.
+
+Références principales :
+
+- [Spinel — README](https://github.com/matz/spinel/blob/master/README.md)
+- [Spinel — limitations](https://github.com/matz/spinel/blob/master/docs/limitations.md)
+- [Spinel — format de la NodeTable](https://github.com/matz/spinel/blob/master/docs/internals/AST.md)
+- [Spinel — frontend Prism en C](https://github.com/matz/spinel/blob/master/src/spinel_parse.c)
+- [Spinel — licence MIT](https://github.com/matz/spinel/blob/master/LICENSE)
+
+Si du code est repris, et pas seulement les idées, la notice MIT de Spinel doit être conservée.
+
+---
+
+## 3. Objectifs et non-objectifs
+
+### 3.1 Objectifs du MVP
+
+- Exécuter des scripts Ruby simples dans un seul processus.
+- Supporter des classes et l’héritage simple, nécessaires pour de vrais invariants de classe.
+- Vérifier les contrats à chaque appel concerné et donner une erreur source précise.
+- Résister aux programmes Ruby incorrects ou hostiles sans écriture hors bornes, débordement signé C, conversion tronquante ni libération prématurée.
+- Garder une base lisible : modules courts, peu de structures, aucune optimisation prématurée.
+- Ne dépendre que de la bibliothèque standard C.
+
+### 3.2 Non-objectifs du MVP
+
+- Compatibilité totale avec CRuby ou avec tout Spinel.
+- REPL, serveur longue durée ou programmes créant sans fin des objets.
+- Performance comparable à Spinel/CRuby.
+- Threads, fibres, FFI, `eval`, métaprogrammation dynamique, regexp et bigints.
+- Preuve statique des contrats : ce sont des assertions exécutées, pas un solveur SMT.
+- Sécurité contre un compilateur C, un noyau ou un matériel compromis.
+
+---
+
+## 4. Sous-ensemble Ruby proposé
+
+Chaque construction ci-dessous appartient au Ruby accepté par Spinel ; seules les clauses de contrat sont des extensions.
+
+| Catégorie | MVP |
+|---|---|
+| Valeurs | `nil`, `true`, `false`, `Integer` signé 64 bits, `String`, `Array`, instances de classes |
+| Lecture/écriture | locales, paramètres, `@ivars`, `self` ; les noms de classe sont les seules constantes |
+| Expressions | littéraux, parenthèses, appels, `[]`, affectation, `+=`, `-=` |
+| Opérateurs | `+ - * / %`, comparaisons, `== !=`, `&&`, `||`, `!` |
+| Contrôle | `if/elsif/else`, `while`, `return`, `break`, `next` |
+| Méthodes | `def`, paramètres positionnels requis, retour implicite ou explicite |
+| Classes | `class`, héritage simple `<`, `new`, `initialize`, recherche dynamique de méthode |
+| Primitives | `puts`, `print`, `length`/`size`, `Array#push`, `Array#pop`, `Array#[]` |
+| Contrats | `require`, `ensure`, `invariant`, labels, `result`, `old(expr)` |
+
+Exclus explicitement au départ : floats, symbols, hashes, paramètres optionnels/variadques/nommés, blocs et closures, modules/mixins, `super`, exceptions Ruby, `case`, intervalles, interpolation, encodages multiples, fichiers et chargement dynamique.
+
+Tout token ou nœud hors liste donne, par exemple :
+
+```text
+program.rb:8:3: unsupported feature: block argument
+```
+
+Il ne doit jamais être ignoré puis partiellement exécuté.
+
+---
+
+## 5. Design by Contract
+
+La sémantique suit la documentation Eiffel sur [les assertions et contrats](https://www.eiffel.org/doc/eiffel/ET-_Design_by_Contract_%28tm%29%2C_Assertions_and_Exceptions) et [l’héritage des contrats](https://www.eiffel.org/doc/eiffel/ET-_Inheritance), en particulier `old`, les invariants aux frontières observables et le sous-contrat par héritage.
+
+### 5.1 Syntaxe recommandée
+
+Les clauses sont placées **au début de la méthode**, avant son corps. Cette position évite de confondre la postcondition `ensure` avec le `ensure` Ruby de gestion d’exceptions.
+
+```ruby
+class Account
+  invariant non_negative: @balance >= 0
+
+  def initialize(initial)
+    require valid_initial: initial >= 0
+    ensure initialized: @balance == initial
+
+    @balance = initial
+  end
+
+  def deposit(amount)
+    require positive_amount: amount > 0
+    ensure credited: @balance == old(@balance) + amount
+    ensure returned_balance: result == @balance
+
+    @balance += amount
+  end
+
+  def withdraw(amount)
+    require positive_amount: amount > 0
+    require sufficient_funds: amount <= @balance
+    ensure debited: @balance == old(@balance) - amount
+
+    @balance -= amount
+  end
+
+  def balance
+    @balance
+  end
+end
+
+account = Account.new(100)
+account.deposit(50)
+puts(account.balance)      # 150
+account.withdraw(200)      # PreconditionError: sufficient_funds
+```
+
+Règles syntaxiques :
+
+- plusieurs `require` dans une méthode sont combinés avec **AND** ;
+- plusieurs `ensure` sont combinés avec **AND** ;
+- plusieurs `invariant` dans une classe sont combinés avec **AND** ;
+- un label facultatif `nom:` améliore le diagnostic ;
+- `result` n’est disponible que dans `ensure` ;
+- `old(expr)` n’est disponible que dans `ensure` ;
+- les clauses de contrat ne sont pas des appels Ruby ordinaires et ne font pas passer de bloc ;
+- hors prologue de méthode, le mot `ensure` reste réservé au futur `begin/rescue/ensure` Ruby ;
+- `require "file"` reste un chargement Ruby hors prologue de contrat, mais le chargement de fichiers n’est pas dans le MVP.
+
+Une syntaxe alternative comme `post { ... }` serait plus facile à faire accepter par Prism, mais elle ne satisferait pas aussi clairement le modèle Eiffel demandé. Le petit parser dédié est donc préférable.
+
+### 5.2 Expressions autorisées dans les contrats
+
+Pour le MVP, les assertions sont des expressions **pures** :
+
+- valeurs, paramètres, `self`, `@ivars` ;
+- opérateurs arithmétiques, logiques et de comparaison ;
+- `length`/`size` sur String et Array ;
+- `result` et captures `old(...)` selon le contexte.
+
+Sont interdits dans une assertion : affectation, mutation, `return`, boucle, définition, entrée/sortie et appel à une méthode utilisateur. Cette restriction évite les effets de bord, la réentrance infinie et les changements d’état provoqués par le vérificateur lui-même.
+
+### 5.3 Sémantique de `old`
+
+Chaque occurrence de `old(expr)` est évaluée après réussite des préconditions et **avant le corps**, puis sa `Value` est conservée dans la frame. La postcondition lit cette valeur capturée.
+
+La capture est **superficielle**, comme une capture de référence : `old(@items)` ne clone pas un tableau. Pour tester une taille historique, écrire `old(@items.length)`. Une copie profonde générale est volontairement exclue.
+
+### 5.4 Enveloppe d’exécution d’une méthode
+
+Un seul `call_method()` doit contenir l’ordre suivant :
+
+```text
+résolution dynamique de la méthode
+    → contrôle du nombre d’arguments et de la profondeur C/Ruby
+    → création de la frame
+    → invariant d’entrée si l’appel est une frontière observable
+    → préconditions effectives
+    → captures old(...)
+    → exécution du corps ; return explicite/implicite produit result
+    → postconditions effectives
+    → invariant de sortie si frontière observable
+    → destruction de la frame
+    → résultat ou erreur
+```
+
+Tous les retours, y compris `return`, passent par cette enveloppe. Une postcondition ne remplace jamais `result`.
+
+Pour le MVP sans exceptions Ruby, une violation est fatale au script et produit un diagnostic avec pile d’appels. Quand `rescue` sera ajouté, `PreconditionError`, `PostconditionError`, `InvariantError`, `IntegerOverflowError`, `IndexError` et `OutOfMemoryError` deviendront des exceptions Ruby distinctes.
+
+Une violation indique :
+
+- `require` faux : bogue de l’appelant, corps non exécuté ;
+- `ensure` faux : bogue de la méthode appelée ;
+- `invariant` faux : bogue de la classe/fournisseur ;
+- dépassement numérique : erreur d’exécution explicite, jamais un résultat tronqué.
+
+### 5.5 Invariants et frontières observables
+
+L’invariant n’a pas besoin de rester vrai pendant chaque instruction du corps. Il doit être vrai :
+
+- après `new`/`initialize`, mais pas avant l’initialisation des `@ivars` ;
+- avant et après une méthode appelée depuis le programme ou depuis un autre objet ;
+- avant et après tout autre point explicitement défini comme frontière observable.
+
+Les appels internes implicites (`helper`) et les appels `self.helper` depuis une méthode du même objet peuvent franchir un état transitoire ; les préconditions et postconditions restent vérifiées. L’ajout futur de `private` devra préserver cette distinction. Les accesseurs générés devront passer par la même enveloppe, sans chemin spécial non vérifié.
+
+### 5.6 Héritage : règles de sous-contrat
+
+Les règles Eiffel sont conservées :
+
+```text
+précondition effective  = précondition parente OR précondition locale
+postcondition effective = postcondition parente AND postcondition locale
+invariant effectif      = invariant parent AND invariant local
+```
+
+Une classe enfant peut donc accepter davantage d’entrées, mais pas renforcer arbitrairement les exigences du parent ; elle peut garantir davantage en sortie, jamais moins.
+
+Détails nécessaires :
+
+- héritage simple seulement dans le MVP ;
+- les invariants sont évalués du parent vers l’enfant avec court-circuit ;
+- les postconditions sont évaluées du parent vers l’enfant ;
+- pour la précondition OR, si le parent est vrai, la clause locale n’est pas nécessaire ; si les deux sont faux, le diagnostic cite la chaîne complète ;
+- les captures `old` des contrats hérités sont également faites avant le corps ;
+- dans une redéfinition, les paramètres du contrat parent sont liés **par position**, pas par le nouveau nom ;
+- le MVP impose la même arité positionnelle à une redéfinition héritant de contrats ;
+- les cycles d’héritage sont refusés lors de la construction des tables.
+
+### 5.7 Modes d’activation
+
+```text
+--contracts=all       défaut : require + ensure + invariant
+--contracts=require   préconditions seulement, debug spécialisé
+--contracts=off       contrats désactivés, jamais les protections mémoire
+```
+
+Le MVP peut n’implémenter que `all` et `off`, mais `all` doit rester le défaut.
+
+---
+
+## 6. Choix du parser : petit parser dédié plutôt que Prism
+
+Deux options ont été comparées :
+
+| Option | Avantage | Problème décisif |
+|---|---|---|
+| Prism, comme Spinel | Excellente fidélité Ruby | `ensure` en prologue et `old` natifs imposeraient un fork ou une syntaxe différente ; dépendance importante pour un petit sous-ensemble |
+| Lexer + descente récursive + Pratt | Aucune dépendance, AST minimal, contrats naturels | Nécessite une grammaire et des tests stricts |
+
+**Décision : parser dédié.** La priorité n’est pas de parser Ruby entier, mais de parser un petit langage précisément défini. Le parser Pratt est réservé aux expressions ; classes, méthodes, contrats et instructions utilisent une descente récursive classique.
+
+Protections du frontend :
+
+- source et tokens adressés par `(pointeur, longueur)`, jamais par `strlen` répété ;
+- limite de taille du fichier, de longueur des tokens et de profondeur syntaxique ;
+- entiers littéraux lus chiffre par chiffre avec dépassement détecté ;
+- listes à croissance géométrique contrôlée ;
+- positions `fichier:ligne:colonne` conservées sur chaque nœud ;
+- toute entrée invalide se termine sans lire au-delà du buffer source.
+
+---
+
+## 7. Architecture C
+
+```text
+src/
+  main.c           CLI, lecture bornée, init/run/destroy uniquement
+  config.[ch]      limites et conversions de configuration
+  diag.[ch]        diagnostics et pile d’appels
+  checked.[ch]     arithmétique size_t/int64_t contrôlée
+  arena.[ch]       propriété et libération des allocations
+  lexer.[ch]       tokens avec slices et positions
+  ast.[ch]         NodeKind, Node, NodeId, NodeTable
+  parser.[ch]      grammaire Ruby + clauses de contrat
+  resolve.[ch]     classes, méthodes, slots locaux et références de contrat
+  value.[ch]       Value taguée et constructeurs
+  object.[ch]      String, Array, Object, Class, Method
+  env.[ch]         bindings et frames
+  contract.[ch]    composition et évaluation des contrats
+  eval.[ch]        évaluateur d’AST et appels
+  builtins.[ch]    primitives et table d’arité
+  vm.[ch]          état global explicite, limites et cycle de vie
+tests/
+  unit/            checked arithmetic, arena, lexer, parser, value
+  golden/          programmes valides + sortie attendue
+  contracts/       succès/échecs et héritage
+  safety/          bornes, dépassements, limites, OOM
+  fuzz/            lexer/parser puis évaluateur
+examples/
+  account.rb
+```
+
+Cette séparation est indicative : les tout premiers fichiers peuvent être regroupés, mais les responsabilités et dépendances ne doivent pas changer. En particulier, `eval.c` ne fait pas de `malloc` direct et `main.c` n’implémente pas la sémantique Ruby.
+
+### 7.1 AST par identifiants
+
+Inspiration directe de la `NodeTable` de Spinel :
+
+```c
+typedef uint32_t NodeId;
+#define NODE_NONE UINT32_MAX
+
+typedef struct {
+  NodeKind kind;
+  SourceSpan span;
+  NodeId left;
+  NodeId right;
+  NodeIdList children;
+  union NodePayload payload;
+} Node;
+
+typedef struct {
+  Node *nodes;
+  size_t length;
+  size_t capacity;
+} NodeTable;
+```
+
+Les accès passent par `ast_get(table, id)` qui contrôle `id < length`. Les méthodes contiennent des listes séparées de préconditions, postconditions et captures `old`. Les classes contiennent leurs invariants et leur parent.
+
+Le MVP n’a pas besoin d’inférence de types : une phase `resolve` limpide suffit pour déclarer les classes, vérifier les cycles, attacher les méthodes et valider les contextes `result`/`old`.
+
+### 7.2 Valeurs et flux d’exécution
+
+```c
+typedef enum {
+  VALUE_NIL, VALUE_BOOL, VALUE_INT,
+  VALUE_STRING, VALUE_ARRAY, VALUE_OBJECT, VALUE_CLASS
+} ValueTag;
+
+typedef struct Value {
+  ValueTag tag;
+  union {
+    bool boolean;
+    int64_t integer;
+    RString *string;
+    RArray *array;
+    RObject *object;
+    RClass *klass;
+  } as;
+} Value;
+
+typedef enum {
+  FLOW_VALUE, FLOW_RETURN, FLOW_BREAK, FLOW_NEXT, FLOW_ERROR
+} FlowKind;
+
+typedef struct {
+  FlowKind kind;
+  Value value;
+} EvalResult;
+```
+
+Aucun tag ne donne accès au mauvais membre de l’union : les helpers `value_as_int`, `value_as_array`, etc. vérifient le tag. Une `Value` est initialisée à zéro/`nil` et n’est pas comparée avec `memcmp`.
+
+`EvalResult` distingue les retours structurés des erreurs ; aucun `longjmp` n’est nécessaire dans le MVP. Chaque appelant propage immédiatement `FLOW_ERROR`.
+
+### 7.3 État du runtime
+
+Une seule `VM` possède le runtime :
+
+```text
+VM
+ ├── source et chemins
+ ├── NodeTable et tables de symboles/classes
+ ├── Arena de toutes les allocations
+ ├── pile de frames bornée
+ ├── diagnostic courant
+ └── limites : heap, profondeur, source, tokens, nœuds, pas optionnels
+```
+
+Pas de variables globales modifiables cachées : cela facilite les tests, la destruction et une éventuelle exécution de plusieurs VM indépendantes.
+
+---
+
+## 8. Traduction des protections COBOL en règles C
+
+### 8.1 `SSRANGE` : bornes toujours actives
+
+Chaque structure extensible porte `length`, `capacity` et le type exact de ses éléments. Avant accès, copie ou croissance :
+
+```text
+1. valider le tag et le propriétaire ;
+2. normaliser l’index Ruby sans déborder ;
+3. vérifier index < length ;
+4. vérifier offset/count contre length - offset ;
+5. vérifier les additions/multiplications de tailles ;
+6. seulement ensuite lire/écrire/copier.
+```
+
+Les lectures Ruby hors bornes peuvent conserver la sémantique sûre de Ruby (`nil` selon l’opération), mais jamais produire un accès C hors bornes. Les écritures hors plage supportée lèvent `IndexError`. Les indices négatifs Ruby sont acceptés uniquement s’ils rentrent dans la plage normalisée.
+
+Les `String` ont une longueur explicite ; les slices peuvent contenir un NUL. Aucune fonction `strcpy`, `strcat`, `sprintf` ou `gets`. `snprintf` est contrôlé par sa valeur de retour, et `memcpy` n’est appelé qu’après validation des longueurs et du non-chevauchement.
+
+### 8.2 `COPYBOOK` : une seule description partagée
+
+- `Value`, `EvalResult`, les objets et signatures natives ont une unique définition dans un header partagé.
+- Aucune copie de layout C entre modules et aucun cast vers une structure « supposée équivalente ».
+- Les buffers externes sont toujours décrits par adresse **et capacité**.
+- La table des primitives indique pour chacune `min_arity`, `max_arity`, types attendus et fonction C ; le dispatch vérifie ces métadonnées avant l’appel.
+- Aucune FFI dans le MVP : elle réintroduirait les pointeurs et désaccords de layout que le COPYBOOK cherche à éviter.
+- Les API internes importantes prennent une `VM *` et retournent un statut/`EvalResult`, avec contrat d’entrée documenté.
+
+### 8.3 `ALLOCATE/FREE` : propriété centralisée
+
+Le MVP utilise une **arène propriétaire de la VM**, alimentée uniquement par `arena_alloc` :
+
+- allocation mise à zéro, alignement correct garanti par l’implémentation ;
+- addition `header + padding + requested_size` vérifiée avant allocation ;
+- échec `malloc` converti en `OutOfMemoryError`, jamais déréférencé ;
+- seuil `heap_bytes + size <= heap_limit` contrôlé sans débordement ;
+- blocs chaînés dans un registre possédé par l’arène ;
+- aucune libération individuelle d’objet Ruby, donc pas de double-free ni d’use-after-free pendant l’exécution ;
+- `vm_destroy` parcourt une seule fois les blocs, libère puis met les pointeurs propriétaires à `NULL` ;
+- toute sortie de `main`, y compris erreur de parse ou contrat, appelle `vm_destroy`.
+
+Les croissances de tableaux utilisent allocation d’un nouveau buffer, copie contrôlée, puis remplacement du pointeur interne. L’ancien buffer reste dans l’arène jusqu’à la fin, ce qui privilégie la sûreté et la simplicité à la densité mémoire.
+
+**Limite assumée :** la consommation est monotone durant un script. Ce n’est acceptable que pour des scripts bornés ; la limite mémoire provoque une erreur propre plutôt qu’un crash. Un REPL ou un serveur nécessite l’étape GC ci-dessous, qui est un **bloquant de production**, pas une optimisation facultative.
+
+### 8.4 `ON SIZE ERROR` : dépassement toujours intercepté
+
+Les entiers Ruby sont des `int64_t`. Toutes les opérations `+`, `-`, unaire `-`, `*`, et les cas spéciaux de `/` et `%` passent par `checked_i64_*`.
+
+Cas obligatoires :
+
+- `INT64_MAX + 1` ;
+- `INT64_MIN - 1` ;
+- `-INT64_MIN` ;
+- `INT64_MIN / -1` et `INT64_MIN % -1` ;
+- multiplication avec signes et zéro ;
+- littéral hors de `[-2^63, 2^63-1]` ;
+- division par zéro.
+
+Le C ne doit jamais exécuter l’opération signée si le résultat n’est pas représentable : le dépassement signé C serait un comportement indéfini, pas seulement une valeur Ruby incorrecte. Les builtins compilateur (`__builtin_*_overflow`) peuvent être utilisés derrière un wrapper, avec implémentation portable C17 et mêmes tests.
+
+Les tailles mémoire utilisent `checked_add_size` et `checked_mul_size`. Toute conversion `int64_t ↔ size_t ↔ uint32_t` contrôle signe et maximum avant cast. La croissance de capacité est géométrique mais plafonnée ; si `capacity * 2` dépasse, erreur contrôlée.
+
+### 8.5 Pointeurs et profondeur
+
+- aucun pointeur C visible dans Ruby ;
+- aucune arithmétique de pointeur inutile, aucune conversion entier/pointeur ;
+- pas de VLA ;
+- profondeur maximale des frames Ruby et de récursion du parser ;
+- limite de profondeur de classes et de composition des contrats ;
+- les pointeurs empruntés ne sont jamais conservés à travers une allocation qui pourrait réallouer leur propriétaire ;
+- en debug, magic numbers et canaries d’arène peuvent détecter tôt une corruption, sans remplacer les bornes.
+
+---
+
+## 9. Gestion des erreurs et observabilité
+
+Exemple de diagnostic :
+
+```text
+account.rb:12:3: PreconditionError: Account#withdraw: sufficient_funds
+  expression: amount <= @balance
+  receiver: #<Account>
+  argument amount: 200
+  called from account.rb:27
+```
+
+Le MVP peut omettre l’affichage des valeurs complexes, mais doit fournir : type d’erreur, classe/méthode, label, position de la clause et pile d’appels bornée.
+
+Codes de sortie proposés :
+
+| Code | Signification |
+|---:|---|
+| 0 | exécution réussie |
+| 1 | erreur Ruby/runtime, contrat ou limite de ressource |
+| 2 | source illisible, syntaxe ou fonction non supportée |
+| 3 | erreur interne de l’interpréteur |
+
+Aucun `exit()` caché dans les modules : elles retournent l’erreur à `main`, seul responsable du code de sortie et du nettoyage final.
+
+---
+
+## 10. Stratégie de validation
+
+### 10.1 Tests unitaires déterministes
+
+- arithmétique contrôlée aux limites et autour de zéro ;
+- calculs `offset + length`, `count * element_size`, croissance de capacité ;
+- accès aux `NodeId` invalides ;
+- lexer sur EOF, NUL, token incomplet, littéral trop grand ;
+- parser sur chaque construction et chaque refus ;
+- OOM injecté au Nième appel d’allocation ;
+- double appel sûr à la séquence de destruction ou destruction explicitement idempotente ;
+- tags de `Value` incorrects et arités natives incorrectes.
+
+### 10.2 Programmes golden
+
+Les programmes sans contrat sont comparés à CRuby sur le sous-ensemble documenté. Les divergences volontaires — notamment entier 64 bits et absence de bigints — ont des fichiers `.expected` propres au projet plutôt qu’une comparaison aveugle.
+
+### 10.3 Matrice contrats minimale
+
+| Test | Résultat attendu |
+|---|---|
+| `require` faux | corps non exécuté, client désigné |
+| `ensure` faux sur retour implicite | `PostconditionError` |
+| `ensure` faux après `return` explicite | même enveloppe, même erreur |
+| `result` | valeur retournée, non remplacée par l’assertion |
+| `old(@x)` | valeur d’entrée utilisée après mutation |
+| `old` hors `ensure` | refus syntaxique/sémantique |
+| invariant après `initialize` | vérifié une fois l’objet initialisé |
+| invariant pendant corps | peut être temporairement faux |
+| invariant avant/après appel public | vérifié |
+| méthode interne transitoire | pas de faux positif d’invariant |
+| héritage `require` | parent OR enfant |
+| héritage `ensure` | parent AND enfant |
+| héritage `invariant` | parent AND enfant |
+| `ensure` de contrat et futur `ensure` Ruby | nœuds AST distincts, aucune confusion |
+| méthode redéfinie avec autre nom de paramètre | contrat parent lié par position |
+
+### 10.4 Outils dynamiques et fuzzing
+
+Sur GCC et Clang :
+
+```text
+-Wall -Wextra -Wpedantic -Wconversion -Wshadow
+-fsanitize=address,undefined
+```
+
+Ajouter en CI les optimisations activées, car elles révèlent d’autres comportements indéfinis. LeakSanitizer vérifie la destruction sur succès, erreur de syntaxe, OOM et violation de contrat. Les piles stack-protector/FORTIFY sont utiles mais secondaires.
+
+Fuzzing :
+
+1. lexer seul ; assertion : progression ou erreur, jamais de boucle infinie ;
+2. parser ; sortie AST valide ou diagnostic, jamais de crash ;
+3. AST généré valide ; exécution bornée ;
+4. tailles et indices proches de `INT64_MIN/MAX` et `SIZE_MAX` ;
+5. mutation des programmes de contrats et d’héritage.
+
+Le fuzzer dispose d’une limite de temps/pas d’exécution afin que boucles et récursions Ruby ne bloquent pas la campagne.
+
+---
+
+## 11. Plan de livraison par incréments
+
+### Étape 0 — Spécification exécutable
+
+- Écrire la grammaire EBNF du sous-ensemble et les exemples acceptés/refusés.
+- Définir les limites par défaut et les diagnostics.
+- Faire approuver la syntaxe `require/ensure/invariant` en prologue.
+
+**Sortie :** pas d’ambiguïté entre contrats et Ruby.
+
+### Étape 1 — Noyau sûr
+
+- `checked`, `arena`, `diag`, `Value`, configuration et cycle `vm_init/vm_destroy`.
+- Tests d’arithmétique, de conversion, d’OOM et de destruction.
+
+**Critère :** tous les cas limites passent sous ASan/UBSan avant d’écrire l’évaluateur.
+
+### Étape 2 — Frontend
+
+- Lexer, parser Pratt, NodeTable, positions, refus explicites.
+- Dump AST textuel borné, golden tests et fuzz lexer/parser.
+
+**Critère :** tout le sous-ensemble est reconnu ; aucune fonction inconnue n’est ignorée.
+
+### Étape 3 — Ruby minimal sans contrats
+
+- Expressions, contrôle, frames, appels, classes/héritage, primitives.
+- Comparaison golden à CRuby.
+
+**Critère :** exemples Ruby simples et programmes faux exécutés sans comportement C indéfini.
+
+### Étape 4 — Contrats
+
+- Clauses dans l’AST, `result`, captures `old`, enveloppe unique d’appel.
+- Pré/postconditions puis invariants et composition d’héritage.
+
+**Critère :** toute la matrice contrats passe, y compris retours précoces et overrides.
+
+### Étape 5 — Durcissement du MVP
+
+- Fuzz intégré, injection OOM systématique, limites configurables, documentation des divergences.
+- CI GCC/Clang debug/release + sanitizers.
+
+**Critère :** aucun défaut mémoire connu, nettoyage sur chaque chemin, exemple `Account` complet.
+
+### Étape 6 — Avant usage longue durée
+
+Choisir et implémenter un GC mark-and-sweep précis :
+
+- racines explicites : frames, globals, registres temporaires, classes ;
+- tous les objets traversables ;
+- allocation uniquement aux safepoints ;
+- pas de pointeur intérieur conservé au travers d’un safepoint ;
+- phase sweep propriétaire de l’arène et destruction finale ;
+- stress `GC.start` après chaque allocation en mode test.
+
+Puis seulement envisager REPL, closures, exceptions rattrapables et collections plus riches.
+
+---
+
+## 12. Risques majeurs et décisions qui les réduisent
+
+| Risque | Gravité | Réduction proposée |
+|---|---|---|
+| Vouloir reproduire tout Spinel | Très élevée | sous-ensemble explicitement refusé hors liste |
+| Confusion `ensure` contrat/Ruby | Élevée | clauses en prologue + nœuds AST séparés |
+| Faux sens de `old` sur objet mutable | Élevée | capture superficielle documentée et testée |
+| Contrat appelant du code mutable/réentrant | Élevée | expressions pures au MVP |
+| Héritage incorrect des contrats | Élevée | OR/AND centralisés, liaison paramètres par position |
+| Fuite monotone sans GC | Élevée à long terme | scripts bornés au MVP, heap limit, GC avant production longue durée |
+| UB C avant de détecter overflow Ruby | Critique | wrappers testés avant l’opération |
+| Stack overflow via parser/récursion | Critique | profondeurs bornées |
+| Pointers invalidés par croissance | Critique | arène stable, identifiants AST, aucun pointeur emprunté conservé |
+| Invariants contournés par un accessor/primitive | Élevée | enveloppe d’appel unique |
+| Fausse confiance via sanitizers | Moyenne | règles structurelles + tests + fuzz, sanitizer non suffisant |
+
+---
+
+## 13. Critères « done » du MVP
+
+Le MVP est terminé uniquement si :
+
+- [x] il compile en C17 avertissements stricts sur GCC et Clang ; (`make test-compilers` : clang debug/release -Werror ; aucun GCC reel sur macOS, shim Apple clang note dans docs/limitations.md)
+- [x] il n’a pas besoin de CRuby pour parser ou exécuter ; (grep Makefile/run_*.sh : aucune invocation ruby/python)
+- [x] le sous-ensemble et chaque divergence sont documentés ; (docs/grammar.md, docs/contracts.md, docs/limitations.md + tracabilite LIM-001..LIM-029)
+- [x] `require`, `ensure`, `invariant`, `result`, `old` et l’héritage des contrats sont testés ; (30 fixtures tests/contracts + test_invariants/test_contracts_off, 25 fonctions de test dans contract_test.c)
+- [x] aucune clause de contrat n’est exécutée comme un effet de bord du programme ; (evaluateur dedie whitelist sans allocation ; fixture pre_no_side_effect)
+- [x] bornes, tailles, conversions, arithmétique et profondeurs sont contrôlés ; (checked.h + oracle __int128, SP_MAX_* dans config.h, tests/safety/*, SP_EVAL_DEPTH_MAX)
+- [x] un OOM ou une limite atteinte produit une erreur, jamais une corruption ; (oom_inject a chaque allocation, step_limit, bounds ; ASan/UBSan 0 finding)
+- [x] toutes les sorties libèrent la VM ; (main.c : sp_vm_destroy sur chaque return, double destroy idempotent ; LSan propre sous test-asan)
+- [x] ASan/UBSan/LSan et les fuzzers de fumée sont propres ; (make test-asan 0 finding ; make fuzz RUN FUZZ TOUT OK, repli deterministe sans runtime libFuzzer)
+- [x] le programme `Account` fonctionne et les violations donnent les bons diagnostics ; (150, 40, exit 13 SP_ERR_PRECONDITION sufficient_funds, check verbatim dans run_golden.sh)
+- [x] la documentation indique sans ambiguïté que l’arène sans GC limite le MVP aux scripts de durée bornée. (README.md section Memoire, docs/limitations.md §3/§6, LIM-019/LIM-020)
+
+---
+
+## 14. Décisions à confirmer avant implémentation
+
+Les choix recommandés sont déjà tranchés ci-dessus ; seuls ces points méritent une validation produit :
+
+1. **Syntaxe Eiffel en prologue** recommandée, versus DSL Ruby valide (`require { ... }`, `post { ... }`) si l’usage de Prism devenait impératif.
+2. **Entiers overflow = exception** recommandé, pas de wrap et pas de bigint dans le MVP.
+3. **Arène jusqu’à la fin du script** recommandée pour la simplicité ; si un REPL est exigé dès la première version, remplacer cette décision par un GC dès l’étape 1.
+4. **Nom du langage/projet** : Spinelite est provisoire et ne doit pas laisser croire à un sous-projet officiel de Spinel.
+
+Le chemin le plus simple qui respecte réellement les deux contraintes est donc : **petit parser dédié + AST arboré + enveloppe de contrats unique + runtime sans pointeurs exposés + arène bornée à nettoyage unique**. Toute extension au-delà de ce noyau doit être justifiée par un besoin de programme, pas par la taille du README actuel de Spinel.

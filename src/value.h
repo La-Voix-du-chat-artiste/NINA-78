@@ -1,0 +1,75 @@
+/* value.h — valeur taguée, vérité Ruby, égalité MVP (CP-04).
+ *
+ * Modèle DISCOVERY.md §7.2 : un tag, une union ; aucun accès au mauvais
+ * membre (les accesseurs vérifient le tag). Une SpValue est initialisée
+ * à zéro/nil et n'est jamais comparée avec memcmp.
+ *
+ * Les types pointés (SpString, SpArray, SpObject, SpClass) vivent tous
+ * dans l'arène : aucun pointeur brut ne sort du projet, les valeurs ne
+ * sont jamais désallouées individuellement.
+ */
+#ifndef SP_VALUE_H
+#define SP_VALUE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct SpString SpString;
+typedef struct SpArray SpArray;
+typedef struct SpObject SpObject;
+typedef struct SpClass SpClass;
+
+typedef enum {
+    SP_VAL_NIL,
+    SP_VAL_BOOL,
+    SP_VAL_INT,
+    SP_VAL_STRING,
+    SP_VAL_ARRAY,
+    SP_VAL_OBJECT,
+    SP_VAL_CLASS
+} SpValueTag;
+
+typedef struct SpValue {
+    SpValueTag tag;
+    union {
+        bool boolean;
+        int64_t integer;
+        SpString *string;
+        SpArray *array;
+        SpObject *object;
+        SpClass *klass;
+    } as;
+} SpValue;
+
+/* Constructeurs triviaux (aucune allocation). */
+SpValue sp_value_nil(void);
+SpValue sp_value_bool(bool b);
+SpValue sp_value_int(int64_t i);
+
+/* Constructeurs référentiels : le pointeur doit venir de l'arène. */
+SpValue sp_value_string(SpString *s);
+SpValue sp_value_array(SpArray *a);
+SpValue sp_value_object(SpObject *o);
+SpValue sp_value_class(SpClass *k);
+
+/* Vérité Ruby : seul nil et false sont faux ; 0, "" et [] sont vrais. */
+bool sp_value_truthy(SpValue v);
+
+/* Égalité MVP (docs/contracts.md, DISCOVERY.md) :
+ *  - nil/bool/int : par valeur ;
+ *  - chaînes : par octets (et longueur) ;
+ *  - tableaux/objets/classes : par identité (pointeur) ;
+ *  - tags différents : jamais égaux (nil != false). */
+bool sp_value_equal(SpValue x, SpValue y);
+
+/* Accesseurs vérifiés : retour false (et *out inchangé) si le tag ne
+ * correspond pas — jamais d'accès au mauvais membre de l'union. */
+bool sp_value_as_bool(SpValue v, bool *out);
+bool sp_value_as_int(SpValue v, int64_t *out);
+bool sp_value_as_string(SpValue v, SpString **out);
+bool sp_value_as_array(SpValue v, SpArray **out);
+bool sp_value_as_object(SpValue v, SpObject **out);
+bool sp_value_as_class(SpValue v, SpClass **out);
+
+#endif /* SP_VALUE_H */

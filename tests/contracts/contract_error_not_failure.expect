@@ -1,0 +1,3 @@
+12
+stdout:
+stderr-pattern: SP_ERR_DIVIDE_BY_ZERO

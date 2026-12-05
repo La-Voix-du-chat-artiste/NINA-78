@@ -1,0 +1,71 @@
+/* arena.h — arène monotone bornée, propriétaire unique de la mémoire (CP-03).
+ *
+ * Règles (DISCOVERY.md §8, COBOL-inspired) :
+ *  - TOUTE allocation du programme passe par ici ; aucun malloc/free
+ *    ailleurs (vérifié par grep en porte de sortie).
+ *  - Consommation monotone pendant un script : pas de libération
+ *    individuelle, tout est rendu par sp_arena_destroy.
+ *  - Plafond strict en octets (budget) : dépassement -> NULL, jamais
+ *    d'abort ni de dépassement silencieux.
+ *  - La mémoire retournée est alignée sur max_align_t et mise à zéro.
+ *  - Toute arithmétique de taille passe par checked.h.
+ */
+#ifndef SP_ARENA_H
+#define SP_ARENA_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+/* La structure est publique (SpVm l'embedde par valeur) mais tout
+ * accès passe par les fonctions ci-dessous ; les champs ne sont pas
+ * destinés à être lus directement hors arena.c et tests. */
+typedef struct SpArenaBlock {
+    struct SpArenaBlock *next;
+    size_t cap;            /* payload disponible dans ce bloc */
+    size_t used;           /* payload déjà consommé */
+    max_align_t payload[]; /* aligne tout le bloc sur max_align_t */
+} SpArenaBlock;
+
+typedef struct SpArena {
+    SpArenaBlock *head;
+    SpArenaBlock *tail;
+    size_t budget;
+    size_t used_total;   /* somme des 'used' de tous les blocs */
+    size_t alloc_count;
+    bool initialized;
+} SpArena;
+
+/* Hook de test (CP-03) : armé via sp_arena_test_arm(n), la n-ième
+ * tentative d'allocation suivante échoue en retournant NULL, sans effet
+ * de bord sur l'état ; n == 0 désarme. Réservé aux tests ; le compteur
+ * est désarmé après déclenchement. */
+void sp_arena_test_arm(size_t nth);
+
+/* Prépare l'arène. budget == 0 est refusé (retourne false).
+ * Ne lit jamais *a : une variable de pile non initialisée est acceptée.
+ * Ré-initialiser une arène vivante sans l'avoir détruite fuit ses blocs ;
+ * sp_vm_init memset la VM avant, donc son chemin est sûr. */
+bool sp_arena_init(SpArena *a, size_t budget);
+
+/* Libère tous les blocs et remet l'arène à zéro. Idempotente et sûre
+ * sur arène jamais allouée ou déjà détruite. */
+void sp_arena_destroy(SpArena *a);
+
+/* Alloue n octets (n == 0 traité comme 1), alignés max_align_t, mis à
+ * zéro. NULL si n dépasse le budget restant ou si le hook de test
+ * déclenche ; dans ce cas l'état de l'arène est inchangé. */
+void *sp_arena_alloc(SpArena *a, size_t n);
+
+/* count * elem_size avec multiplication contrôlée ; échec -> NULL. */
+void *sp_arena_alloc_array(SpArena *a, size_t count, size_t elem_size);
+
+/* Octets de charge utile consommés (hors en-têtes de blocs). */
+size_t sp_arena_used_bytes(const SpArena *a);
+
+/* Plafond total en octets tel qu'initialisé. */
+size_t sp_arena_budget(const SpArena *a);
+
+/* Nombre de tentatives d'allocation réussies depuis l'initialisation. */
+size_t sp_arena_alloc_count(const SpArena *a);
+
+#endif /* SP_ARENA_H */

@@ -1,0 +1,160 @@
+# Makefile — Spinelite
+# Cibles : all, test, test-asan, fuzz, clean.
+# `make test` ne dépend ni de Python ni de CRuby.
+
+CC        ?= cc
+CSTD      ?= -std=c17
+CFLAGS    ?= -O2 -g
+WARN      := -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror \
+             -Wstrict-prototypes -Wmissing-prototypes
+SANFLAGS  := -fsanitize=address,undefined -fno-omit-frame-pointer
+
+BUILD     ?= build
+LIB       := $(BUILD)/libspinelite.a
+BIN       := $(BUILD)/spinelite
+
+LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
+             src/ast.c src/parser.c src/resolve.c src/value.c src/object.c \
+             src/env.c src/builtins.c src/contract.c src/eval.c
+MAIN_SRC  := src/main.c
+LIB_OBJ   := $(LIB_SRC:src/%.c=$(BUILD)/%.o)
+MAIN_OBJ  := $(BUILD)/main.o
+
+ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP
+DEPS       := $(wildcard $(BUILD)/*.d)
+
+.PHONY: all test test-asan check-alloc fuzz test-compilers print-lib-src clean
+
+all: $(BIN) $(LIB)
+
+UTESTS    := $(BUILD)/vm_test $(BUILD)/checked_test $(BUILD)/arena_test \
+             $(BUILD)/diag_test $(BUILD)/value_test $(BUILD)/object_test \
+             $(BUILD)/lexer_test $(BUILD)/parser_test $(BUILD)/resolve_test \
+             $(BUILD)/eval_test $(BUILD)/class_test $(BUILD)/builtins_test \
+             $(BUILD)/contract_test
+SAFETY    := $(BUILD)/safety_checked_boundaries $(BUILD)/safety_oom \
+             $(BUILD)/safety_bounds $(BUILD)/safety_fuzz_lexer \
+             $(BUILD)/safety_fuzz_parser $(BUILD)/safety_flow \
+             $(BUILD)/safety_step_limit $(BUILD)/safety_oom_inject \
+             $(BUILD)/safety_fuzz_eval $(BUILD)/safety_index
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/%.o: src/%.c | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -c $< -o $@
+
+$(LIB): $(LIB_OBJ)
+	ar rcs $@ $^
+
+$(MAIN_OBJ): src/main.c | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -c $< -o $@
+
+$(BIN): $(MAIN_OBJ) $(LIB)
+	$(CC) $(ALL_CFLAGS) $(MAIN_OBJ) $(LIB) -o $@
+
+$(BUILD)/%_test: tests/unit/%_test.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_checked_boundaries: tests/safety/checked_boundaries.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_oom: tests/safety/oom_test.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_bounds: tests/safety/bounds_test.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_fuzz_lexer: tests/fuzz/fuzz_lexer.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_flow: tests/safety/flow_test.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_step_limit: tests/safety/step_limit_test.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_index: tests/safety/index_test.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_fuzz_parser: tests/fuzz/fuzz_parser.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_oom_inject: tests/safety/oom_inject_test.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+$(BUILD)/safety_fuzz_eval: tests/fuzz/fuzz_eval.c tests/test.h $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+
+test: $(BIN) $(LIB) $(UTESTS) $(SAFETY) check-alloc
+	sh tests/run_unit.sh
+	sh tests/run_safety.sh
+	sh tests/run_golden.sh
+
+# Liste des sources de la bibliothèque (consommée par tests/run_fuzz.sh
+# pour ne jamais dupliquer la liste dans le script).
+print-lib-src:
+	@echo $(LIB_SRC)
+
+# Porte de sortie CP-03/CP-13 : aucune allocation mémoire hors de arena.c.
+check-alloc:
+	@if grep -nE '(^|[^A-Za-z0-9_])(malloc|calloc|realloc|aligned_alloc|strdup|asprintf|open_memstream|getline|free)[[:space:]]*\(' src/*.c \
+	    | grep -v '^src/arena\.c:'; then \
+	    echo "ECHEC check-alloc : allocation hors arena.c" >&2; exit 1; \
+	else \
+	    echo "check-alloc : OK (allocation uniquement dans arena.c)"; \
+	fi
+
+# Recompiler tout avec sanitizers ; LSan est actif par défaut avec ASan
+# quand la plateforme le supporte (voir issues.md ISS-011 / RSK-009).
+test-asan:
+	$(MAKE) clean BUILD=build-asan
+	$(MAKE) test BUILD=build-asan SP_BUILD=build-asan CFLAGS="$(CFLAGS) $(SANFLAGS)"
+
+# Fuzzing CP-13 (E-012) : libFuzzer sur lexer/parser/éval avec corpus
+# et repli déterministe (tests/run_fuzz.sh). Les harnais déterministes
+# du lexer et du parser tournent déjà dans `make test`.
+fuzz:
+	sh tests/run_fuzz.sh
+
+# CP-13 point 6 : même code, deux compilateurs x deux modes, -Werror.
+# Détection honnête : sur macOS `gcc` est souvent un shim Apple clang ;
+# dans ce cas on cherche un vrai GCC (gcc-14..gcc-11) et on le signale,
+# plutôt que de rejouer clang sous le nom gcc.
+test-compilers:
+	@set -e; \
+	gcc_cc=""; \
+	for c in gcc gcc-14 gcc-13 gcc-12 gcc-11; do \
+	  command -v $$c >/dev/null 2>&1 || continue; \
+	  if $$c --version 2>/dev/null | head -1 | grep -qi 'Apple clang'; then continue; fi; \
+	  gcc_cc=$$c; break; \
+	done; \
+	if [ -z "$$gcc_cc" ]; then \
+	  echo "NOTE test-compilers : aucun GCC reel detecte (gcc = shim Apple clang) ; configurations clang seulement"; \
+	fi; \
+	clang_cc=""; \
+	if command -v clang >/dev/null 2>&1; then clang_cc=clang; fi; \
+	if [ -z "$$gcc_cc" ] && [ -z "$$clang_cc" ]; then \
+	  echo "ECHEC test-compilers : aucun compilateur disponible"; exit 1; \
+	fi; \
+	for cc in $$gcc_cc $$clang_cc; do \
+	  for mode in dbg rel; do \
+	    dir="build-$$cc-$$mode"; \
+	    rm -rf "$$dir"; \
+	    echo "== $$cc ($$mode) =="; \
+	    if [ "$$mode" = dbg ]; then f="-O0 -g"; else f="-O2"; fi; \
+	    $(MAKE) all test BUILD="$$dir" SP_BUILD="$$dir" CC="$$cc" \
+	      CFLAGS="$$f" >/dev/null || { \
+	      echo "ECHEC test-compilers : $$cc $$mode"; exit 1; }; \
+	  done; \
+	done; \
+	for cc in $$gcc_cc $$clang_cc; do \
+	  rm -rf "build-$$cc-dbg" "build-$$cc-rel"; \
+	done; \
+	echo "test-compilers : TOUT OK ($${gcc_cc:-sans GCC} + $${clang_cc:-sans clang} x debug/release, -Werror)"
+
+clean:
+	rm -rf build build-asan
+
+# Dépendances d'en-têtes générées par -MMD (objets et binaires de test).
+-include $(DEPS)
