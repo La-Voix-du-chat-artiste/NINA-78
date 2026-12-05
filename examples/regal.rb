@@ -165,10 +165,15 @@ class RegalServer
 
   def serve
     l = tcp_listen(@port)
+    # CP-46 : accept non bloquant + drain à chaque tour -> les acteurs
+    # de connexion s'entrelacent au lieu de se serialiser.
     while true
-      c = tcp_accept(l)
-      h = actor_spawn(@app_class, "handle")
-      actor_send(h, c)
+      pret = tcp_poll(l, 1)
+      if pret == true
+        c = tcp_accept(l)
+        h = actor_spawn(@app_class, "handle")
+        actor_send(h, c)
+      end
       actor_drain()
     end
   end

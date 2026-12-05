@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -324,6 +325,32 @@ static bool fn_clock_ms(SpBuiltinCtx *x)
     }
     *x->out = sp_value_int((int64_t)ts.tv_sec * 1000 +
                            (int64_t)(ts.tv_nsec / 1000000));
+    return true;
+}
+
+/* CP-46 : tcp_poll(fd, timeout_ms) -> bool : poll() en lecture sur le
+ * descripteur (accept non bloquant dans la boucle serveur). */
+static bool fn_tcp_poll(SpBuiltinCtx *x)
+{
+    int64_t fd, tmo;
+    struct pollfd pfd;
+    int r;
+
+    if (!sp_value_as_int(x->args[0], &fd) ||
+        !sp_value_as_int(x->args[1], &tmo)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tcp_poll attend (descripteur, timeout_ms)");
+        return false;
+    }
+    pfd.fd = (int)fd;
+    pfd.events = POLLIN;
+    r = poll(&pfd, 1, (int)tmo);
+    if (r < 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "tcp_poll: poll() a echoue");
+        return false;
+    }
+    *x->out = sp_value_bool(r > 0 && (pfd.revents & POLLIN) != 0);
     return true;
 }
 
@@ -990,6 +1017,8 @@ static const SpBuiltinInfo k_builtins[] = {
     { "tcp_read",    8,  SP_RECV_NONE, 2, 2, fn_tcp_read,    NULL },
     { "tcp_write",   9,  SP_RECV_NONE, 2, 2, fn_tcp_write,   NULL },
     { "tcp_close",   9,  SP_RECV_NONE, 1, 1, fn_tcp_close,   NULL },
+    /* CP-46 : poll lecture (boucle accept non bloquante) */
+    { "tcp_poll",    8,  SP_RECV_NONE, 2, 2, fn_tcp_poll,    NULL },
     /* CP-30 : drain du scheduler depuis le script (serveur acteur par
      * connexion) */
     { "actor_drain", 11, SP_RECV_NONE, 0, 0, fn_actor_drain, NULL },

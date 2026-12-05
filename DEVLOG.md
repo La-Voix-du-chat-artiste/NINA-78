@@ -548,3 +548,17 @@ Le bytecode bat le binaire C embarqué (~1,8x) et puma (~1,3x à -c1,
 - Fix robustesse : requête vide (EOF) -> 400 au lieu de crash acteur.
 - Scripts : tests/run_big_bench.sh, tests/run_puma_big_bench.sh,
   tests/check_big.sh.
+
+## CP-46 — boucle accept non bloquante (tcp_poll) : les acteurs s'entrelacent
+
+- Nouveau builtin `tcp_poll(fd, timeout_ms)` (poll POLLIN).
+- `RegalServer#serve` : `tcp_poll` + `tcp_accept` + spawn, puis
+  `actor_drain()` à chaque tour — les connexions ne sont plus
+  sérialisées par un drain bloquant par accept.
+- ab -c 10 image ~666 Ko : img0 2 788 -> 3 225 req/s (img15 ~3 164,
+  bruit de mesure) ; page HTML ~7 760 req/s. puma reste en tête sur le
+  débit image brut (3 229-4 529 req/s) grâce à ses threads OS — NINA-78
+  reste mono-thread coopératif (LIM-030), l'entrelacement des acteurs
+  réduit l'écart.
+- Note parser : un commentaire en première ligne d'un bloc `while`
+  casse le parse (SP_ERR_SYNTAX) — commenter au-dessus de la boucle.

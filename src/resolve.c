@@ -672,7 +672,9 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "tcp_close", "to_s",
                                                "actor_drain",
                                                /* CP-45 : fichiers statiques */
-                                               "read_file" };
+                                               "read_file",
+                                               /* CP-46 : poll accept */
+                                               "tcp_poll" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {
