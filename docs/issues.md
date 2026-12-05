@@ -268,3 +268,7 @@ Les points suivants ne sont donc **pas** des issues ouvertes :
 ### Avant usage longue durée
 
 - [ ] Un GC précis est conçu, implémenté et stressé ; l’arène monotone seule reste un motif de rejet pour ce cas d’usage.
+
+| LIM-047 | Bytecode (CP-37…43) | En mode bytecode, seuls les contrats DbC restent hors périmètre (`SP_ERR_UNSUPPORTED`) ; acteurs et blocs sont supportés. |
+| LIM-048 | Fichiers statiques (CP-45) | `read_file` lit le fichier entier en mémoire arène à chaque appel — pas de streaming. |
+| LIM-049 | Concurrence réseau (CP-46, honest caveat) | **NINA-78 reste mono-thread coopératif — un `tcp_read`/`tcp_write` bloquant à l'intérieur d'un acteur bloque tout le processus.** Pas de vrai parallélisme comme les threads OS de puma ; sur les gros payloads bruts, puma peut dépasser NINA-78 en débit (mesuré CP-45/46). Proposition : E-049 dans `enhancement.md`. |

@@ -748,3 +748,18 @@ Choix d'implémentation notables :
 | Erreur d'écriture stdout -> `SP_ERR_IO` (3) | `fflush` vérifié dans `main.c`, `fwrite` vérifié dans `builtins.c` |
 | Fichier vide -> SP_ERR_INTERNAL (le lexer exige un pointeur non NULL, vm.c passait NULL pour source_len == 0) | **corrigé** : littéral statique pour source vide dans `sp_vm_parse` ; tests (eval « whitespace-only », golden « fichier vide ») |
 | Mutations (reconstruction propre) | compteur de pas m1 (détecté), court-circuit m2 (2 ECHEC), lecture OOB m3 (2 ECHEC), next->break m4 (9 ECHEC), garde profondeur m5 (non observable, cf. E-025) |
+
+## E-049 (P2, CP-46) — I/O réseau non bloquantes dans les acteurs
+
+**Problème (LIM-049)** : NINA-78 reste mono-thread coopératif — un
+`tcp_read`/`tcp_write` bloquant dans un acteur bloque tout le processus ;
+sur les gros payloads, puma (threads OS) dépasse NINA-78 en débit
+(mesuré CP-45/46 : image ~666 Ko, puma 3 229-4 529 req/s vs REGAL
+bytecode 2 788-3 225 req/s en ab -c 10).
+
+**Proposition** : rendre les sockets acteurs non bloquants
+(`tcp_set_nonblocking(fd)` + `tcp_poll` dans la boucle du handler,
+état de lecture/écriture par acteur, reprise au tour de scheduler
+suivant). Le scheduler coopératif entrelace alors vraiment les
+transferts, toujours sans thread OS ni mémoire partagée — dans l'esprit
+GCOS 8 (mailboxes + poll), pas dans celui des threads puma.
