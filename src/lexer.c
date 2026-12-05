@@ -222,6 +222,9 @@ static bool decode_escape(char e, char *out)
     case 'n':
         *out = '\n';
         return true;
+    case 'r': /* CP-30 : CRLF des réponses HTTP */
+        *out = '\r';
+        return true;
     case 't':
         *out = '\t';
         return true;
@@ -284,7 +287,7 @@ static bool lex_string(SpLexer *l, SpToken *out, size_t start,
             e = l->src[p + 1];
             if (!decode_escape(e, &dec)) {
                 return fail(l, SP_ERR_SYNTAX, line_of(l, p), col_of(l, p),
-                            "echappement inconnu '\\%c' (seuls \\n \\t \\\\ \\\" \\0 sont definis)",
+                            "echappement inconnu '\\%c' (seuls \\n \\r \\t \\\\ \\\" \\0 sont definis)",
                             (unsigned char)(e >= 0x20 && e < 0x7f ? e : '?'));
             }
             decoded_len++;

@@ -11,7 +11,7 @@
 |---|---|---|
 | `NEWLINE` | `\n` ou `\r\n` | CRLF compte pour un seul newline |
 | `INTEGER` | `[1-9] [0-9_]*` ou `0` | décimal uniquement ; zéro de tête autre que `0` refusé ; magnitude bornée à `2^63` (voir §5) |
-| `STRING` | `"..."` | pas d'interpolation ; échappements `\\n`, `\\t`, `\\\\`, `\\\"`, `\\0` seulement ; NUL brut refusé |
+| `STRING` | `"..."` | pas d'interpolation ; échappements `\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\0` seulement (`\\r` ajouté en CP-30 pour le CRLF HTTP) ; NUL brut refusé |
 | `IVAR` | `@ [a-z_][a-z0-9_]*` | |
 | `CLASS_NAME` | `[A-Z][A-Za-z0-9_]*` | seules constantes du langage |
 | `METHOD_NAME` / identifiant | `[a-z_][a-z0-9_]*` | ASCII uniquement ; suffixes Ruby `?`, `!`, `=` refusés |
@@ -371,14 +371,49 @@ mesuré de l'isolation, aucun AST partagé n'étant autorisé §15.3).
 **Comparaison mesurée** (même machine arm64, même corps accumulant sur
 100 000 itérations, contrôle `10000100000`) :
 
-| Runtime | `while` 100 000 | `each` 100 000 |
-|---|---:|---:|
-| NINA-78 (`-O2`) | ~13 ms | ~2 344 ms (100 000 acteurs) |
-| CRuby 3.0.0p0 | ~3,6 ms | ~4,0 ms |
-| CRuby 4.0.10 (`--yjit` : ~3,4 / ~3,2 ms) | ~3,4 ms | ~4,0 ms |
-| Spinel AOT (natif `-O2`) | ~0,05 ms | ~0,10 ms |
+| Runtime | `while` 100 000 | `each` 100 000 | Pic RSS |
+|---|---:|---:|---:|
+| NINA-78 boucle seule | ~11 ms | — | ~8,6 MiB |
+| NINA-78 (`-O2`) | ~10 ms | ~2 315 ms (100 000 acteurs) | ~27,2 MiB |
+| CRuby 3.0.0p0 | ~3,7 ms | ~4,0 ms | ~32,1 MiB |
+| CRuby 4.0.10 (`--yjit` : ~3,5 / ~3,3 ms) | ~3,5 ms | ~4,2 ms | ~18,7 MiB |
+| Spinel AOT (natif `-O2`) | ~0,05 ms | ~0,10 ms | ~2,8 MiB |
 
 NINA-78 `while` ≈ 4× CRuby 4.0.10 (tree-walking vs VM à bytecode) et
 ≈ 260× Spinel (boucle C spécialisée) ; `each` acteur-par-élément ≈
 580× le `each` en ligne de CRuby et ≈ 23 000× le `each` compilé Spinel.
 Hors fixtures golden (non déterministe).
+
+---
+
+## 10. Réseau réel : sockets TCP (CP-30)
+
+Builtins sans récepteur (bloquants, un seul thread OS — le serveur
+reste séquentiel côté accept, chaque connexion est traitée par un
+acteur spawned) :
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `tcp_listen(port)` | `socket`+`bind`+`listen` sur `0.0.0.0:port` (`SO_REUSEADDR`), retourne le descripteur d'écoute (entier) | `SP_ERR_IO` (3) si bind échoue (ex. port déjà pris) |
+| `tcp_accept(ecoute)` | `accept()` bloquant → descripteur de connexion (entier) | `SP_ERR_IO` |
+| `tcp_connect(host, port)` | `getaddrinfo`+`connect` (IPv4) → descripteur (entier) | `SP_ERR_IO` |
+| `tcp_read(conn, max)` | lit jusqu'à `max` octets (≤ 65536, tampon de pile) → chaîne ; `""` si EOF | `SP_ERR_IO`, `SP_ERR_TYPE` |
+| `tcp_write(conn, chaine)` | écrit toute la chaîne (boucle) → nombre d'octets écrits | `SP_ERR_IO`, `SP_ERR_TYPE` |
+| `tcp_close(fd)` | `close(fd)` → nil | `SP_ERR_TYPE` |
+| `to_s(x)` | nil → `""`, bool → `"true"`/`"false"`, entier → décimal, chaîne inchangée | `SP_ERR_UNSUPPORTED` (5) pour array/objet/classe/bloc |
+| `actor_drain()` | exécute immédiatement tous les acteurs prêts (scheduler coopératif) — ex. traiter les gestionnaires spawned depuis la boucle principale | crash d'acteur → code du premier crash ; `SP_ERR_LIMIT` si acteur bloqué |
+
+Exemple serveur réel (un acteur par connexion) : `examples/webserver_real.rb`
+(écoute sur **:8080**, réponse `HTTP/1.1 200 OK ... hello from NINA-78 actor`),
+client minimal : `examples/webclient_demo.rb`. Smoke test manuel (hors
+`make test`, il bind un port) : `sh tests/run_network.sh`.
+
+L'échappement `\r` a été ajouté aux chaînes (CP-30) pour le CRLF HTTP.
+Pas de TLS, pas d'UDP, pas de `fork`/thread par connexion : comparaison
+real-world (puma, wrk, ab) en HTTP/1.1 clair sur loopback.
+
+Mesures de référence (CP-30, `ab` sur :8080, même corps 24 octets,
+`Connection: close`) : NINA-78 (`webserver_real.rb`) **8 349 req/s à
+-c 1, 21 813 req/s à -c 10, 0 échec** ; puma 8.1.4 (ruby 4.0.10) 7 190
+req/s à -c 1, 5 975 req/s à -c 10 — tableau complet dans `DEVLOG.md`
+(CP-30 suite 2).

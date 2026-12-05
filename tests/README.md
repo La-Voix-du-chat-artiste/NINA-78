@@ -46,6 +46,9 @@ Les programmes valides se terminent par le code `0`. Les refus statiques (syntax
   `actor_spawn` / `actor_send` / `actor_receive` en CP-20, **câblées
   dans `run_golden.sh` depuis CP-20**. Format `.expect` identique à
   `tests/golden/`.
+- `tests/run_network.sh` — smoke test réseau CP-30, **manuel et hors
+  `make test`** (il bind un port localhost) : lance `webserver_real.rb`
+  sur :18080, requête via `webclient_demo.rb`, compare la réponse.
 - `tests/blocks/` — fixtures de la feature Blocs vivants (CP-22…CP-28,
   `BLOCK_CODING_PLAN.md`, `DISCOVERY.md` §16) : `Array#each`
   acteur-par-élément, `Block#call`, blocs purs, erreurs (bloc sans

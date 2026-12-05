@@ -2,10 +2,20 @@
  * {name, récepteur, min_arity, max_arity, fn} ; voir builtins.h. */
 #include "builtins.h"
 
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+
+/* CP-30 — sockets POSIX (réseau réel, ex. :8080). Aucun malloc ici :
+ * tampons sur la pile, l'arène reste le seul allocateur du projet. */
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "actor.h"
 #include "config.h"
@@ -389,6 +399,300 @@ static bool fn_each(SpBuiltinCtx *x)
     return true;
 }
 
+/* CP-30 — to_s(x) : conversion en chaîne (nil -> "", bool, entier
+ * décimal, chaîne inchangée ; autres types refusés). */
+static bool fn_to_s(SpBuiltinCtx *x)
+{
+    char buf[32];
+    SpString *s = NULL;
+
+    switch (x->args[0].tag) {
+    case SP_VAL_NIL:
+        *x->out = sp_value_string(NULL); /* "" : sp_string_from_bytes len 0 */
+        if (!sp_string_from_bytes(x->arena, "", 0, &s)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (to_s)");
+            return false;
+        }
+        *x->out = sp_value_string(s);
+        return true;
+    case SP_VAL_BOOL:
+        if (!sp_string_from_bytes(x->arena,
+                                  x->args[0].as.boolean ? "true" : "false",
+                                  x->args[0].as.boolean ? 4u : 5u, &s)) {
+            goto oom;
+        }
+        *x->out = sp_value_string(s);
+        return true;
+    case SP_VAL_INT: {
+        int n = snprintf(buf, sizeof(buf), "%" PRId64, x->args[0].as.integer);
+
+        if (n < 0 || (size_t)n >= sizeof(buf)) {
+            sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                        "formatage d'entier impossible");
+            return false;
+        }
+        if (!sp_string_from_bytes(x->arena, buf, (size_t)n, &s)) {
+            goto oom;
+        }
+        *x->out = sp_value_string(s);
+        return true;
+    }
+    case SP_VAL_STRING:
+        *x->out = x->args[0];
+        return true;
+    default:
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "to_s non supporté pour ce type (MVP)");
+        return false;
+    }
+oom:
+    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                "budget d'arene epuise (to_s)");
+    return false;
+}
+
+/* ---------------------------------------------------------------- */
+/* Réseau réel : sockets TCP POSIX (CP-30, docs/grammar.md §10)      */
+/* ---------------------------------------------------------------- */
+
+/* Borne dure d'une lecture réseau par appel (tampon de pile). */
+#define SP_TCP_READ_MAX ((size_t)65536)
+
+static bool fd_arg(SpBuiltinCtx *x, size_t i, int *out)
+{
+    int64_t v = 0;
+
+    if (!sp_value_as_int(x->args[i], &v) || v < 0 || v > INT_MAX) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "descripteur de socket (entier >= 0) attendu");
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
+/* tcp_listen(port) -> descripteur d'écoute (entier). */
+static bool fn_tcp_listen(SpBuiltinCtx *x)
+{
+    int64_t port = 0;
+    int fd;
+    int one = 1;
+    struct sockaddr_in addr;
+
+    if (!sp_value_as_int(x->args[0], &port) || port <= 0 || port > 65535) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tcp_listen attend un port (1..65535)");
+        return false;
+    }
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "socket() a echoue : %s", strerror(errno));
+        return false;
+    }
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "bind(:%lld) a echoue : %s", (long long)port,
+                    strerror(errno));
+        (void)close(fd);
+        return false;
+    }
+    if (listen(fd, 128) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "listen() a echoue : %s", strerror(errno));
+        (void)close(fd);
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)fd);
+    return true;
+}
+
+/* tcp_connect(host, port) -> descripteur connecté (entier, bloquant). */
+static bool fn_tcp_connect(SpBuiltinCtx *x)
+{
+    SpString *host = NULL;
+    int64_t port = 0;
+    char hbuf[256];
+    char pbuf[8];
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    struct addrinfo *ai;
+    int fd = -1;
+
+    if (!sp_value_as_string(x->args[0], &host) || host == NULL ||
+        host->len >= sizeof(hbuf)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tcp_connect attend une chaine host");
+        return false;
+    }
+    if (!sp_value_as_int(x->args[1], &port) || port <= 0 || port > 65535) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tcp_connect attend un port (1..65535)");
+        return false;
+    }
+    memcpy(hbuf, host->bytes, host->len);
+    hbuf[host->len] = '\0';
+    snprintf(pbuf, sizeof(pbuf), "%lld", (long long)port);
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(hbuf, pbuf, &hints, &res) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "getaddrinfo(%s) a echoue", hbuf);
+        return false;
+    }
+    for (ai = res; ai != NULL; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+            break;
+        }
+        (void)close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "connect(%s:%lld) a echoue : %s", hbuf, (long long)port,
+                    strerror(errno));
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)fd);
+    return true;
+}
+
+/* tcp_accept(ecoute) -> descripteur de connexion (entier, bloquant). */
+static bool fn_tcp_accept(SpBuiltinCtx *x)
+{
+    int lfd;
+    int cfd;
+
+    if (!fd_arg(x, 0, &lfd)) {
+        return false;
+    }
+    cfd = accept(lfd, NULL, NULL);
+    if (cfd < 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "accept() a echoue : %s", strerror(errno));
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)cfd);
+    return true;
+}
+
+/* tcp_read(conn, max) -> chaîne (octets lus ; "" si EOF). */
+static bool fn_tcp_read(SpBuiltinCtx *x)
+{
+    int cfd;
+    int64_t max = 0;
+    char buf[SP_TCP_READ_MAX];
+    ssize_t n;
+    SpString *s = NULL;
+
+    if (!fd_arg(x, 0, &cfd)) {
+        return false;
+    }
+    if (!sp_value_as_int(x->args[1], &max) || max < 0 ||
+        (size_t)max > SP_TCP_READ_MAX) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tcp_read attend un max entre 0 et %zu",
+                    SP_TCP_READ_MAX);
+        return false;
+    }
+    n = read(cfd, buf, (size_t)max);
+    if (n < 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "read() a echoue : %s", strerror(errno));
+        return false;
+    }
+    if (!sp_string_from_bytes(x->arena, buf, (size_t)n, &s)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (lecture reseau)");
+        return false;
+    }
+    *x->out = sp_value_string(s);
+    return true;
+}
+
+/* tcp_write(conn, chaine) -> nombre d'octets écrits. */
+static bool fn_tcp_write(SpBuiltinCtx *x)
+{
+    int cfd;
+    SpString *s = NULL;
+    size_t off = 0;
+
+    if (!fd_arg(x, 0, &cfd)) {
+        return false;
+    }
+    if (!sp_value_as_string(x->args[1], &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tcp_write attend une chaine");
+        return false;
+    }
+    while (off < s->len) {
+        ssize_t n = write(cfd, s->bytes + off, s->len - off);
+
+        if (n <= 0) {
+            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                        "write() a echoue : %s", strerror(errno));
+            return false;
+        }
+        off += (size_t)n;
+    }
+    *x->out = sp_value_int((int64_t)off);
+    return true;
+}
+
+/* tcp_close(fd) -> nil. */
+static bool fn_tcp_close(SpBuiltinCtx *x)
+{
+    int fd;
+
+    if (!fd_arg(x, 0, &fd)) {
+        return false;
+    }
+    (void)close(fd);
+    *x->out = sp_value_nil();
+    return true;
+}
+
+/* actor_drain() -> nil : exécute maintenant tous les acteurs prêts
+ * (scheduler coopératif), ex. pour traiter les gestionnaires de
+ * connexion spawned depuis la boucle principale. Un crash d'acteur
+ * propage le diagnostic du premier crash. */
+static bool fn_actor_drain(SpBuiltinCtx *x)
+{
+    SpSchedStatus s;
+
+    if (x->actors == NULL) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "actor_drain hors feature Actor");
+        return false;
+    }
+    s = sp_scheduler_run(x->actors, sp_actor_step);
+    if (s == SP_SCHED_CRASH) {
+        if (!x->diag->has_error) {
+            *x->diag = x->actors->first_crash_diag;
+        }
+        return false;
+    }
+    if (s == SP_SCHED_LIMIT) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "acteur bloque ou tours max du scheduler atteints");
+        return false;
+    }
+    *x->out = sp_value_nil();
+    return true;
+}
+
 /* ---------------------------------------------------------------- */
 /* Builtins Actor (CP-20, docs/grammar.md §8)                        */
 /* ---------------------------------------------------------------- */
@@ -515,6 +819,20 @@ static const SpBuiltinInfo k_builtins[] = {
     { "p",     1, SP_RECV_NONE,   0, SIZE_MAX, fn_puts,  NULL },
     /* CP-25 : horloge monotone en ms — benchmark uniquement */
     { "clock_ms", 8, SP_RECV_NONE, 0, 0, fn_clock_ms, NULL },
+
+    /* CP-30 : to_s (conversion chaîne, ex. Content-Length) */
+    { "to_s", 4, SP_RECV_NONE, 1, 1, fn_to_s, NULL },
+
+    /* CP-30 : réseau réel (sockets TCP POSIX, docs/grammar.md §10) */
+    { "tcp_listen",  10, SP_RECV_NONE, 1, 1, fn_tcp_listen,  NULL },
+    { "tcp_connect", 11, SP_RECV_NONE, 2, 2, fn_tcp_connect, NULL },
+    { "tcp_accept",  10, SP_RECV_NONE, 1, 1, fn_tcp_accept,  NULL },
+    { "tcp_read",    8,  SP_RECV_NONE, 2, 2, fn_tcp_read,    NULL },
+    { "tcp_write",   9,  SP_RECV_NONE, 2, 2, fn_tcp_write,   NULL },
+    { "tcp_close",   9,  SP_RECV_NONE, 1, 1, fn_tcp_close,   NULL },
+    /* CP-30 : drain du scheduler depuis le script (serveur acteur par
+     * connexion) */
+    { "actor_drain", 11, SP_RECV_NONE, 0, 0, fn_actor_drain, NULL },
 
     /* Actor (CP-20, docs/grammar.md §8) */
     { "actor_spawn",   11, SP_RECV_NONE, 2, 2, fn_actor_spawn,   NULL },

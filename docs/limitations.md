@@ -162,3 +162,4 @@ utilisable dans ce document :
 - **LIM-038** (`Array#each { |x| ... }` spawne un acteur par élément, exécuté en vagues de `SP_ACTOR_MAX` avec drain du scheduler ; synchrone, ordre déterministe ; bloc `each` limité à 0/1/2 paramètres) : `docs/grammar.md` §9.3.
 - **LIM-039** (`clock_ms()` non déterministe : benchmark uniquement, jamais en fixture golden) : `docs/grammar.md` §9.4.
 - **LIM-040** (un bloc ne se deep-copy pas entre arènes — `SP_COPY_UNSUPPORTED` ; seul l'id de noeud, stable entre arènes, est transmis à un acteur-bloc) : `docs/grammar.md` §9.3, `src/value.c`.
+- **LIM-041** (réseau CP-30 : sockets TCP bloquants uniquement, un seul thread OS, accept séquentiel — chaque connexion est traitée par un acteur spawned via `actor_drain()` ; pas de TLS, pas d'UDP, pas de HTTP/2, pas de keep-alive ; `tcp_read` plafonné à 65 536 octets par appel, tampon de pile — aucun malloc hors arène) : `docs/grammar.md` §10.

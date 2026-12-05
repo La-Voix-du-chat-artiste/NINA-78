@@ -663,7 +663,14 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "actor_receive",
                                                /* CP-25 : blocs (DISCOVERY.md
                                                 * §16.2 point 7) */
-                                               "p", "clock_ms" };
+                                               "p", "clock_ms",
+                                               /* CP-30 : réseau réel +
+                                                * drain scheduler */
+                                               "tcp_listen", "tcp_connect",
+                                               "tcp_accept",
+                                               "tcp_read", "tcp_write",
+                                               "tcp_close", "to_s",
+                                               "actor_drain" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {

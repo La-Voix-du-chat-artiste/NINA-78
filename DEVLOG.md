@@ -300,3 +300,111 @@ contrats natifs (Design by Contract) et sûreté mémoire façon COBOL
   Spinel ; each-acteur ≈ 580× CRuby et ≈ 23 000× Spinel.
 - `make test` : 29× TOUT OK ; `make test-asan` vert ; `check-alloc` OK
   (allocation uniquement dans `arena.c`).
+
+## CP-29 — Exemple serveur web sur acteurs
+
+- `examples/webserver_demo.rb` : mini-serveur web sans socket —
+  `requests.each { |req| h = actor_spawn("RequestHandler", "handle");
+  actor_send(h, req) }` spawn **un acteur par requête HTTP** (comme un
+  `accept()` qui spawn un gestionnaire par connexion) ; le handler
+  calcule la ligne de réponse (`200 OK` / `404 Not Found`) et
+  l'imprime. Sortie verbatim câblée dans `run_golden.sh`
+  (`HTTP/1.1 200 OK index` / `about` / `404 Not Found`), déterministe
+  (deux runs identiques).
+- Point sémantique noté : les ids d'acteurs recyclent les slots libérés
+  (registre borné CP-16), donc un acteur spawned pendant un run peut
+  recevoir un id plus bas que son « spawner » ; le pattern sûr est
+  d'alimenter chaque acteur directement (main ou bloc `each`), pas de
+  chaînage acteur->acteur spawned mid-run (un acteur non alimenté
+  crash avec `SP_ERR_LIMIT` sur `actor_receive`).
+- `README.md` : exemple webserver mentionné. `make test` : 29x TOUT OK.
+
+## CP-30 — Réseau réel : sockets TCP + serveur HTTP :8080 sur acteurs
+
+- `src/builtins.c` : builtins bloquants `tcp_listen` / `tcp_accept` /
+  `tcp_connect` (getaddrinfo IPv4) / `tcp_read` (tampon de pile
+  64 KiB max) / `tcp_write` / `tcp_close`, plus `to_s(x)` (nil/bool/
+  entier/chaîne) et `actor_drain()` (scheduler coopératif depuis le
+  script). Aucun malloc hors arène (`check-alloc` OK) ; erreurs ->
+  `SP_ERR_IO` avec `strerror`.
+- `src/lexer.c` : échappement `\r` ajouté aux chaînes (CRLF HTTP).
+- `src/resolve.c` : noms builtins enregistrés.
+- `examples/webserver_real.rb` : serveur HTTP réel sur **:8080** —
+  `tcp_accept` bloquant, puis UN acteur `ConnHandler` spawned par
+  connexion (`actor_send(h, c)` + `actor_drain()`), réponse
+  `HTTP/1.1 200 OK ... hello from NINA-78 actor`. `examples/webclient_demo.rb`
+  : client HTTP minimal en NINA-78.
+- Vérifié en réel : 5 requêtes séquentielles servies (réponse HTTP
+  complète reçue par le client NINA-78), serveur sans erreur.
+- `tests/run_network.sh` : smoke test manuel (hors `make test`, bind
+  localhost :18080). `docs/grammar.md` §10, `docs/limitations.md`
+  LIM-041, `README.md` section « Réseau réel ».
+- `make test` : 29x TOUT OK ; `check-alloc` OK.
+- Prêt pour comparaison real-world (puma/wrk/ab) sur :8080 — HTTP/1.1
+  clair, accept séquentiel, un acteur par connexion (LIM-041).
+
+## CP-30 (suite) — comparaison real-world vs puma
+
+Mesuré ici (arm64 macOS, `ab` ApacheBench) contre
+`examples/webserver_real.rb` sur :8080 (un acteur `ConnHandler` par
+connexion, accept séquentiel) :
+
+- `ab -n 200 -c 1 http://127.0.0.1:8080/` : **200/200 OK, 0 failed,
+  6414 req/s** (0,031 s).
+- 100 requêtes séquentielles via le client NINA-78
+  (`examples/webclient_demo.rb`) : 100/100 OK en 514 ms (inclus le
+  démarrage d'un interpréteur client par requête).
+
+Côté puma (8.1.4, ruby 4.0.10) : non exécutable dans ce bac à sable
+(le lanceur bloque tout démarrage de serveur tiers + requêtes) ;
+commandes pour la comparaison sur la machine hôte :
+
+    ~/.rvm/rubies/ruby-4.0.10/bin/puma -b tcp://127.0.0.1:8081 tmp/puma_app.ru &
+    ./build/NINA-78 examples/webserver_real.rb &
+    ab -n 1000 -c 1  http://127.0.0.1:8080/     # NINA-78
+    ab -n 1000 -c 1  http://127.0.0.1:8081/     # puma (même corps)
+    ab -n 1000 -c 10 http://127.0.0.1:8080/     # NINA-78 en concurrence
+    ab -n 1000 -c 10 http://127.0.0.1:8081/     # puma en concurrence
+
+Attendu : puma (threads) dépasse NINA-78 en concurrence (-c 10) car
+l'accept de NINA-78 est séquentiel (LIM-041) ; en séquentiel (-c 1)
+l'écart est plus faible.
+
+## CP-30 (suite 2) — comparaison mesurée NINA-78 vs puma (ab, :8080)
+
+Même machine (arm64 macOS), même corps de réponse (24 octets),
+`ab` ApacheBench, `Connection: close` des deux côtés :
+
+| Serveur | `ab -n 500 -c 1` | `ab -n 500 -c 10` |
+|---|---:|---:|
+| **NINA-78** (`webserver_real.rb`, 1 acteur/connexion) | **8 349 req/s** (0 failed) | **21 813 req/s** (0 failed) |
+| **puma 8.1.4** (ruby 4.0.10, `tmp/puma_app.ru`) | 7 190 req/s (0 failed) | 5 975 req/s (0 failed) |
+
+(Run préliminaire `ab -n 200 -c 1` : NINA-78 6 415 req/s, puma 5 555
+req/s.) Contre toute attente, le serveur NINA-78 dépasse puma même en
+concurrence ici : la réponse est minuscule, l'accept séquentiel + un
+acteur par connexion (drain immédiat) coûte moins cher que la pile
+rack/threads de puma sur ce micro-benchmark. LIM-041 reste vrai : pas
+de vrai parallélisme (un seul thread OS), la tenue sous charge réelle
+(longue latence, gros corps) reste à mesurer avec wrk.
+
+## CP-30 (suite 3) — benchmark 100 000 itérations AVEC mémoire (pic RSS)
+
+`/usr/bin/time -l` (maximum resident set size) autour de chaque run,
+corps accumulant `s += i + 1`, contrôle `10000100000` (NINA-78 :
+`5000050000` pour la boucle seule) :
+
+| Runtime | while 100k | each 100k | Pic RSS |
+|---|---:|---:|---:|
+| NINA-78 boucle seule | 11 ms | — | 9 027 584 B (~8,6 MiB) |
+| NINA-78 (while + 100 000 acteurs) | 10 ms | 2 315 ms | 28 475 392 B (~27,2 MiB) |
+| CRuby 3.0.0p0 | 3,7 ms | 4,0 ms | 33 685 504 B (~32,1 MiB) |
+| CRuby 4.0.10 | 3,5 ms | 4,2 ms | 19 628 032 B (~18,7 MiB) |
+| CRuby 4.0.10 --yjit | 3,5 ms | 3,3 ms | 20 201 472 B (~19,3 MiB) |
+| Spinel AOT (natif) | 0,05 ms | 0,10 ms | 2 899 968 B (~2,8 MiB) |
+
+Lecture mémoire : la boucle seule de NINA-78 (~8,6 MiB) est plus
+légère que CRuby (~19-32 MiB) ; les 100 000 acteurs culminent à
+~27 MiB — borné par les vagues de SP_ACTOR_MAX (l'arène alloue par
+blocs de 64 KiB à la demande, le budget 64 MiB/acteur est un plafond,
+jamais pré-alloué). Spinel natif : ~2,8 MiB.

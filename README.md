@@ -355,9 +355,30 @@ actor_send(w, "hello")             # deep-copy dans la mailbox de w
 # dans l'acteur : msg = actor_receive()
 ```
 
-Voir `examples/actor_demo.rb` (chaîne de montage 3 acteurs) et
+Voir `examples/actor_demo.rb` (chaîne de montage 3 acteurs),
+`examples/webserver_demo.rb` (mini-serveur web : `Array#each` spawn un
+acteur `RequestHandler` par requête HTTP et lui poste la requête dans
+sa mailbox — un gestionnaire par connexion, sans socket) et
 `tests/actor/` (fixtures golden). Codes 19/20 : `SP_ERR_MAILBOX_FULL` /
 `SP_ERR_ACTOR_DEAD` (`docs/grammar.md` §6/§8).
+
+## Réseau réel (CP-30)
+
+Sockets TCP POSIX en builtins bloquants : `tcp_listen(port)`,
+`tcp_accept(l)`, `tcp_connect(host, port)`, `tcp_read(c, max)`,
+`tcp_write(c, s)`, `tcp_close(c)`, plus `to_s(x)` et `actor_drain()`.
+Serveur HTTP réel sur **:8080** avec un acteur par connexion :
+
+```sh
+./build/NINA-78 examples/webserver_real.rb &   # écoute :8080
+./build/NINA-78 examples/webclient_demo.rb      # GET / -> 200 OK
+kill %1
+```
+
+Réponse : `HTTP/1.1 200 OK ... hello from NINA-78 actor`. Smoke test
+manuel (hors `make test`) : `sh tests/run_network.sh`. Prêt pour une
+comparaison real-world (puma / wrk / ab) en HTTP/1.1 clair sur loopback
+— voir `docs/grammar.md` §10 et `docs/limitations.md` LIM-041.
 
 ## Feature Blocs vivants (CP-22…CP-28)
 
@@ -378,19 +399,29 @@ b = {|i| i + 1}
 p(b.call(41))              # 42 — appel local synchrone du bloc
 ```
 
-Benchmark wall-clock (`examples/bench_each.rb`, `clock_ms()`) —
-100 000 itérations, même corps accumulant, contrôle `10000100000` :
+Benchmark wall-clock + mémoire (`examples/bench_each.rb`,
+`clock_ms()`, pic RSS via `/usr/bin/time -l`) — 100 000 itérations,
+même corps accumulant, contrôle `10000100000` :
 
-| Runtime | `while` 100 000 | `each` 100 000 |
-|---|---:|---:|
-| NINA-78 (`-O2`) | ~13 ms | ~2 344 ms (100 000 acteurs spawned) |
-| CRuby 3.0.0p0 | ~3,6 ms | ~4,0 ms |
-| CRuby 4.0.10 (`--yjit` : 3,4 / 3,2 ms) | ~3,4 ms | ~4,0 ms |
-| Spinel AOT (natif `-O2`) | ~0,05 ms | ~0,10 ms |
+| Runtime | `while` 100 000 | `each` 100 000 | Pic RSS |
+|---|---:|---:|---:|
+| NINA-78, boucle seule | ~11 ms | — | ~8,6 MiB |
+| NINA-78 (`-O2`) | ~10 ms | ~2 315 ms (100 000 acteurs spawned) | ~27,2 MiB |
+| CRuby 3.0.0p0 | ~3,7 ms | ~4,0 ms | ~32,1 MiB |
+| CRuby 4.0.10 (`--yjit` : 3,5 / 3,3 ms) | ~3,5 ms | ~4,2 ms | ~18,7 MiB |
+| Spinel AOT (natif `-O2`) | ~0,05 ms | ~0,10 ms | ~2,8 MiB |
 
 Le `each` acteur-par-élément coûte ~23 µs/acteur (VM + arène privées,
 re-parse de la source, message deep-copié) : ≈ 580× le `each` en ligne
 de CRuby, ≈ 23 000× le `each` compilé Spinel — le prix mesuré de
-l'isolation, aucun AST/mémoire partagée (§15.3). Voir
-`examples/each_demo.rb`, `tests/blocks/` (fixtures golden),
-`docs/grammar.md` §9 et `DISCOVERY.md` §16.4.
+l'isolation, aucun AST/mémoire partagée (§15.3). Mémoire bornée par
+les vagues de `SP_ACTOR_MAX` (arène allouée par blocs de 64 KiB, le
+budget 64 MiB/acteur est un plafond). Voir `examples/each_demo.rb`,
+`tests/blocks/` (fixtures golden), `docs/grammar.md` §9 et
+`DISCOVERY.md` §16.4.
+
+**Comparaison HTTP réelle vs puma** (`ab`, :8080, même corps 24 octets,
+`Connection: close`) : NINA-78 (`webserver_real.rb`, 1 acteur par
+connexion) **8 349 req/s à -c 1, 21 813 req/s à -c 10, 0 échec** ;
+puma 8.1.4 (ruby 4.0.10) 7 190 req/s à -c 1, 5 975 req/s à -c 10.
+Détails : `DEVLOG.md` (CP-30 suite 2), `docs/grammar.md` §10.

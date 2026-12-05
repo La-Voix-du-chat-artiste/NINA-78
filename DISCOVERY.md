@@ -731,13 +731,14 @@ Le script imprime les deux durées en ms. Les mesures constatées au gel de la f
 `10000100000` ; `Process.clock_gettime(CLOCK_MONOTONIC)` côté CRuby,
 `clock_ms()` côté NINA-78) :
 
-| Runtime (100 000 itérations) | `while` | `each { |x| ... }` |
-|---|---:|---:|
-| NINA-78 (tree-walking, `-O2`) | ~13 ms | ~2 344 ms (**100 000 acteurs spawned**) |
-| CRuby 3.0.0p0 | ~3,6 ms | ~4,0 ms |
-| CRuby 4.0.10 | ~3,4 ms | ~4,0 ms |
-| CRuby 4.0.10 `--yjit` | ~3,4 ms | ~3,2 ms |
-| **Spinel AOT** (compilé en natif `-O2`) | **~0,05 ms** | **~0,10 ms** |
+| Runtime (100 000 itérations) | `while` | `each { |x| ... }` | Pic RSS (`/usr/bin/time -l`) |
+|---|---:|---:|---:|
+| NINA-78, boucle seule | ~11 ms | — | **~8,6 MiB** |
+| NINA-78 (tree-walking, `-O2`) | ~10 ms | ~2 315 ms (**100 000 acteurs spawned**) | ~27,2 MiB (vagues de `SP_ACTOR_MAX`, arène allouée par blocs de 64 KiB — le budget 64 MiB est un plafond, pas une pré-allocation) |
+| CRuby 3.0.0p0 | ~3,7 ms | ~4,0 ms | ~32,1 MiB |
+| CRuby 4.0.10 | ~3,5 ms | ~4,2 ms | ~18,7 MiB |
+| CRuby 4.0.10 `--yjit` | ~3,5 ms | ~3,3 ms | ~19,3 MiB |
+| **Spinel AOT** (compilé en natif `-O2`) | **~0,05 ms** | **~0,10 ms** | **~2,8 MiB** |
 
 Lecture : la boucle `while` de NINA-78 est ≈ 4× plus lente que CRuby
 4.0.10 (tree-walking vs VM à bytecode, écart attendu) et ≈ 260× plus

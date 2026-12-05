@@ -134,6 +134,29 @@ fi
     failures=$((failures + 1))
 }
 rm -f "$demo2_out" "$demo2_err"
+
+# CP-29 : démo serveur web sur acteurs — un RequestHandler spawned par
+# requête via Array#each, sortie verbatim.
+demo3_out=$(mktemp "${TMPDIR:-/tmp}/NINA-78-demo3.XXXXXX")
+demo3_err=$(mktemp "${TMPDIR:-/tmp}/NINA-78-demo3err.XXXXXX")
+"$B" examples/webserver_demo.rb >"$demo3_out" 2>"$demo3_err"
+demo3_status=$?
+[ "$demo3_status" -eq 0 ] || {
+    echo "ECHEC [exemple webserver_demo] : statut $demo3_status != 0"
+    failures=$((failures + 1))
+}
+if [ "$(cat "$demo3_out")" != "HTTP/1.1 200 OK index
+HTTP/1.1 200 OK about
+HTTP/1.1 404 Not Found" ]; then
+    echo "ECHEC [exemple webserver_demo] : stdout attendu :"
+    cat "$demo3_out"
+    failures=$((failures + 1))
+fi
+[ ! -s "$demo3_err" ] || {
+    echo "ECHEC [exemple webserver_demo] : stderr non vide : $(head -1 "$demo3_err")"
+    failures=$((failures + 1))
+}
+rm -f "$demo3_out" "$demo3_err"
 check "steps zero accepte"     0  "" ""              "$B --max-steps=0 tests/golden/core_silent.rb"
 check "contracts off accepte"  0  "" ""              "$B --contracts=off tests/golden/core_silent.rb"
 
