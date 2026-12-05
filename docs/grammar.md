@@ -442,3 +442,10 @@ NINA-78) — `sh tests/run_regal.sh` vérifie `/`, `/echo?x=1` et une 404.
 et supprime le `.gen.c`. L'exécutable appelle `sp_run_source()`
 (`src/embed.c`) — le même pipeline que le CLI, donc même comportement,
 mêmes diagnostics, mêmes codes de sortie.
+
+### 12.1 Contrats dans les exécutables compilés (CP-35)
+
+Un binaire produit par `NINA-78 compile` démarre avec
+`--contracts=off` (défaut) ; passer `--contracts=all` (ou
+`--contracts=off`) en argument de l'exécutable change le mode.
+L'interpréteur CLI garde `all` par défaut.

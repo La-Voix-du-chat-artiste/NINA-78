@@ -220,19 +220,30 @@ static int cmd_compile(const char *src_path, const char *out_path)
     }
     (void)fprintf(gen,
         "/* Genere par `NINA-78 compile %s` — ne pas editer. */\n"
+        "#include <string.h>\n"
         "#include \"embed.h\"\n"
         "static const char k_nina78_source[] =\n\"", src_path);
     if (write_c_string(gen, source) != 0 ||
         fprintf(gen,
                 "\";\n"
-                "int main(void)\n"
+                "int main(int argc, char **argv)\n"
                 "{\n"
                 "    SpVmOptions opts;\n"
-                "    opts.contracts = SP_CONTRACTS_ALL;\n"
+                "    int i;\n"
+                "    /* CP-35 : contrats OFF par defaut en compile ;\n"
+                "       --contracts=all les reactive. */\n"
+                "    opts.contracts = SP_CONTRACTS_OFF;\n"
                 "    opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;\n"
                 "    opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;\n"
                 "    opts.max_steps = SP_DEFAULT_MAX_STEPS;\n"
                 "    opts.dump_ast = false;\n"
+                "    for (i = 1; i < argc; i++) {\n"
+                "        if (strcmp(argv[i], \"--contracts=all\") == 0) {\n"
+                "            opts.contracts = SP_CONTRACTS_ALL;\n"
+                "        } else if (strcmp(argv[i], \"--contracts=off\") == 0) {\n"
+                "            opts.contracts = SP_CONTRACTS_OFF;\n"
+                "        }\n"
+                "    }\n"
                 "    return sp_run_source(k_nina78_source, \"%s\", &opts, false);\n"
                 "}\n", src_path) < 0) {
         usage_error("ecriture impossible", gen_path);

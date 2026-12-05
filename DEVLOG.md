@@ -480,3 +480,13 @@ marcheur** : boucle 100k **11 -> 8 ms**, 100k acteurs 2 911 -> 2 689 ms,
 RSS inchangé. Adopté dans `CFLAGS` par défaut (test-asan compatible).
 Reste un écart ~2x vs CRuby : taxe inhérente du tree-walking vs VM
 bytecode ; la voie rapide reste Spinel AOT (0,05 ms). Voir LIM-045.
+
+## CP-35 — compilé : contrats OFF par défaut, --contracts=all pour forcer
+
+- `NINA-78 compile` génère un main avec `SP_CONTRACTS_OFF` par défaut ;
+  l'exécutable accepte `--contracts=all` / `--contracts=off`.
+- Coût mesuré des contrats (ils ne s'activent que sur require/ensure/
+  invariant) : benchmark 100k acteurs 2 588 ms (all) vs 2 575 ms (off)
+  ~0,5 % ; REGAL ab : 2 608/3 608 req/s (all) vs 2 639/5 357 (off,
+  compilé) — écart dans le bruit, aucune contrat déclaré dans REGAL.
+  `tests/run_regal_bench_contracts.sh` ajouté.

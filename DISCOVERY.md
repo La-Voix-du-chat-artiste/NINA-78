@@ -791,3 +791,12 @@ d'arbre (sp_ast_get/sp_frame_get cross-TU appelés à chaque noeud).
 (2 689 ms pour 100k acteurs). L'écart résiduel (~2x vs CRuby 3.3) est la
 taxe du tree-walking vs une VM bytecode ; la voie rapide reste Spinel
 AOT (0,05 ms). Voir `DEVLOG.md` CP-34, `docs/limitations.md` LIM-045.
+
+## 21. Les contrats coûtent ~0 quand ils ne sont pas déclarés (CP-35)
+
+Découverte : `SP_CONTRACTS_ALL` ne coûte que sur les méthodes qui
+déclarent `require`/`ensure`/`invariant` — le benchmark 100k et REGAL
+(n'en déclarent pas) tournent à vitesse identique avec all/off
+(2 588 vs 2 575 ms ; 2 608 vs 2 639 req/s). D'où le défaut `off` dans
+les binaires compilés, avec `--contracts=all` pour les réactiver.
+Voir `DEVLOG.md` CP-35.
