@@ -490,3 +490,11 @@ bytecode ; la voie rapide reste Spinel AOT (0,05 ms). Voir LIM-045.
   ~0,5 % ; REGAL ab : 2 608/3 608 req/s (all) vs 2 639/5 357 (off,
   compilé) — écart dans le bruit, aucune contrat déclaré dans REGAL.
   `tests/run_regal_bench_contracts.sh` ajouté.
+
+## CP-36 — étude : bytecode / pseudo-natif au lieu de l'interpréteur embarqué
+
+- `docs/bytecode.md` : IR stack-machine (~40 opcodes) dérivé de l'AST,
+  mini-VM cible, chaîne `compile --bytecode` + `ninavm`, et les voies
+  natif (LLVM) / RISC-V / ARM par backend interchangeable.
+- Aucune modification de code : discovery seule. LIM-044/045 restent
+  valides en attendant l'implémentation.

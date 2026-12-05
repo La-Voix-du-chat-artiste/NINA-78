@@ -800,3 +800,14 @@ déclarent `require`/`ensure`/`invariant` — le benchmark 100k et REGAL
 (2 588 vs 2 575 ms ; 2 608 vs 2 639 req/s). D'où le défaut `off` dans
 les binaires compilés, avec `--contracts=all` pour les réactiver.
 Voir `DEVLOG.md` CP-35.
+
+## 22. Émettre du bytecode plutôt qu'embarquer l'interpréteur (CP-36)
+
+Découverte : l'AST (~30 kinds, sémantique pile) se prête à un
+**bytecode stack-machine** (~40 opcodes) + une mini-VM (~500 lignes)
+: `NINA-78 compile --bytecode app.rb -o app.nbc` + `ninavm`.
+Binaire réduit (~50-100 Ko), démarrage sans parse, perfs >= tree-walk.
+Le même IR sert de base à un vrai backend natif (LLVM, ou bytecode
+RISC-V/ARM pour embarqué — traduction mécanique pile -> registres).
+Solution simple recommandée : bytecode stack-machine d'abord, natif
+ensuite par simple changement de backend. Voir `docs/bytecode.md`.
