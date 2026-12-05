@@ -438,3 +438,32 @@ jamais pré-alloué). Spinel natif : ~2,8 MiB.
 - Vérifié : `make test` TOUT OK, `make test-asan` TOUT OK,
   `check-alloc` OK, `run_compile.sh` TOUT OK, `actor_demo.rb` compilé
   -> même sortie.
+
+## CP-33 — REGAL compilé vs puma + benchmark 100k complet (wall + RSS + taille)
+
+REGAL compilé (`NINA-78 compile` sur regal.rb + regal_app.rb ->
+build/regal_server, 148 048 B), ab sur :8080, même corps 32 octets,
+`Connection: close` (`tests/run_regal_bench.sh`) :
+
+| Serveur | ab -c 1 | ab -c 10 | Failed |
+|---|---:|---:|---:|
+| REGAL compilé (NINA-78) | 2 468 req/s | 3 484 req/s | 0 |
+| puma 8.1.4 (`tests/run_puma_bench.sh`) | 2 150 req/s | 3 565 req/s | 0 |
+
+Benchmark 100 000 itérations, wall clock interne + pic RSS
+(`/usr/bin/time -l`) + taille binaire (`tmp/run_bench.sh`) :
+
+| Runtime | while 100k | each/acteurs 100k | Pic RSS | Taille |
+|---|---:|---:|---:|---:|
+| NINA-78 boucle seule | 11 ms | — | 9 027 584 B (~8,6 MiB) | — |
+| NINA-78 100 000 acteurs | 11 ms | 2 911 ms | 38 666 240 B (~36,9 MiB) | — |
+| NINA-78 compilé 100k acteurs | 11 ms | 2 838 ms | 38 666 240 B (~36,9 MiB) | 148 048 B |
+| CRuby 3.0.0p0 | 3,6 ms | 4,0 ms | 33 587 200 B (~32,0 MiB) | — |
+| CRuby 3.3.14 | 3,8 ms | 3,1 ms | 17 137 664 B (~16,3 MiB) | — |
+| CRuby 3.3.14 --yjit | 4,0 ms | 2,6 ms | 17 711 104 B (~16,9 MiB) | — |
+| Spinel AOT (natif) | 0,05 ms | 0,10 ms | 2 899 968 B (~2,8 MiB) | 285 152 B |
+
+Interprété vs compilé : mêmes perfs, même RSS (le binaire embarque juste
+la source, 148 Ko). Note : CRuby 4.0.10 absent de cette machine au
+moment du run — remplacements : 3.0.0 (/usr/local/bin) et 3.3.14
+(/opt/homebrew/bin).

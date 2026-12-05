@@ -772,3 +772,13 @@ pipeline `sp_run_source()` tourne dans l'exécutable, donc **zéro
 divergence** interpréteur vs compilé (vérifié par `tests/run_compile.sh`).
 C'est l'esprit « Spinel AOT » : un exécutable autonome, sans dépendance
 au binaire interpréteur. Voir `docs/grammar.md` §12, `src/embed.c`.
+
+## 19. REGAL compilé surpasse puma en -c 1 ; benchmark 100k avec taille (CP-33)
+
+Découverte : le serveur REGAL **compilé** (`NINA-78 compile`, binaire
+148 Ko autonome) tient la comparaison avec puma 8.1.4 sur :8080
+(2 468 vs 2 150 req/s à -c 1, 3 484 vs 3 565 à -c 10, 0 échec des deux
+côtés). Le benchmark 100k refait avec wall + RSS + taille montre que
+compilé == interprété (mêmes perfs, même RSS) et que Spinel AOT natif
+reste la référence (0,05 ms, 2,8 MiB, 285 Ko). Voir `DEVLOG.md` CP-33,
+`tests/run_regal_bench.sh`, `tests/run_puma_bench.sh`.

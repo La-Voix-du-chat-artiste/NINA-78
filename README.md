@@ -452,3 +452,14 @@ pipeline `sp_run_source()` que l'interpréteur — sortie identique :
 ./build/actor_exec        # même sortie que ./build/NINA-78 examples/actor_demo.rb
 sh tests/run_compile.sh   # vérifie l'égalité des sorties
 ```
+
+## CP-33 — REGAL compilé vs puma + benchmark 100k (wall + RSS + taille)
+
+`sh tests/run_regal_bench.sh` (REGAL compilé sur :8080) vs
+`sh tests/run_puma_bench.sh` (puma 8.1.4), ab, 0 failed des deux côtés :
+REGAL compilé **2 468 req/s (-c1) / 3 484 (-c10)** ; puma 2 150 / 3 565.
+Benchmark 100k complet (wall + pic RSS + taille, `tmp/run_bench.sh`) :
+NINA-78 boucle 11 ms / 8,6 MiB ; 100k acteurs 2 911 ms / 36,9 MiB ;
+compilé identique (148 Ko) ; CRuby 3.0.0 3,6 ms / 32,0 MiB ; CRuby
+3.3.14 3,8 ms / 16,3 MiB (yjit 2,6 ms each) ; Spinel AOT 0,05 ms /
+2,8 MiB / 285 Ko. Détails : `DEVLOG.md` CP-33.
