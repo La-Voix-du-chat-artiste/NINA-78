@@ -485,3 +485,9 @@ Nouveau builtin `read_file(path)`. `sh tests/gen_www.sh` génère ./www
 (100 Ko + 16×500 Ko) ; REGAL bytecode les sert : page HTML 7 721 req/s
 vs puma 4 800 req/s (ab -c 10). `sh tests/run_big_bench.sh` vs
 `sh tests/run_puma_big_bench.sh`.
+
+### CP-47 — benchmark 100k en bytecode (wall + RSS + taille)
+
+Bytecode (`run .nbc`) : boucle 100k **5 ms**, 100k acteurs **72 ms**,
+RSS **20,4 MiB**, .nbc **1,6 Ko** — vs interprété 8-10 ms / 2 302 ms /
+34,5 MiB. Soit ~32x plus rapide et ~40 % moins de mémoire.

@@ -562,3 +562,17 @@ Le bytecode bat le binaire C embarqué (~1,8x) et puma (~1,3x à -c1,
   réduit l'écart.
 - Note parser : un commentaire en première ligne d'un bloc `while`
   casse le parse (SP_ERR_SYNTAX) — commenter au-dessus de la boucle.
+
+## CP-47 — benchmark 100k en bytecode : wall + RSS + taille
+
+`/usr/bin/time -l`, boucle while 100k + 100k acteurs (`each`) :
+
+| Mode | while 100k | 100k acteurs | Pic RSS | Taille |
+|---|---:|---:|---:|---:|
+| NINA-78 interprété (AST) | 8-10 ms | 2 302 ms | 36 175 872 B (~34,5 MiB) | — |
+| NINA-78 bytecode (`run .nbc`) | 5 ms | 72 ms | 21 397 504 B (~20,4 MiB) | 1 654 B (.nbc) |
+| NINA-78 `--bytecode` (en mémoire) | 5 ms | 70 ms | 19 251 200 B (~18,4 MiB) | — |
+
+Le bytecode est ~32x plus rapide et ~40 % moins gourmand en mémoire que
+l'AST sur 100k acteurs (les acteurs re-parsaient la source chacun en
+mode AST ; en bytecode ils exécutent le code partagé).
