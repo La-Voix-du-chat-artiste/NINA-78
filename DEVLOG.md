@@ -534,3 +534,17 @@ ab sur :8080, même corps, 0 échec des deux côtés (`tests/run_regal_bc_bench.
 
 Le bytecode bat le binaire C embarqué (~1,8x) et puma (~1,3x à -c1,
 ~3,9x à -c10) sur ce run.
+
+## CP-45 — gros payloads depuis ./www : read_file + REGAL bytecode vs puma
+
+- Nouveau builtin `read_file(path)` (contenu brut en arène).
+- `tests/gen_www.sh` génère ./www (index.html 100 Ko + img0..15 500 Ko,
+  base64 -> ~133 Ko / ~666 Ko servis). REGAL lit les fichiers à chaque
+  requête via read_file ; puma via File.binread.
+- ab -c 10 sur :8080, 0 échec : page HTML ~133 Ko — REGAL bytecode
+  7 721 req/s (1 006 Mo/s) vs puma 4 800 req/s (625 Mo/s) ; image ~666 Ko
+  — REGAL 2 788-3 190 req/s vs puma 3 229-4 529 req/s (puma légèrement
+  devant en débit brut image, REGAL devant sur la page HTML).
+- Fix robustesse : requête vide (EOF) -> 400 au lieu de crash acteur.
+- Scripts : tests/run_big_bench.sh, tests/run_puma_big_bench.sh,
+  tests/check_big.sh.

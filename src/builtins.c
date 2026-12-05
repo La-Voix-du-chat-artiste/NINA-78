@@ -327,6 +327,79 @@ static bool fn_clock_ms(SpBuiltinCtx *x)
     return true;
 }
 
+/* CP-45 : read_file(path) -> chaîne (contenu brut du fichier, lu en
+ * mémoire dans l'arène ; "" si vide). Sert à servir des fichiers
+ * statiques (./www) depuis un serveur REGAL. */
+static bool fn_read_file(SpBuiltinCtx *x)
+{
+    SpString *path = NULL;
+    FILE *f;
+    char *buf;
+    size_t len = 0, cap = 65536;
+    SpString *out = NULL;
+
+    if (!sp_value_as_string(x->args[0], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "read_file attend une chaine (chemin)");
+        return false;
+    }
+    {
+        char pbuf[4096];
+
+        if (path->len >= sizeof(pbuf)) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "chemin trop long (read_file)");
+            return false;
+        }
+        memcpy(pbuf, path->bytes, path->len);
+        pbuf[path->len] = '\0';
+        f = fopen(pbuf, "rb");
+    }
+    if (f == NULL) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "read_file: fichier introuvable");
+        return false;
+    }
+    buf = sp_arena_alloc(x->arena, cap);
+    if (buf == NULL) {
+        (void)fclose(f);
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (read_file)");
+        return false;
+    }
+    for (;;) {
+        size_t n;
+
+        if (len + 1 >= cap) {
+            char *nb;
+
+            cap *= 2;
+            nb = sp_arena_alloc(x->arena, cap);
+            if (nb == NULL) {
+                (void)fclose(f);
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (read_file)");
+                return false;
+            }
+            memcpy(nb, buf, len);
+            buf = nb;
+        }
+        n = fread(buf + len, 1, cap - len - 1, f);
+        len += n;
+        if (n == 0) {
+            break;
+        }
+    }
+    (void)fclose(f);
+    if (!sp_string_from_bytes(x->arena, buf, len, &out)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (read_file)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
 /* ---------------------------------------------------------------- */
 /* Array#each acteur-par-élément (CP-26, DISCOVERY.md §16.2 point 5) */
 /* ---------------------------------------------------------------- */
@@ -904,6 +977,8 @@ static const SpBuiltinInfo k_builtins[] = {
     { "p",     1, SP_RECV_NONE,   0, SIZE_MAX, fn_puts,  NULL },
     /* CP-25 : horloge monotone en ms — benchmark uniquement */
     { "clock_ms", 8, SP_RECV_NONE, 0, 0, fn_clock_ms, NULL },
+    /* CP-45 : read_file(path) -> contenu brut (fichiers statiques www) */
+    { "read_file", 9, SP_RECV_NONE, 1, 1, fn_read_file, NULL },
 
     /* CP-30 : to_s (conversion chaîne, ex. Content-Length) */
     { "to_s", 4, SP_RECV_NONE, 1, 1, fn_to_s, NULL },

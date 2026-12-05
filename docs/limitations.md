@@ -170,3 +170,4 @@ utilisable dans ce document :
 - **LIM-046** (CP-35 : les binaires `NINA-78 compile` démarrent avec les contrats off — passer `--contracts=all` pour les réactiver ; coût mesuré ~0 quand aucun contrat n'est déclaré) : `docs/grammar.md` §12.1, `DEVLOG.md` CP-35.
 - **LIM-047** (CP-37…41 : en mode bytecode (`--bytecode`, `.nbc`), les opcodes acteurs (`actor_*`, `Array#each` avec bloc) et les clauses de contrat lèvent `SP_ERR_UNSUPPORTED` — la VM bytecode ne réimplémente pas le scheduler acteurs ni le DbC) : `docs/bytecode.md`, `BYTECODE_CODING_PLAN.md`.
 - **LIM-047 (réduit, CP-43)** : en mode bytecode, seuls les contrats DbC (require/ensure/invariant) restent hors périmètre -> SP_ERR_UNSUPPORTED ; acteurs et blocs sont supportés (suite actor/blocks rejouée en bytecode).
+- **LIM-048** (CP-45 : `read_file` lit le fichier entier en mémoire arène à chaque appel — pas de streaming ; requête HTTP vide -> 400) : `docs/grammar.md` §10, `DEVLOG.md` CP-45.

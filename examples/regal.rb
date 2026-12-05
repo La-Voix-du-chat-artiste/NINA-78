@@ -73,6 +73,11 @@ class RegalApp
   def handle
     fd = actor_receive()
     raw = tcp_read(fd, 65536)
+    if raw.length == 0
+      tcp_write(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+      tcp_close(fd)
+      return nil
+    end
     req = self.parse_request(raw, fd)
     triple = self.call(req)
     self.write_response(fd, triple[0], triple[1], triple[2])

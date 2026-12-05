@@ -478,3 +478,10 @@ bytecode vs 8 ms interprété. Acteurs/contrats non supportés en bytecode
 REGAL bytecode (.nbc) **11 586 req/s (-c1) / 27 368 (-c10)**, 0 échec ;
 REGAL compilé C 6 546 / 10 025 ; puma 8.1.4 8 665 / 6 977.
 `sh tests/run_regal_bc_bench.sh`.
+
+### CP-45 — gros payloads depuis ./www (read_file)
+
+Nouveau builtin `read_file(path)`. `sh tests/gen_www.sh` génère ./www
+(100 Ko + 16×500 Ko) ; REGAL bytecode les sert : page HTML 7 721 req/s
+vs puma 4 800 req/s (ab -c 10). `sh tests/run_big_bench.sh` vs
+`sh tests/run_puma_big_bench.sh`.
