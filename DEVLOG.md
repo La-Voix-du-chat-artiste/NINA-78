@@ -467,3 +467,16 @@ Interprété vs compilé : mêmes perfs, même RSS (le binaire embarque juste
 la source, 148 Ko). Note : CRuby 4.0.10 absent de cette machine au
 moment du run — remplacements : 3.0.0 (/usr/local/bin) et 3.3.14
 (/opt/homebrew/bin).
+
+## CP-34 — optimisation : LTO sur le marcheur d'AST (boucle 100k 11 -> 8 ms)
+
+Diagnostic : la boucle `while` 100k coûtait 11 ms contre 3,8 ms pour
+CRuby 3.3.14. Micro-benchmarks (1 instruction = 7 ms, 2 = 11 ms) :
+~65 ns/itération, soit ~6 ns/noeud d'AST — le coût est le dispatch de
+l'arbre (node_at + step + enter + switch + sp_ast_get/sp_frame_get
+cross-TU), pas les gardes. `-O3`, `-fomit-frame-pointer`, `-fno-stack-
+protector` : aucun gain. **`-flto` inline les appels cross-TU du
+marcheur** : boucle 100k **11 -> 8 ms**, 100k acteurs 2 911 -> 2 689 ms,
+RSS inchangé. Adopté dans `CFLAGS` par défaut (test-asan compatible).
+Reste un écart ~2x vs CRuby : taxe inhérente du tree-walking vs VM
+bytecode ; la voie rapide reste Spinel AOT (0,05 ms). Voir LIM-045.

@@ -782,3 +782,12 @@ côtés). Le benchmark 100k refait avec wall + RSS + taille montre que
 compilé == interprété (mêmes perfs, même RSS) et que Spinel AOT natif
 reste la référence (0,05 ms, 2,8 MiB, 285 Ko). Voir `DEVLOG.md` CP-33,
 `tests/run_regal_bench.sh`, `tests/run_puma_bench.sh`.
+
+## 20. Pourquoi la boucle 100k de NINA-78 fait 8-11 ms contre 3,8 ms en CRuby (CP-34)
+
+Découverte : ~6 ns/noeud d'AST — le coût est le dispatch du marcheur
+d'arbre (sp_ast_get/sp_frame_get cross-TU appelés à chaque noeud).
+`-flto` les inline et fait passer la boucle 100k de 11 ms à 8 ms
+(2 689 ms pour 100k acteurs). L'écart résiduel (~2x vs CRuby 3.3) est la
+taxe du tree-walking vs une VM bytecode ; la voie rapide reste Spinel
+AOT (0,05 ms). Voir `DEVLOG.md` CP-34, `docs/limitations.md` LIM-045.

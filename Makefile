@@ -4,7 +4,9 @@
 
 CC        ?= cc
 CSTD      ?= -std=c17
-CFLAGS    ?= -O2 -g
+CFLAGS    ?= -O2 -g -flto   # CP-34 : LTO inline les appels cross-TU
+                            # du marcheur d'AST (sp_ast_get, sp_frame_get) :
+                            # boucle 100k 11 ms -> 8 ms
 WARN      := -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror \
              -Wstrict-prototypes -Wmissing-prototypes
 SANFLAGS  := -fsanitize=address,undefined -fno-omit-frame-pointer
