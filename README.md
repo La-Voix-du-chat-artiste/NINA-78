@@ -1,19 +1,80 @@
-# NINA-78
+# NINA-78 — Ruby-subset, actor-first, compiled to a 1.6 KB bytecode
 
-Interpréteur minimal d'un sous-ensemble de Ruby, écrit en C17, avec **Design by Contract** natif (`require`, `ensure`, `invariant`, `result`, `old(...)`) et des règles de sûreté mémoire inspirées de COBOL (arène monotone, arithmétique contrôlée, limites explicites).
+> **A tiny Ruby-like language in C17 where every connection is an actor,
+> every method carries contracts, and your `.rb` ships as a 1.6 KB
+> bytecode file that beats puma on HTML pages.**
 
-**État :** MVP gelé (CP-00 à CP-14 livrés) — interpréteur complet du sous-ensemble, contrats natifs exécutés, durcissement/fuzz/sanitizers en place, audit final effectué.
+NINA-78 is a tree-walking interpreter **and** a stack-bytecode compiler
+for a small, strict subset of Ruby — designed like a mainframe: GCOS 8
+mailbox actors instead of threads, Design by Contract in every method,
+and a monotone arena instead of a garbage collector.
+
+## Why NINA-78?
+
+| Strength | What it means for you |
+|---|---|
+| **Actor-first concurrency** | `actor_spawn` / `actor_send` / `actor_receive` — isolated actors with private mailboxes, deep-copied messages, deterministic cooperative scheduler. No shared memory, no data races, ever. |
+| **Design by Contract, native** | `require` / `ensure` / `invariant` / `old(...)` / `result` are executed, not comments. A failed precondition never runs the body. |
+| **Memory safety by construction** | Monotone arena (zero free, zero use-after-free), checked int64 arithmetic, explicit limits everywhere. `check-alloc` proves allocation happens only in `arena.c`. |
+| **Real bytecode compiler** | `NINA-78 compile --bytecode app.rb -o app.nbc` → `NINA-78 run app.nbc`. 100k loop: **5 ms**, 100k actors: **72 ms / 20 MiB** — ~32× faster than the AST interpreter, artifact 1.6 KB. |
+| **A web framework that holds its own** | REGAL (Rack-like, `call(env) -> [status, headers, body]`) served from bytecode: **7.7k req/s on a 133 KB HTML page vs puma's 4.8k** (ab -c 10, 0 failed). |
+| **Zero dependencies** | `cc` + `make` + `ar`. No gems, no runtime, no external libs. ASan/UBSan/LSan clean, libFuzzer harnesses included. |
+
+## 60-second quickstart
+
+```sh
+make                # build/NINA-78
+./build/NINA-78 examples/actor_demo.rb        # pizza+sauce+baked, via actors
+sh tests/run_regal.sh                          # web server on :8080, curl it
+./build/NINA-78 compile --bytecode examples/regal_app.rb -o /tmp/app.nbc
+./build/NINA-78 run /tmp/app.nbc               # same app, 1.6 KB bytecode
+```
+
+```ruby
+class Account
+  invariant balance_not_negative: @balance >= 0
+  def withdraw(amount)
+    require sufficient_funds: amount > 0 && amount <= @balance
+    @balance = @balance - amount
+  end
+end
+```
+
+## Design rationale (in one breath)
+
+Threads and shared memory are where bugs live, so NINA-78 takes the
+mainframe route instead: **GCOS 8-style mailboxes** (each actor owns a
+private queue, messages are deep-copied between arenas — nothing is
+shared), hardware-ring discipline in software (arena + checked
+arithmetic + hard limits), and **Eiffel SCOOP** expressed as
+`actor_spawn("Class", "method")`. The web layer (REGAL) maps Rack's
+`call(env)` contract onto actors: one actor per TCP connection. The
+compiler emits a flat stack bytecode interpreted by a small dedicated
+VM — the same IR is the on-ramp to a future native (LLVM / RISC-V)
+backend (`docs/bytecode.md`).
+
+## Progress at a glance
+
+- CP-00…14: frozen MVP — lexer/parser/resolver/eval, contracts, fuzz + sanitizers.
+- CP-15…21: pure actor model (mailbox, registry, deep-copy, scheduler).
+- CP-22…28: living blocks `{|i| p(i)}`, `Array#each` spawning one actor per element.
+- CP-30…33: real TCP, REGAL web framework, compiled server vs puma.
+- CP-37…47: stack bytecode + `.nbc`, actors in bytecode, big-payload benchmarks.
+- Honest caveats are documented, not hidden: `docs/limitations.md` (LIM-001…049).
 
 ## Documentation
 
 - `docs/grammar.md` — grammaire gelée, diagnostics, codes de sortie.
 - `docs/contracts.md` — sémantique des contrats.
 - `docs/limitations.md` — divergences Ruby volontaires et limites du MVP (LIM-001…029).
-- `CODING_PLAN.md` — plan d'implémentation par tickets (CP-00…CP-14).
-- `DISCOVERY.md` — architecture et choix de conception (checklist « done » §13 cochée).
-- `issues.md` — décisions tranchées, limitations acceptées, risques résiduels.
-- `enhancement.md` — registre des améliorations (E-001…E-033, revues par ticket).
-- `DEVLOG.md` — journal de développement CP-00 → CP-14.
+- `docs/grammar.md` — grammaire gelée, diagnostics, codes de sortie.
+- `docs/contracts.md` — sémantique des contrats.
+- `docs/limitations.md` — divergences et limites volontaires (LIM-001…049).
+- `docs/bytecode.md` / `docs/regal_spec.md` — bytecode et framework web.
+- `DISCOVERY.md` — architecture et choix de conception.
+- `BYTECODE_CODING_PLAN.md` — plan du compilateur bytecode.
+- `issues.md` / `docs/enhancement.md` — décisions, risques, améliorations (E-049…).
+- `DEVLOG.md` — journal de développement CP-00 → CP-47.
 
 ## Build
 
