@@ -12,6 +12,8 @@
 #include "actor.h"
 #include "builtins.h"
 #include "checked.h"
+#include "decimal.h"
+#include "hash.h"
 #include "config.h"
 #include "contract.h"
 #include "env.h"
@@ -203,6 +205,76 @@ static bool apply_arith(SpEval *ev, const SpAstNode *n, uint32_t op,
         return false;
     }
     *out = sp_value_int(r);
+    return true;
+}
+
+/* CP-48 — arithmétique décimale fixe (COBOL) : opérandes promus en
+ * mantissa à l'échelle SP_DEC_SCALE. */
+static bool apply_arith_dec(SpEval *ev, const SpAstNode *n, uint32_t op,
+                            SpValue lhs, SpValue rhs, SpValue *out)
+{
+    int64_t a, b, r = 0;
+    SpDecStatus st;
+
+    if (lhs.tag == SP_VAL_DECIMAL) {
+        a = lhs.as.decimal;
+    } else if (lhs.tag == SP_VAL_INT) {
+        if (sp_dec_from_int(lhs.as.integer, &a) != SP_DEC_OK) {
+            fail_node(ev, SP_ERR_INTEGER_OVERFLOW, n,
+                      "debordement arithmetique (promotion decimal)");
+            return false;
+        }
+    } else {
+        fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                  "operande non numerique pour un decimal (MVP)");
+        return false;
+    }
+    if (rhs.tag == SP_VAL_DECIMAL) {
+        b = rhs.as.decimal;
+    } else if (rhs.tag == SP_VAL_INT) {
+        if (sp_dec_from_int(rhs.as.integer, &b) != SP_DEC_OK) {
+            fail_node(ev, SP_ERR_INTEGER_OVERFLOW, n,
+                      "debordement arithmetique (promotion decimal)");
+            return false;
+        }
+    } else {
+        fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                  "operande non numerique pour un decimal (MVP)");
+        return false;
+    }
+    switch (op) {
+    case SP_TOK_PLUS:
+    case SP_TOK_PLUS_ASSIGN:
+        st = sp_dec_add(a, b, &r);
+        break;
+    case SP_TOK_MINUS:
+    case SP_TOK_MINUS_ASSIGN:
+        st = sp_dec_sub(a, b, &r);
+        break;
+    case SP_TOK_STAR:
+        st = sp_dec_mul(a, b, &r);
+        break;
+    case SP_TOK_SLASH:
+        st = sp_dec_div(a, b, &r);
+        break;
+    case SP_TOK_PERCENT:
+        st = sp_dec_mod(a, b, &r);
+        break;
+    default:
+        fail_node(ev, SP_ERR_INTERNAL, n, "operateur arithmetique inconnu");
+        return false;
+    }
+    if (st == SP_DEC_DIV_ZERO) {
+        fail_node(ev, SP_ERR_DIVIDE_BY_ZERO, n,
+                  "division ou modulo par zero");
+        return false;
+    }
+    if (st != SP_DEC_OK) {
+        fail_node(ev, SP_ERR_INTEGER_OVERFLOW, n,
+                  "debordement arithmetique (decimal)");
+        return false;
+    }
+    *out = sp_value_decimal(r);
     return true;
 }
 
@@ -414,6 +486,24 @@ static bool eval_index_read(SpEval *ev, const SpAstNode *n,
         }
         return true;
     }
+    /* CP-49 : h["cle"] -> valeur ou nil si absente */
+    {
+        SpHash *h;
+
+        if (sp_value_as_hash(recv, &h)) {
+            SpString *ks;
+
+            if (!sp_value_as_string(idx, &ks)) {
+                fail_node(ev, SP_ERR_TYPE, n,
+                          "cle de hash : String attendue (MVP)");
+                return false;
+            }
+            if (!sp_hash_get(h, ks, out)) {
+                *out = sp_value_nil();
+            }
+            return true;
+        }
+    }
     if (recv.tag == SP_VAL_STRING) {
         fail_node(ev, SP_ERR_UNSUPPORTED, n,
                   "String#[] non supporte (MVP)");
@@ -431,13 +521,33 @@ static bool eval_index_write(SpEval *ev, const SpAstNode *n,
     SpArray *arr;
     int64_t i;
 
+    /* CP-49 : h["cle"] = v -> insertion ou écrasement */
+    {
+        SpHash *h;
+
+        if (sp_value_as_hash(recv, &h)) {
+            SpString *ks;
+
+            if (!sp_value_as_string(idx, &ks)) {
+                fail_node(ev, SP_ERR_TYPE, n,
+                          "cle de hash : String attendue (MVP)");
+                return false;
+            }
+            if (!sp_hash_set(ev->arena, h, ks, v)) {
+                fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                          "budget d'arene epuise (hash)");
+                return false;
+            }
+            return true;
+        }
+    }
     if (!sp_value_as_array(recv, &arr)) {
         if (recv.tag == SP_VAL_STRING) {
             fail_node(ev, SP_ERR_UNSUPPORTED, n,
                       "String#[]= non supporte (MVP)");
         } else {
             fail_node(ev, SP_ERR_TYPE, n,
-                      "tableau attendu pour l'affectation indexee");
+                      "tableau ou hash attendu pour l'affectation indexee");
         }
         return false;
     }
@@ -460,6 +570,47 @@ static bool eval_index_write(SpEval *ev, const SpAstNode *n,
             return false;
         }
     }
+    return true;
+}
+
+/* CP-49 — littéral hash : paires évaluées dans l'ordre source, clés
+ * String exigées. */
+static bool eval_hash_lit(SpEval *ev, const SpAstNode *n, SpValue *out)
+{
+    SpHash *h = sp_hash_new(ev->arena);
+    SpNodeId c;
+
+    if (h == NULL) {
+        fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                  "budget d'arene epuise (hash)");
+        return false;
+    }
+    for (c = n->first_child; c != SP_NODE_INVALID; c = next_sib(ev, c)) {
+        SpNodeId k = c;
+        SpNodeId v = next_sib(ev, c);
+        SpValue kv = sp_value_nil(), vv = sp_value_nil();
+        SpString *ks;
+
+        if (v == SP_NODE_INVALID) {
+            fail_node(ev, SP_ERR_INTERNAL, n, "paire de hash incomplete");
+            return false;
+        }
+        if (!eval_expr(ev, k, &kv) || !eval_expr(ev, v, &vv)) {
+            return false;
+        }
+        if (!sp_value_as_string(kv, &ks)) {
+            fail_node(ev, SP_ERR_TYPE, n,
+                      "cle de hash : String attendue (MVP)");
+            return false;
+        }
+        if (!sp_hash_set(ev->arena, h, ks, vv)) {
+            fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                      "budget d'arene epuise (hash)");
+            return false;
+        }
+        c = v; /* saute la valeur */
+    }
+    *out = sp_value_hash(h);
     return true;
 }
 
@@ -1034,7 +1185,8 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
         if (n->block != SP_NODE_INVALID) {
             /* CP-26 : un bloc attaché n'est consommé que par
              * Array#each (acteur-par-élément). */
-            bool is_each = recv_val.tag == SP_VAL_ARRAY &&
+            bool is_each = (recv_val.tag == SP_VAL_ARRAY ||
+                            recv_val.tag == SP_VAL_HASH) &&
                            n->text_len == 4 &&
                            memcmp(n->text, "each", 4) == 0;
 
@@ -1054,7 +1206,8 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
             return dispatch_object(ev, n, obj, sym, args, argc, out);
         }
         if (sp_value_as_array(recv_val, &arr) ||
-            sp_value_as_string(recv_val, &str)) {
+            sp_value_as_string(recv_val, &str) ||
+            recv_val.tag == SP_VAL_HASH) {
             /* méthodes natives String/Array (CP-10) : table unique,
              * arité vérifiée avant tout appel de fn */
             SpValue *args = NULL;
@@ -1216,33 +1369,59 @@ static bool eval_binary(SpEval *ev, const SpAstNode *n, SpValue *out)
     case SP_TOK_LT:
     case SP_TOK_LE:
     case SP_TOK_GT:
-    case SP_TOK_GE:
-        /* comparaison d'ordre : entiers seulement ; String et autres
-         * types référentiels -> SP_ERR_UNSUPPORTED (divergence MVP
+    case SP_TOK_GE: {
+        /* CP-48 : comparaison d'ordre étendue aux décimaux (mantissa
+         * à échelle fixe, int promu). String et autres types
+         * référentiels -> SP_ERR_UNSUPPORTED (divergence MVP
          * documentée, CP-10 point 7) */
-        if (lhs.tag != SP_VAL_INT || rhs.tag != SP_VAL_INT) {
-            fail_node(ev, SP_ERR_UNSUPPORTED, n,
-                      "comparaison d'ordre supportee pour les entiers "
-                      "uniquement (MVP)");
-            return false;
+        int cmp;
+
+        if (lhs.tag == SP_VAL_DECIMAL || rhs.tag == SP_VAL_DECIMAL) {
+            __int128 lm, rm;
+
+            if (lhs.tag == SP_VAL_DECIMAL) {
+                lm = (__int128)lhs.as.decimal;
+            } else if (lhs.tag == SP_VAL_INT) {
+                lm = (__int128)lhs.as.integer * SP_DEC_SCALE;
+            } else {
+                goto unsupported_cmp;
+            }
+            if (rhs.tag == SP_VAL_DECIMAL) {
+                rm = (__int128)rhs.as.decimal;
+            } else if (rhs.tag == SP_VAL_INT) {
+                rm = (__int128)rhs.as.integer * SP_DEC_SCALE;
+            } else {
+                goto unsupported_cmp;
+            }
+            cmp = lm < rm ? -1 : (lm > rm ? 1 : 0);
+        } else if (lhs.tag == SP_VAL_INT && rhs.tag == SP_VAL_INT) {
+            a = lhs.as.integer;
+            b = rhs.as.integer;
+            cmp = a < b ? -1 : (a > b ? 1 : 0);
+        } else {
+            goto unsupported_cmp;
         }
-        a = lhs.as.integer;
-        b = rhs.as.integer;
         switch (n->op) {
         case SP_TOK_LT:
-            *out = sp_value_bool(a < b);
+            *out = sp_value_bool(cmp < 0);
             break;
         case SP_TOK_LE:
-            *out = sp_value_bool(a <= b);
+            *out = sp_value_bool(cmp <= 0);
             break;
         case SP_TOK_GT:
-            *out = sp_value_bool(a > b);
+            *out = sp_value_bool(cmp > 0);
             break;
         default:
-            *out = sp_value_bool(a >= b);
+            *out = sp_value_bool(cmp >= 0);
             break;
         }
         return true;
+    unsupported_cmp:
+        fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                  "comparaison d'ordre supportee pour les nombres "
+                  "uniquement (MVP)");
+        return false;
+    }
     case SP_TOK_PLUS:
     case SP_TOK_MINUS:
     case SP_TOK_STAR:
@@ -1257,12 +1436,18 @@ static bool eval_binary(SpEval *ev, const SpAstNode *n, SpValue *out)
          * (addition/multiplication de tableaux, opérateurs d'objet) ->
          * refus explicite, pas un « entier attendu » trompeur */
         if (lhs.tag == SP_VAL_ARRAY || rhs.tag == SP_VAL_ARRAY ||
+            lhs.tag == SP_VAL_HASH || rhs.tag == SP_VAL_HASH ||
             lhs.tag == SP_VAL_OBJECT || rhs.tag == SP_VAL_OBJECT ||
             lhs.tag == SP_VAL_CLASS || rhs.tag == SP_VAL_CLASS) {
             fail_node(ev, SP_ERR_UNSUPPORTED, n,
                       "operation arithmetique non supportee pour ce "
                       "type (MVP)");
             return false;
+        }
+        /* CP-48 : si l'un des opérandes est décimal, arithmétique fixe
+         * (mantissa à échelle SP_DEC_SCALE, int promu). */
+        if (lhs.tag == SP_VAL_DECIMAL || rhs.tag == SP_VAL_DECIMAL) {
+            return apply_arith_dec(ev, n, n->op, lhs, rhs, out);
         }
         if (!value_as_int(ev, n, lhs, &a) ||
             !value_as_int(ev, n, rhs, &b)) {
@@ -1330,12 +1515,19 @@ static bool eval_assign(SpEval *ev, const SpAstNode *n, bool is_op,
             if (!eval_expr(ev, value_id, &value)) {
                 return false;
             }
-            if (!value_as_int(ev, n, old_elem, &a) ||
-                !value_as_int(ev, n, value, &b)) {
-                return false;
-            }
-            if (!apply_arith(ev, n, op, a, b, &result)) {
-                return false;
+            if (old_elem.tag == SP_VAL_DECIMAL ||
+                value.tag == SP_VAL_DECIMAL) { /* CP-48 */
+                if (!apply_arith_dec(ev, n, op, old_elem, value, &result)) {
+                    return false;
+                }
+            } else {
+                if (!value_as_int(ev, n, old_elem, &a) ||
+                    !value_as_int(ev, n, value, &b)) {
+                    return false;
+                }
+                if (!apply_arith(ev, n, op, a, b, &result)) {
+                    return false;
+                }
             }
             if (!eval_index_write(ev, n, recv, idx, result)) {
                 return false;
@@ -1370,6 +1562,11 @@ static bool eval_assign(SpEval *ev, const SpAstNode *n, bool is_op,
                 (old_val.tag == SP_VAL_STRING ||
                  value.tag == SP_VAL_STRING)) {
                 if (!eval_str_concat(ev, n, old_val, value, &result)) {
+                    return false;
+                }
+            } else if (old_val.tag == SP_VAL_DECIMAL ||
+                       value.tag == SP_VAL_DECIMAL) { /* CP-48 */
+                if (!apply_arith_dec(ev, n, op, old_val, value, &result)) {
                     return false;
                 }
             } else {
@@ -1428,6 +1625,11 @@ static bool eval_assign(SpEval *ev, const SpAstNode *n, bool is_op,
                 if (!eval_str_concat(ev, n, old_val, value, &result)) {
                     return false;
                 }
+            } else if (old_val.tag == SP_VAL_DECIMAL ||
+                       value.tag == SP_VAL_DECIMAL) { /* CP-48 */
+                if (!apply_arith_dec(ev, n, op, old_val, value, &result)) {
+                    return false;
+                }
             } else {
                 if (!value_as_int(ev, n, old_val, &a) ||
                     !value_as_int(ev, n, value, &b)) {
@@ -1472,6 +1674,9 @@ static bool eval_expr(SpEval *ev, SpNodeId e, SpValue *out)
             break;
         }
         *out = sp_value_int(n->ival);
+        break;
+    case SP_NODE_DEC_LIT: /* CP-48 : mantissa à l'échelle SP_DEC_SCALE */
+        *out = sp_value_decimal(n->ival);
         break;
     case SP_NODE_STR_LIT:
         {
@@ -1532,6 +1737,11 @@ static bool eval_expr(SpEval *ev, SpNodeId e, SpValue *out)
         break;
     case SP_NODE_ARRAY_LIT:
         if (!eval_array_lit(ev, n, out)) {
+            break;
+        }
+        break;
+    case SP_NODE_HASH_LIT: /* CP-49 */
+        if (!eval_hash_lit(ev, n, out)) {
             break;
         }
         break;
@@ -1603,6 +1813,15 @@ static bool eval_expr(SpEval *ev, SpNodeId e, SpValue *out)
             if (n->op == (uint32_t)SP_TOK_MINUS) {
                 int64_t a, r = 0;
 
+                if (v.tag == SP_VAL_DECIMAL) { /* CP-48 */
+                    if (sp_dec_neg(v.as.decimal, &r) != SP_DEC_OK) {
+                        fail_node(ev, SP_ERR_INTEGER_OVERFLOW, n,
+                                  "debordement arithmetique (decimal)");
+                        break;
+                    }
+                    *out = sp_value_decimal(r);
+                    break;
+                }
                 if (!value_as_int(ev, n, v, &a)) {
                     break;
                 }

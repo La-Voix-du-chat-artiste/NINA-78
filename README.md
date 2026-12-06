@@ -6,8 +6,8 @@
 
 NINA-78 is a tree-walking interpreter **and** a stack-bytecode compiler
 for a small, strict subset of Ruby — designed like a mainframe: GCOS 8
-mailbox actors instead of threads, Design by Contract in every method,
-and a monotone arena instead of a garbage collector.
+mailbox actors instead of threads, Eiffel's Design by Contract in every
+method, and a monotone arena instead of a garbage collector.
 
 ## Why NINA-78?
 
@@ -15,6 +15,7 @@ and a monotone arena instead of a garbage collector.
 |---|---|
 | **Actor-first concurrency** | `actor_spawn` / `actor_send` / `actor_receive` — isolated actors with private mailboxes, deep-copied messages, deterministic cooperative scheduler. No shared memory, no data races, ever. |
 | **Design by Contract, native** | `require` / `ensure` / `invariant` / `old(...)` / `result` are executed, not comments. A failed precondition never runs the body. |
+| **Exact decimal arithmetic (COBOL-style)** | Fixed-point int64 at scale 10⁹ — `0.1 + 0.2` is exactly `0.3`, no binary float error. Money-safe by construction. |
 | **Memory safety by construction** | Monotone arena (zero free, zero use-after-free), checked int64 arithmetic, explicit limits everywhere. `check-alloc` proves allocation happens only in `arena.c`. |
 | **Real bytecode compiler** | `NINA-78 compile --bytecode app.rb -o app.nbc` → `NINA-78 run app.nbc`. 100k loop: **5 ms**, 100k actors: **72 ms / 20 MiB** — ~32× faster than the AST interpreter, artifact 1.6 KB. |
 | **A web framework that holds its own** | REGAL (Rack-like, `call(env) -> [status, headers, body]`) served from bytecode: **7.7k req/s on a 133 KB HTML page vs puma's 4.8k** (ab -c 10, 0 failed). |
@@ -36,6 +37,7 @@ class Account
   def withdraw(amount)
     require sufficient_funds: amount > 0 && amount <= @balance
     @balance = @balance - amount
+    ensure still_not_negative: @balance >= 0
   end
 end
 ```
@@ -60,7 +62,9 @@ backend (`docs/bytecode.md`).
 - CP-22…28: living blocks `{|i| p(i)}`, `Array#each` spawning one actor per element.
 - CP-30…33: real TCP, REGAL web framework, compiled server vs puma.
 - CP-37…47: stack bytecode + `.nbc`, actors in bytecode, big-payload benchmarks.
-- Honest caveats are documented, not hidden: `docs/limitations.md` (LIM-001…049).
+- CP-48: **COBOL-style fixed-point decimals** — `0.1 + 0.2` is exactly `0.3` (int64 mantissa, scale 10⁹, no binary float error).
+- CP-49: **Hash maps + graphs** — `{ "k" => v }`, `h[k]`, `has_key`, `keys`/`values`, actor-per-entry `each`; a graph is a hash of adjacency lists.
+- Honest caveats are documented, not hidden: `docs/limitations.md` (LIM-001…051).
 
 ## Documentation
 
@@ -74,7 +78,7 @@ backend (`docs/bytecode.md`).
 - `DISCOVERY.md` — architecture et choix de conception.
 - `BYTECODE_CODING_PLAN.md` — plan du compilateur bytecode.
 - `issues.md` / `docs/enhancement.md` — décisions, risques, améliorations (E-049…).
-- `DEVLOG.md` — journal de développement CP-00 → CP-47.
+- `DEVLOG.md` — journal de développement CP-00 → CP-49.
 
 ## Build
 

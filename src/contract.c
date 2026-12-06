@@ -482,6 +482,9 @@ static bool contract_expr(SpContractCtx *cx, const SpAstNode *n,
         }
         *out = sp_value_int(n->ival);
         return true;
+    case SP_NODE_DEC_LIT: /* CP-48 */
+        *out = sp_value_decimal(n->ival);
+        return true;
     case SP_NODE_STR_LIT:
         return contract_string(cx, n, out);
     case SP_NODE_NIL_LIT:

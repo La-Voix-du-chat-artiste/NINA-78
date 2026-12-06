@@ -77,4 +77,4 @@ d'un motif partiel.
 (`errors/contracts_off.rb`). Les fixtures `errors/` restantes sont
 exécutées progressivement : elles seront câblées du resolver à l'évaluateur (CP-07 à CP-11). Exceptions vérifiées par les tests unitaires (catégorie de diagnostic attendue lue dans le `.expect`) :
 - `errors/lex_*.rb` par `tests/unit/lexer_test.c` ;
-- `errors/syntax_*.rb`, `errors/assignment_*.rb`, `errors/int_literal_too_large.rb`, `errors/int64_min_negated.rb`, `errors/unsupported_super.rb` et `errors/unsupported_float_literal.rb` par `tests/unit/parser_test.c` (CP-06).
+- `errors/syntax_*.rb`, `errors/assignment_*.rb`, `errors/int_literal_too_large.rb`, `errors/int64_min_negated.rb`, `errors/unsupported_super.rb` par `tests/unit/parser_test.c` (CP-06). Les littéraux décimaux sont supportés depuis CP-48 (décimal fixe COBOL, `tests/golden/core_decimal.rb`).

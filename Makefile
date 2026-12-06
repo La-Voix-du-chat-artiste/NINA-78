@@ -19,7 +19,7 @@ LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
              src/ast.c src/parser.c src/resolve.c src/value.c src/object.c \
              src/env.c src/builtins.c src/contract.c src/eval.c \
              src/mailbox.c src/actor.c src/scheduler.c src/embed.c \
-             src/codegen.c src/bcvm.c src/bcfile.c
+             src/codegen.c src/bcvm.c src/bcfile.c src/decimal.c src/hash.c
 MAIN_SRC  := src/main.c
 LIB_OBJ   := $(LIB_SRC:src/%.c=$(BUILD)/%.o)
 MAIN_OBJ  := $(BUILD)/main.o

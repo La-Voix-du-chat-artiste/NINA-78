@@ -576,3 +576,31 @@ Le bytecode bat le binaire C embarqué (~1,8x) et puma (~1,3x à -c1,
 Le bytecode est ~32x plus rapide et ~40 % moins gourmand en mémoire que
 l'AST sur 100k acteurs (les acteurs re-parsaient la source chacun en
 mode AST ; en bytecode ils exécutent le code partagé).
+
+## CP-48 — décimal fixe façon COBOL (float support)
+
+Plus de virgule flottante binaire : un littéral `123.45` est un **décimal
+fixe COBOL** — mantissa int64 à l'échelle 10^9 (`PIC V9(9)`), donc
+`0.1 + 0.2` vaut exactement `0.3`. Lexer (`SP_TOK_DECIMAL`), parser
+(`SP_NODE_DEC_LIT`), valeur (`SP_VAL_DECIMAL`), arithmétique `+ - * / %`
+et comparaisons dans l'AST et le bytecode (`OP_PUSH_DEC`), `puts`/`to_s`,
+`+=`/`-=` ; int et décimal se comparent numériquement (`2 == 2.0`).
+Troncature vers zéro au 9e chiffre pour `*` et `/` (défaut COBOL).
+Nouveau module `src/decimal.{h,c}` ; limite documentée LIM-050
+(partie entière ~9 chiffres max). Tests : `tests/golden/core_decimal.rb`
+(rejoué en bytecode via `run_golden_bc.sh`), `make test` + `test-asan` +
+`check-alloc` verts.
+
+## CP-49 — Hash (table associative) + graphes par Hash
+
+Nouveau type `Hash` (DISCOVERY.md §23, plan `HASH_CODING_PLAN.md`) :
+littéral `{ "k" => v }` (désambiguation `{` par lookahead `=>`), clés
+String uniquement, chaînage en arène (256 seaux FNV-1a) + ordre
+d'insertion préservé. API : `h[k]` (nil si absent), `h[k] = v`,
+`length`/`size`, `has_key`, `keys`, `values`, `each { |k, v| ... }`
+(acteur-par-entrée, comme Array#each). Deep-copy inter-arènes OK — un
+Hash peut voyager comme message d'acteur. Bytecode : `OP_HASH_LIT` +
+index sur hash. Graphes = Hash de listes d'adjacence
+(`g["a"] = ["b","c"]`, LIM-051). Tests : `tests/golden/core_hash.rb`,
+`core_graph.rb`, `core_hash_bad_key.rb` (interprété + bytecode),
+`make test`/`test-asan`/`check-alloc` verts.

@@ -4,6 +4,8 @@
 #include <string.h>
 
 #include "config.h"
+#include "decimal.h"
+#include "hash.h"
 #include "object.h"
 
 SpValue sp_value_nil(void)
@@ -33,6 +35,15 @@ SpValue sp_value_int(int64_t i)
     return v;
 }
 
+SpValue sp_value_decimal(int64_t mantissa) /* CP-48 */
+{
+    SpValue v = sp_value_nil();
+
+    v.tag = SP_VAL_DECIMAL;
+    v.as.decimal = mantissa;
+    return v;
+}
+
 SpValue sp_value_string(SpString *s)
 {
     SpValue v = sp_value_nil();
@@ -48,6 +59,15 @@ SpValue sp_value_array(SpArray *a)
 
     v.tag = SP_VAL_ARRAY;
     v.as.array = a;
+    return v;
+}
+
+SpValue sp_value_hash(SpHash *h) /* CP-49 */
+{
+    SpValue v = sp_value_nil();
+
+    v.tag = SP_VAL_HASH;
+    v.as.hash = h;
     return v;
 }
 
@@ -91,6 +111,19 @@ bool sp_value_truthy(SpValue v)
 
 bool sp_value_equal(SpValue x, SpValue y)
 {
+    /* CP-48 : int et décimal sont comparables numériquement
+     * (1 == 1.0). */
+    if ((x.tag == SP_VAL_INT && y.tag == SP_VAL_DECIMAL) ||
+        (x.tag == SP_VAL_DECIMAL && y.tag == SP_VAL_INT)) {
+        __int128 xm = x.tag == SP_VAL_DECIMAL
+                          ? (__int128)x.as.decimal
+                          : (__int128)x.as.integer * SP_DEC_SCALE;
+        __int128 ym = y.tag == SP_VAL_DECIMAL
+                          ? (__int128)y.as.decimal
+                          : (__int128)y.as.integer * SP_DEC_SCALE;
+
+        return xm == ym;
+    }
     if (x.tag != y.tag) {
         return false; /* nil != false, int != bool, ... */
     }
@@ -101,6 +134,8 @@ bool sp_value_equal(SpValue x, SpValue y)
         return x.as.boolean == y.as.boolean;
     case SP_VAL_INT:
         return x.as.integer == y.as.integer;
+    case SP_VAL_DECIMAL: /* CP-48 */
+        return x.as.decimal == y.as.decimal;
     case SP_VAL_STRING:
         if (x.as.string == y.as.string) {
             return true;
@@ -109,6 +144,8 @@ bool sp_value_equal(SpValue x, SpValue y)
     case SP_VAL_ARRAY:
         /* Identité : deux tableaux de mêmes éléments restent distincts. */
         return x.as.array == y.as.array;
+    case SP_VAL_HASH: /* CP-49 : identité, comme Array */
+        return x.as.hash == y.as.hash;
     case SP_VAL_OBJECT:
         return x.as.object == y.as.object;
     case SP_VAL_CLASS:
@@ -138,6 +175,15 @@ bool sp_value_as_int(SpValue v, int64_t *out)
     return true;
 }
 
+bool sp_value_as_decimal(SpValue v, int64_t *out) /* CP-48 */
+{
+    if (v.tag != SP_VAL_DECIMAL || out == NULL) {
+        return false;
+    }
+    *out = v.as.decimal;
+    return true;
+}
+
 bool sp_value_as_string(SpValue v, SpString **out)
 {
     if (v.tag != SP_VAL_STRING || out == NULL) {
@@ -153,6 +199,15 @@ bool sp_value_as_array(SpValue v, SpArray **out)
         return false;
     }
     *out = v.as.array;
+    return true;
+}
+
+bool sp_value_as_hash(SpValue v, SpHash **out) /* CP-49 */
+{
+    if (v.tag != SP_VAL_HASH || out == NULL) {
+        return false;
+    }
+    *out = v.as.hash;
     return true;
 }
 
@@ -203,6 +258,9 @@ SpCopyStatus sp_value_deep_copy(SpArena *dst, SpValue src, size_t depth,
     case SP_VAL_INT:
         *out = sp_value_int(src.as.integer);
         return SP_COPY_OK;
+    case SP_VAL_DECIMAL: /* CP-48 */
+        *out = sp_value_decimal(src.as.decimal);
+        return SP_COPY_OK;
     case SP_VAL_STRING: {
         SpString *copy;
 
@@ -242,6 +300,39 @@ SpCopyStatus sp_value_deep_copy(SpArena *dst, SpValue src, size_t depth,
             }
         }
         *out = sp_value_array(copy);
+        return SP_COPY_OK;
+    }
+    case SP_VAL_HASH: { /* CP-49 : copie en profondeur, ordre d'insertion
+                         * préservé via la liste head/tail */
+        SpHash *copy;
+        SpHashNode *n;
+        SpValue item;
+
+        if (src.as.hash == NULL) {
+            *out = sp_value_nil();
+            return SP_COPY_OK;
+        }
+        copy = sp_hash_new(dst);
+        if (copy == NULL) {
+            return SP_COPY_OOM;
+        }
+        for (n = src.as.hash->head; n != NULL; n = n->order_next) {
+            SpString *kcopy;
+            SpCopyStatus st =
+                sp_value_deep_copy(dst, n->value, depth + 1, &item);
+
+            if (st != SP_COPY_OK) {
+                return st;
+            }
+            if (!sp_string_from_bytes(dst, n->key->bytes, n->key->len,
+                                      &kcopy)) {
+                return SP_COPY_OOM;
+            }
+            if (!sp_hash_set(dst, copy, kcopy, item)) {
+                return SP_COPY_OOM;
+            }
+        }
+        *out = sp_value_hash(copy);
         return SP_COPY_OK;
     }
     case SP_VAL_OBJECT:

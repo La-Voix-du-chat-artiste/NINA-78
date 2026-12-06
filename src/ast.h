@@ -58,6 +58,8 @@ typedef enum {
                              * ignorée */
     /* littéraux et références */
     SP_NODE_INT_LIT,        /* ival ; flags PEND/FOLDED (§5) */
+    SP_NODE_DEC_LIT,        /* CP-48 : ival = mantissa à l'échelle
+                             * SP_DEC_SCALE (décimal fixe COBOL) */
     SP_NODE_STR_LIT,        /* texte : octets décodés (arène) */
     SP_NODE_NIL_LIT,
     SP_NODE_TRUE_LIT,
@@ -75,6 +77,8 @@ typedef enum {
                              * enfants : recv puis args */
     SP_NODE_INDEX,          /* enfants : [recepteur, index] */
     SP_NODE_ARRAY_LIT,      /* enfants : éléments */
+    SP_NODE_HASH_LIT,       /* CP-49 : enfants = paires clé,valeur dans
+                             * l'ordre source */
     /* opérateurs */
     SP_NODE_UNARY,          /* op = SP_TOK_MINUS ou SP_TOK_BANG */
     SP_NODE_BINARY,         /* op = token d'opérateur binaire */

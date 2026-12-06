@@ -452,6 +452,7 @@ static bool check_contract_expr(SpResolver *r, SpNodeId e,
     }
     switch (n->kind) {
     case SP_NODE_INT_LIT:
+    case SP_NODE_DEC_LIT: /* CP-48 */
     case SP_NODE_STR_LIT:
     case SP_NODE_NIL_LIT:
     case SP_NODE_TRUE_LIT:

@@ -386,6 +386,48 @@ static bool lex_integer(SpLexer *l, SpToken *out, size_t start,
             return fail(l, SP_ERR_SYNTAX, sline, scol,
                         "litteral entier invalide apres '0' (zero de tete interdit)");
         }
+        /* CP-48 : `0.5` est un décimal valide. */
+        if (peek(l, 1, &n) && n == '.' && peek(l, 2, &n) && is_digit(n)) {
+            advance(l, 2); /* '0' '.' */
+            {
+                size_t frac_start = l->pos;
+                size_t frac_digits = 0;
+                char *text;
+
+                while (peek(l, 0, &n) && (is_digit(n) || n == '_')) {
+                    advance(l, 1);
+                }
+                for (p = frac_start; p < l->pos; p++) {
+                    if (is_digit(l->src[p])) {
+                        frac_digits++;
+                    }
+                }
+                if (frac_digits == 0 ||
+                    2 + frac_digits > SP_MAX_TOKEN_BYTES) {
+                    return fail(l, SP_ERR_LIMIT, sline, scol,
+                                "litteral decimal trop long");
+                }
+                text = sp_arena_alloc_array(l->arena, 2 + frac_digits,
+                                            sizeof(char));
+                if (text == NULL) {
+                    return fail(l, SP_ERR_OUT_OF_MEMORY, sline, scol,
+                                "arene saturee pendant le lexing d'un decimal");
+                }
+                text[0] = '0';
+                text[1] = '.';
+                {
+                    size_t w = 2;
+
+                    for (p = frac_start; p < l->pos; p++) {
+                        if (is_digit(l->src[p])) {
+                            text[w++] = l->src[p];
+                        }
+                    }
+                }
+                return emit(l, out, SP_TOK_DECIMAL, start, sline, scol,
+                            text, 2 + frac_digits);
+            }
+        }
         advance(l, 1);
         zero = sp_arena_alloc_array(l->arena, 1, sizeof(char));
         if (zero == NULL) {
@@ -425,6 +467,51 @@ static bool lex_integer(SpLexer *l, SpToken *out, size_t start,
             if (is_digit(l->src[p])) {
                 magnitude[w++] = l->src[p];
             }
+        }
+    }
+    /* CP-48 : `123.45` -> SP_TOK_DECIMAL (décimal fixe COBOL). Le point
+     * n'est suivi d'un chiffre que pour un littéral décimal ; `1.foo`
+     * reste entier + appel de méthode. */
+    {
+        char dot, after;
+
+        if (peek(l, 0, &dot) && dot == '.' && peek(l, 1, &after) &&
+            is_digit(after)) {
+            size_t frac_start;
+            size_t frac_digits = 0;
+            char *text;
+            size_t w = 0;
+
+            advance(l, 1); /* '.' */
+            frac_start = l->pos;
+            while (peek(l, 0, &after) && (is_digit(after) || after == '_')) {
+                advance(l, 1);
+            }
+            for (p = frac_start; p < l->pos; p++) {
+                if (is_digit(l->src[p])) {
+                    frac_digits++;
+                }
+            }
+            if (frac_digits == 0 ||
+                digits + 1 + frac_digits > SP_MAX_TOKEN_BYTES) {
+                return fail(l, SP_ERR_LIMIT, sline, scol,
+                            "litteral decimal trop long");
+            }
+            text = sp_arena_alloc_array(l->arena, digits + 1 + frac_digits,
+                                        sizeof(char));
+            if (text == NULL) {
+                return fail(l, SP_ERR_OUT_OF_MEMORY, sline, scol,
+                            "arene saturee pendant le lexing d'un decimal");
+            }
+            for (p = start; p < l->pos; p++) {
+                char ch = l->src[p];
+
+                if (is_digit(ch) || ch == '.') {
+                    text[w++] = ch;
+                }
+            }
+            return emit(l, out, SP_TOK_DECIMAL, start, sline, scol, text,
+                        w);
         }
     }
     return emit(l, out, SP_TOK_INTEGER, start, sline, scol, magnitude,
@@ -585,6 +672,12 @@ bool sp_lexer_next(SpLexer *l, SpToken *out)
         advance(l, 1);
         return emit(l, out, SP_TOK_PERCENT, start, sline, scol, NULL, 0);
     case '=':
+        /* CP-49 : `=>` (paire de hash) ; `==` inchangé. */
+        if (peek(l, 1, &c) && c == '>') {
+            advance(l, 2);
+            return emit(l, out, SP_TOK_FATARROW, start, sline, scol,
+                        NULL, 0);
+        }
         advance(l, peek(l, 1, &c) && c == '=' ? 2 : 1);
         return emit(l, out, (l->pos - start == 2) ? SP_TOK_EQ
                                                   : SP_TOK_ASSIGN,
@@ -668,6 +761,8 @@ const char *sp_token_kind_name(SpTokenKind kind)
         return "NEWLINE";
     case SP_TOK_INTEGER:
         return "INTEGER";
+    case SP_TOK_DECIMAL:
+        return "DECIMAL";
     case SP_TOK_STRING:
         return "STRING";
     case SP_TOK_IVAR:
@@ -732,6 +827,8 @@ const char *sp_token_kind_name(SpTokenKind kind)
         return "%";
     case SP_TOK_ASSIGN:
         return "=";
+    case SP_TOK_FATARROW:
+        return "=>";
     case SP_TOK_EQ:
         return "==";
     case SP_TOK_NEQ:

@@ -2,6 +2,9 @@
  * {name, récepteur, min_arity, max_arity, fn} ; voir builtins.h. */
 #include "builtins.h"
 
+#include "decimal.h"
+#include "hash.h"
+
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -47,7 +50,8 @@ typedef struct SpBuiltinCtx {
 typedef enum {
     SP_RECV_NONE,    /* appel sans récepteur */
     SP_RECV_STRING,
-    SP_RECV_ARRAY
+    SP_RECV_ARRAY,
+    SP_RECV_HASH     /* CP-49 */
 } SpRecvKind;
 
 typedef bool (*SpBuiltinFn)(SpBuiltinCtx *x);
@@ -104,6 +108,16 @@ static bool write_value(SpDiag *diag, SpValue v, uint32_t line,
         }
         return write_all(diag, buf, (size_t)n);
     }
+    case SP_VAL_DECIMAL: { /* CP-48 */
+        int n = sp_dec_format(v.as.decimal, buf, sizeof(buf));
+
+        if (n < 0) {
+            sp_diag_set(diag, SP_ERR_INTERNAL, 0, 0,
+                        "formatage de decimal impossible");
+            return false;
+        }
+        return write_all(diag, buf, (size_t)n);
+    }
     case SP_VAL_STRING:
         if (v.as.string == NULL) {
             sp_diag_set(diag, SP_ERR_INTERNAL, 0, 0,
@@ -113,6 +127,7 @@ static bool write_value(SpDiag *diag, SpValue v, uint32_t line,
         /* fwrite et jamais fputs : les octets peuvent contenir '\0' */
         return write_all(diag, v.as.string->bytes, v.as.string->len);
     case SP_VAL_ARRAY:
+    case SP_VAL_HASH: /* CP-49 */
     case SP_VAL_OBJECT:
     case SP_VAL_CLASS:
     case SP_VAL_BLOCK: /* CP-25 */
@@ -172,6 +187,14 @@ static bool fn_length(SpBuiltinCtx *x)
     if (sp_value_as_array(x->recv, &arr)) {
         *x->out = sp_value_int((int64_t)sp_array_length(arr));
         return true;
+    }
+    {
+        SpHash *h = NULL;
+
+        if (sp_value_as_hash(x->recv, &h)) { /* CP-49 */
+            *x->out = sp_value_int((int64_t)sp_hash_length(h));
+            return true;
+        }
     }
     sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
                 "recepteur builtin inattendu");
@@ -438,11 +461,91 @@ static bool fn_read_file(SpBuiltinCtx *x)
  * synchrone, ordre de sortie = ordre du tableau, déterministe).
  * Retourne le récepteur (sémantique Ruby). Un crash d'acteur-bloc
  * propage le diagnostic du premier crash dans le diag appelant. */
+/* CP-49 — helper partagé Array#each / Hash#each : spawn un acteur-bloc
+ * et lui pousser `msg` (deep-copy inter-arènes). */
+static bool spawn_block_actor(SpBuiltinCtx *x, SpVm *sup, SpValue msg)
+{
+    SpActor *a;
+    SpValue copy;
+    SpCopyStatus st;
+
+    a = sp_actor_spawn_block(x->actors, &sup->opts, sup->source_path,
+                             x->block);
+    if (a == NULL) {
+        /* pool plein : drainer le scheduler (vagues de
+         * SP_ACTOR_MAX), puis retenter le spawn */
+        SpSchedStatus s = sp_scheduler_run(x->actors, sp_actor_step);
+
+        if (s == SP_SCHED_CRASH) {
+            if (!x->diag->has_error) {
+                *x->diag = x->actors->first_crash_diag;
+            }
+            return false;
+        }
+        a = sp_actor_spawn_block(x->actors, &sup->opts,
+                                 sup->source_path, x->block);
+        if (a == NULL) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "nombre max d'acteurs atteint (max %zu)",
+                        SP_ACTOR_MAX);
+            return false;
+        }
+    }
+    /* le message traverse par deep-copy : jamais de pointeur
+     * partagé entre l'arène du main et celle de l'acteur (CP-18) */
+    st = sp_value_deep_copy(&a->vm.arena, msg, 0, &copy);
+    if (st == SP_COPY_OOM) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene de l'acteur epuise (copie du "
+                    "message)");
+        return false;
+    }
+    if (st == SP_COPY_DEPTH) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "profondeur max de copie de message atteinte "
+                    "(%zu)", SP_COPY_DEPTH_MAX);
+        return false;
+    }
+    if (st != SP_COPY_OK) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "les objets/classes/blocs ne passent pas entre "
+                    "acteurs (deep-copy uniquement)");
+        return false;
+    }
+    if (!sp_mailbox_push(&a->mailbox, copy)) {
+        sp_diag_set(x->diag, SP_ERR_MAILBOX_FULL, x->line, x->col,
+                    "mailbox de l'acteur pleine (max %zu)",
+                    SP_MAILBOX_CAP);
+        return false;
+    }
+    return true;
+}
+
+/* Extrait le nombre de paramètres du bloc attaché (AST ou bytecode). */
+static bool each_param_count(SpBuiltinCtx *x, size_t *out)
+{
+    const SpAstNode *bn;
+
+    if (x->ast == NULL) {
+        /* CP-43 : mode bytecode — x->block est le pc du corps, le
+         * nombre de paramètres vient de la table du bytecode */
+        *out = sp_bc_block_param_count(sp_bc_current(), x->block);
+        return true;
+    }
+    bn = sp_ast_get((SpAst *)x->ast, x->block);
+    if (bn == NULL || bn->kind != SP_NODE_BLOCK_LIT) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "bloc attache illisible (interne)");
+        return false;
+    }
+    *out = bn->op;
+    return true;
+}
+
 static bool fn_each(SpBuiltinCtx *x)
 {
     SpArray *arr = NULL;
     SpVm *sup;
-    const SpAstNode *bn;
     size_t param_count;
     size_t len;
     size_t i;
@@ -462,18 +565,8 @@ static bool fn_each(SpBuiltinCtx *x)
                     "Array#each exige un bloc : a.each { |x| ... }");
         return false;
     }
-    if (x->ast == NULL) {
-        /* CP-43 : mode bytecode — x->block est le pc du corps, le
-         * nombre de paramètres vient de la table du bytecode */
-        param_count = sp_bc_block_param_count(sp_bc_current(), x->block);
-    } else {
-        bn = sp_ast_get((SpAst *)x->ast, x->block);
-        if (bn == NULL || bn->kind != SP_NODE_BLOCK_LIT) {
-            sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
-                        "bloc attache illisible (interne)");
-            return false;
-        }
-        param_count = bn->op;
+    if (!each_param_count(x, &param_count)) {
+        return false;
     }
     if (param_count > 2) {
         sp_diag_set(x->diag, SP_ERR_ARITY, x->line, x->col,
@@ -486,9 +579,6 @@ static bool fn_each(SpBuiltinCtx *x)
     for (i = 0; i < len; i++) {
         SpValue elem = sp_value_nil();
         SpValue msg = sp_value_nil();
-        SpActor *a;
-        SpValue copy;
-        SpCopyStatus st;
 
         if (sp_array_get(arr, (int64_t)i, &elem) != SP_INDEX_OK) {
             sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
@@ -512,53 +602,7 @@ static bool fn_each(SpBuiltinCtx *x)
         } else {
             msg = elem;
         }
-        a = sp_actor_spawn_block(x->actors, &sup->opts, sup->source_path,
-                                 x->block);
-        if (a == NULL) {
-            /* pool plein : drainer le scheduler (vagues de
-             * SP_ACTOR_MAX), puis retenter le spawn */
-            SpSchedStatus s = sp_scheduler_run(x->actors, sp_actor_step);
-
-            if (s == SP_SCHED_CRASH) {
-                if (!x->diag->has_error) {
-                    *x->diag = x->actors->first_crash_diag;
-                }
-                return false;
-            }
-            a = sp_actor_spawn_block(x->actors, &sup->opts,
-                                     sup->source_path, x->block);
-            if (a == NULL) {
-                sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
-                            "nombre max d'acteurs atteint (max %zu)",
-                            SP_ACTOR_MAX);
-                return false;
-            }
-        }
-        /* le message traverse par deep-copy : jamais de pointeur
-         * partagé entre l'arène du main et celle de l'acteur (CP-18) */
-        st = sp_value_deep_copy(&a->vm.arena, msg, 0, &copy);
-        if (st == SP_COPY_OOM) {
-            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
-                        "budget d'arene de l'acteur epuise (copie du "
-                        "message)");
-            return false;
-        }
-        if (st == SP_COPY_DEPTH) {
-            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
-                        "profondeur max de copie de message atteinte "
-                        "(%zu)", SP_COPY_DEPTH_MAX);
-            return false;
-        }
-        if (st != SP_COPY_OK) {
-            sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
-                        "les objets/classes/blocs ne passent pas entre "
-                        "acteurs (deep-copy uniquement)");
-            return false;
-        }
-        if (!sp_mailbox_push(&a->mailbox, copy)) {
-            sp_diag_set(x->diag, SP_ERR_MAILBOX_FULL, x->line, x->col,
-                        "mailbox de l'acteur pleine (max %zu)",
-                        SP_MAILBOX_CAP);
+        if (!spawn_block_actor(x, sup, msg)) {
             return false;
         }
     }
@@ -581,6 +625,138 @@ static bool fn_each(SpBuiltinCtx *x)
         }
     }
     *x->out = x->recv; /* each retourne le récepteur (comme CRuby) */
+    return true;
+}
+
+/* CP-49 — Hash#has_key(k) -> bool (clé String exigée). */
+static bool fn_hash_has_key(SpBuiltinCtx *x)
+{
+    SpHash *h = NULL;
+    SpString *ks = NULL;
+
+    if (!sp_value_as_hash(x->recv, &h) ||
+        !sp_value_as_string(x->args[0], &ks)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "has_key attend un hash et une cle String (MVP)");
+        return false;
+    }
+    *x->out = sp_value_bool(sp_hash_has_key(h, ks));
+    return true;
+}
+
+/* CP-49 — Hash#keys / Hash#values -> Array dans l'ordre d'insertion. */
+static bool fn_hash_keys_values(SpBuiltinCtx *x, bool keys)
+{
+    SpHash *h = NULL;
+    SpArray *out = NULL;
+    SpHashNode *n;
+
+    if (!sp_value_as_hash(x->recv, &h)) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "recepteur Hash attendu");
+        return false;
+    }
+    out = sp_array_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (keys/values)");
+        return false;
+    }
+    for (n = h->head; n != NULL; n = n->order_next) {
+        SpValue v = keys ? sp_value_string(n->key) : n->value;
+
+        if (!sp_array_push(x->arena, out, v)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (keys/values)");
+            return false;
+        }
+    }
+    *x->out = sp_value_array(out);
+    return true;
+}
+
+static bool fn_hash_keys(SpBuiltinCtx *x)
+{
+    return fn_hash_keys_values(x, true);
+}
+
+static bool fn_hash_values(SpBuiltinCtx *x)
+{
+    return fn_hash_keys_values(x, false);
+}
+
+/* CP-49 — Hash#each { |k, v| ... } : un acteur-bloc par entrée, message
+ * [clé, valeur] (tableau de 2) pour 1 ou 2 paramètres, nil sinon. */
+static bool fn_hash_each(SpBuiltinCtx *x)
+{
+    SpHash *h = NULL;
+    SpVm *sup;
+    size_t param_count;
+    SpHashNode *n;
+
+    if (!sp_value_as_hash(x->recv, &h)) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "recepteur Hash attendu");
+        return false;
+    }
+    if (x->actors == NULL || x->actors->supervisor_vm == NULL) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "Hash#each avec bloc exige la feature Actor");
+        return false;
+    }
+    if (x->block == SP_NODE_INVALID) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "Hash#each exige un bloc : h.each { |k, v| ... }");
+        return false;
+    }
+    if (!each_param_count(x, &param_count)) {
+        return false;
+    }
+    if (param_count > 2) {
+        sp_diag_set(x->diag, SP_ERR_ARITY, x->line, x->col,
+                    "bloc de each : 0, 1 ou 2 parametres max, %zu "
+                    "fourni(s)", param_count);
+        return false;
+    }
+    sup = x->actors->supervisor_vm;
+    for (n = h->head; n != NULL; n = n->order_next) {
+        SpValue msg = sp_value_nil();
+
+        if (param_count >= 1) {
+            /* |k, v| ou |kv| : message = [clé, valeur] */
+            SpArray *pair = sp_array_new(x->arena);
+
+            if (pair == NULL ||
+                !sp_array_push(x->arena, pair, sp_value_string(n->key)) ||
+                !sp_array_push(x->arena, pair, n->value)) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line,
+                            x->col,
+                            "budget d'arene epuise (message [cle, val])");
+                return false;
+            }
+            msg = sp_value_array(pair);
+        }
+        if (!spawn_block_actor(x, sup, msg)) {
+            return false;
+        }
+    }
+    {
+        SpSchedStatus s = sp_scheduler_run(x->actors, sp_actor_step);
+
+        if (s == SP_SCHED_CRASH) {
+            if (!x->diag->has_error) {
+                *x->diag = x->actors->first_crash_diag;
+            }
+            return false;
+        }
+        if (s == SP_SCHED_LIMIT) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "acteur bloque ou tours max du scheduler "
+                        "atteints");
+            return false;
+        }
+    }
+    *x->out = x->recv;
     return true;
 }
 
@@ -618,6 +794,16 @@ static bool fn_to_s(SpBuiltinCtx *x)
             return false;
         }
         if (!sp_string_from_bytes(x->arena, buf, (size_t)n, &s)) {
+            goto oom;
+        }
+        *x->out = sp_value_string(s);
+        return true;
+    }
+    case SP_VAL_DECIMAL: { /* CP-48 */
+        int n = sp_dec_format(x->args[0].as.decimal, buf, sizeof(buf));
+
+        if (n < 0 ||
+            !sp_string_from_bytes(x->arena, buf, (size_t)n, &s)) {
             goto oom;
         }
         *x->out = sp_value_string(s);
@@ -1050,6 +1236,14 @@ static const SpBuiltinInfo k_builtins[] = {
      * (DISCOVERY.md §16.2 point 5) ; sans bloc -> SP_ERR_UNSUPPORTED
      * (fn_each). */
     { "each",   4, SP_RECV_ARRAY, 0, 0, fn_each, NULL },
+
+    /* Hash (CP-49, DISCOVERY.md §23) */
+    { "length",  6, SP_RECV_HASH, 0, 0, fn_length, NULL },
+    { "size",    4, SP_RECV_HASH, 0, 0, fn_length, NULL },
+    { "has_key", 7, SP_RECV_HASH, 1, 1, fn_hash_has_key, NULL },
+    { "keys",    4, SP_RECV_HASH, 0, 0, fn_hash_keys, NULL },
+    { "values",  6, SP_RECV_HASH, 0, 0, fn_hash_values, NULL },
+    { "each",    4, SP_RECV_HASH, 0, 0, fn_hash_each, NULL },
 };
 
 static const SpBuiltinInfo *lookup(const char *name, size_t name_len,
@@ -1064,6 +1258,8 @@ static const SpBuiltinInfo *lookup(const char *name, size_t name_len,
         want = SP_RECV_STRING;
     } else if (recv.tag == SP_VAL_ARRAY) {
         want = SP_RECV_ARRAY;
+    } else if (recv.tag == SP_VAL_HASH) { /* CP-49 */
+        want = SP_RECV_HASH;
     } else {
         return NULL; /* entier/bool/objet/classe : pas de builtin */
     }

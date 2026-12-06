@@ -827,3 +827,86 @@ et blocs, avec table pc/params/locales dans le .nbc). Résultat : toute
 la suite actor/blocks passe en bytecode, et 100k acteurs passent de
 2 255 ms (AST) à 78 ms (bytecode). Seuls les contrats DbC restent hors
 bytecode (LIM-047).
+
+## 23 — Hash (table associative) et représentation de graphes (CP-49)
+
+### 23.1 Pourquoi un Hash maintenant
+
+Trois besoins convergent : (1) REGAL reçoit déjà `env` comme structure
+clé/valeur — aujourd'hui aplatie en chaînes ; un vrai Hash rend le
+contrat REGAL naturel (`env["REQUEST_METHOD"]` au lieu d'une recherche
+linéaire) ; (2) les contrats et l'état d'un acteur gagnent en lisibilité
+(`@state["phase"]` plutôt qu'un tableau parallèle d'indices) ; (3) un
+graphe a besoin d'accès associatif par nom de nœud.
+
+### 23.2 Sémantique proposée (subset strict, cohérent avec le MVP)
+
+- Littéral `{ "k" => v, ... }` — le lexer accepte déjà `{` (CP-23) ; le
+  parser distingue bloc vs hash littéral par la présence de `=>` après
+  la première expression (règle de lookahead borné, comme pour `|`).
+- Clés : **String uniquement** (MVP) — hachage par octets, égalité par
+  octets, comme `sp_string_equal`. Ni int ni décimal comme clé (leur
+  égalité numérique cross-type compliquerait la table de hachage ;
+  `to_s` explicite d'abord). Pas de clé `nil`.
+- API MVP : `h[k]`, `h[k] = v`, `h.length`/`h.size`, `h.key?(k)` -> bool,
+  `h.each { |k, v| ... }` (acteur-par-élément, comme `Array#each`),
+  `h.keys`, `h.values`. `h[k]` sur clé absente -> `nil` (Ruby), écriture
+  sur clé absente -> insertion.
+- Itération dans l'ordre d'insertion (table à insertion ordonnée), pas
+  dans l'ordre de hachage — déterminisme requis par le scheduler
+  coopératif et les tests golden verbatim.
+
+### 23.3 Représentation interne (contrainte : arène monotone uniquement)
+
+Pas de `malloc`/`free` individuel (check-alloc l'interdit hors arena.c).
+Deux options :
+
+1. **Chaînage dans l'arène** : table de `SP_HASH_BUCKETS` (ex. 256)
+   seaux, chaque entrée un nœud arène `{key SpString*, value SpValue,
+   next}`. Simple, deep-copy trivial, insertion O(1) amorti. Coût :
+   un nœud par paire.
+2. **Adressage ouvert linéaire dans un vecteur arène** : tableau
+   `(key, value, état)` redimensionné par copie arène. Moins de nœuds,
+   mais le redimensionnement copie tout et la suppression doit tombstone.
+
+Choix : **chaînage (option 1)** — la deep-copy inter-arènes (CP-18) se
+réduit à recopier les nœuds, l'acteur peut recevoir un Hash complet par
+message (contrairement aux objets, qui sont refusés), et aucune
+suppression n'est prévue au MVP (pas de `delete`), donc pas de tombstone.
+
+### 23.4 Hash et acteurs
+
+Un Hash est copiable en profondeur entre arènes (clés String + valeurs
+scalaires/arrays/hashes imbriqués ; objets/classes toujours refusés,
+SP_COPY_UNSUPPORTED). C'est le premier type conteneur « message » riche :
+un acteur peut recevoir `{"job" => "bake", "temp" => 220.5}` — et avec
+CP-48, `220.5` arrive exact.
+
+### 23.5 Graphe : représentation paresseuse par Hash
+
+Pas de type `Graph` dédié au MVP : un graphe est un **Hash de listes
+d'adjacence**, nœud = clé String :
+
+```
+g = {}
+g["a"] = ["b", "c"]
+g["b"] = ["c"]
+g["c"] = []
+```
+
+- Avantages : zéro nouveau type, deep-copy acteur OK, sérialisation
+  REGAL/JSON naturelle, `g[node]` O(1) amorti.
+- Parcours : `g.keys.each { |n| ... }` — chaque élément spawné en acteur
+  (CP-26), donc un BFS/DFS distribué tombe naturellement dans le modèle
+  acteur : un acteur par nœud visité, messages = arêtes.
+- Limites documentées (LIM-051) : pas de poids d'arête au MVP (ou
+  `["b", 2.5]` + convention), pas de détection de cycle intégrée, pas de
+  persistance.
+
+### 23.6 Bytecode
+
+`OP_HASH_LIT` (u32 n paires), `OP_INDEX`/`OP_INDEX_SET` déjà existants
+servent tels quels si le hash partage le protocole d'index avec Array
+(ils lisent `recv[idx]`) — sinon `OP_HASH_GET`/`OP_HASH_SET` dédiés.
+Le hash littéral en bytecode empile clés et valeurs dans l'ordre
+source, donc l'ordre d'insertion est préservé.

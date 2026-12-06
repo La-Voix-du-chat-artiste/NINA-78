@@ -34,6 +34,7 @@ typedef enum {
     SP_TOK_NEWLINE,
     /* littéraux */
     SP_TOK_INTEGER,
+    SP_TOK_DECIMAL,    /* CP-48 : littéral à virgule, décimal fixe COBOL */
     SP_TOK_STRING,
     /* noms */
     SP_TOK_IVAR,
@@ -69,6 +70,7 @@ typedef enum {
     SP_TOK_SLASH,
     SP_TOK_PERCENT,
     SP_TOK_ASSIGN,      /* =   */
+    SP_TOK_FATARROW,    /* =>  CP-49 : paire de hash */
     SP_TOK_EQ,          /* ==  */
     SP_TOK_NEQ,         /* !=  */
     SP_TOK_LT,          /* <   */

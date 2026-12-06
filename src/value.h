@@ -17,6 +17,7 @@
 
 typedef struct SpString SpString;
 typedef struct SpArray SpArray;
+typedef struct SpHash SpHash;   /* CP-49 */
 typedef struct SpObject SpObject;
 typedef struct SpClass SpClass;
 typedef struct SpArena SpArena; /* CP-18 : deep-copy inter-arènes */
@@ -34,8 +35,11 @@ typedef enum {
     SP_VAL_NIL,
     SP_VAL_BOOL,
     SP_VAL_INT,
+    SP_VAL_DECIMAL,    /* CP-48 : décimal fixe COBOL, mantissa int64 à
+                        * l'échelle SP_DEC_SCALE (src/decimal.h) */
     SP_VAL_STRING,
     SP_VAL_ARRAY,
+    SP_VAL_HASH,       /* CP-49 : table associative à clés String */
     SP_VAL_OBJECT,
     SP_VAL_CLASS,
     SP_VAL_BLOCK        /* CP-25 : littéral de bloc */
@@ -46,8 +50,10 @@ typedef struct SpValue {
     union {
         bool boolean;
         int64_t integer;
+        int64_t decimal;    /* CP-48 : mantissa à l'échelle SP_DEC_SCALE */
         SpString *string;
         SpArray *array;
+        SpHash *hash;       /* CP-49 */
         SpObject *object;
         SpClass *klass;
         SpBlock *block; /* CP-25 */
@@ -58,10 +64,12 @@ typedef struct SpValue {
 SpValue sp_value_nil(void);
 SpValue sp_value_bool(bool b);
 SpValue sp_value_int(int64_t i);
+SpValue sp_value_decimal(int64_t mantissa); /* CP-48 */
 
 /* Constructeurs référentiels : le pointeur doit venir de l'arène. */
 SpValue sp_value_string(SpString *s);
 SpValue sp_value_array(SpArray *a);
+SpValue sp_value_hash(SpHash *h); /* CP-49 */
 SpValue sp_value_object(SpObject *o);
 SpValue sp_value_class(SpClass *k);
 SpValue sp_value_block(SpBlock *b); /* CP-25 */
@@ -80,8 +88,10 @@ bool sp_value_equal(SpValue x, SpValue y);
  * correspond pas — jamais d'accès au mauvais membre de l'union. */
 bool sp_value_as_bool(SpValue v, bool *out);
 bool sp_value_as_int(SpValue v, int64_t *out);
+bool sp_value_as_decimal(SpValue v, int64_t *out); /* CP-48 */
 bool sp_value_as_string(SpValue v, SpString **out);
 bool sp_value_as_array(SpValue v, SpArray **out);
+bool sp_value_as_hash(SpValue v, SpHash **out); /* CP-49 */
 bool sp_value_as_object(SpValue v, SpObject **out);
 bool sp_value_as_class(SpValue v, SpClass **out);
 bool sp_value_as_block(SpValue v, SpBlock **out); /* CP-25 */

@@ -13,6 +13,8 @@
 #include "builtins.h"
 #include "checked.h"
 #include "config.h"
+#include "decimal.h"
+#include "hash.h"
 #include "env.h"
 #include "object.h"
 #include "value.h"
@@ -191,6 +193,54 @@ static bool bc_arith(Bc *b, size_t pc, uint32_t op, SpValue a, SpValue c,
         *out = sp_value_string(res);
         return true;
     }
+    /* CP-48 : arithmétique décimale fixe si un opérande est décimal. */
+    if (a.tag == SP_VAL_DECIMAL || c.tag == SP_VAL_DECIMAL) {
+        int64_t da, db;
+        SpDecStatus dst;
+
+        if (a.tag == SP_VAL_DECIMAL) {
+            da = a.as.decimal;
+        } else if (sp_value_as_int(a, &x) &&
+                   sp_dec_from_int(x, &da) == SP_DEC_OK) {
+            /* promu */
+        } else {
+            bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                    "nombre attendu pour cette operation");
+            return false;
+        }
+        if (c.tag == SP_VAL_DECIMAL) {
+            db = c.as.decimal;
+        } else if (sp_value_as_int(c, &y) &&
+                   sp_dec_from_int(y, &db) == SP_DEC_OK) {
+            /* promu */
+        } else {
+            bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                    "nombre attendu pour cette operation");
+            return false;
+        }
+        switch (op) {
+        case OP_ADD: dst = sp_dec_add(da, db, &r); break;
+        case OP_SUB: dst = sp_dec_sub(da, db, &r); break;
+        case OP_MUL: dst = sp_dec_mul(da, db, &r); break;
+        case OP_DIV: dst = sp_dec_div(da, db, &r); break;
+        case OP_MOD: dst = sp_dec_mod(da, db, &r); break;
+        default:
+            bc_fail(b, SP_ERR_INTERNAL, 0, 0, "op arithmétique inconnu");
+            return false;
+        }
+        if (dst == SP_DEC_DIV_ZERO) {
+            bc_fail(b, SP_ERR_DIVIDE_BY_ZERO, bc_line(b, pc), 0,
+                    "division ou modulo par zero");
+            return false;
+        }
+        if (dst != SP_DEC_OK) {
+            bc_fail(b, SP_ERR_INTEGER_OVERFLOW, bc_line(b, pc), 0,
+                    "debordement arithmétique (decimal)");
+            return false;
+        }
+        *out = sp_value_decimal(r);
+        return true;
+    }
     if (!sp_value_as_int(a, &x) || !sp_value_as_int(c, &y)) {
         bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
                 "entier attendu pour cette operation");
@@ -247,6 +297,40 @@ static bool bc_cmp(Bc *b, size_t pc, uint32_t op, SpValue a, SpValue c,
         *out = sp_value_bool(r);
         return true;
     }
+    /* CP-48 : comparaison de décimaux (int promu, comparaison __int128
+     * pour éviter tout débordement de la promotion). */
+    if (a.tag == SP_VAL_DECIMAL || c.tag == SP_VAL_DECIMAL) {
+        __int128 x, y;
+        bool r;
+
+        if (a.tag == SP_VAL_DECIMAL) {
+            x = (__int128)a.as.decimal;
+        } else if (a.tag == SP_VAL_INT) {
+            x = (__int128)a.as.integer * SP_DEC_SCALE;
+        } else {
+            goto bc_cmp_unsupported;
+        }
+        if (c.tag == SP_VAL_DECIMAL) {
+            y = (__int128)c.as.decimal;
+        } else if (c.tag == SP_VAL_INT) {
+            y = (__int128)c.as.integer * SP_DEC_SCALE;
+        } else {
+            goto bc_cmp_unsupported;
+        }
+        switch (op) {
+        case OP_LT: r = x < y; break;
+        case OP_LE: r = x <= y; break;
+        case OP_GT: r = x > y; break;
+        case OP_GE: r = x >= y; break;
+        default:
+            bc_fail(b, SP_ERR_INTERNAL, 0, 0, "op comparaison inconnu");
+            return false;
+        }
+        *out = sp_value_bool(r);
+        return true;
+    }
+    goto bc_cmp_unsupported;
+bc_cmp_unsupported:
     bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
             "comparaison non supportée pour ces types");
     return false;
@@ -393,7 +477,8 @@ static bool bc_send(Bc *b, size_t pc, uint32_t sym, uint32_t argc,
         }
         return bc_push(b, out);
     }
-    if (recv.tag == SP_VAL_ARRAY || recv.tag == SP_VAL_STRING) {
+    if (recv.tag == SP_VAL_ARRAY || recv.tag == SP_VAL_STRING ||
+        recv.tag == SP_VAL_HASH) { /* CP-49 */
         SpBuiltinStatus st;
         bool ok = false;
         /* CP-43 : en bytecode, le bloc attaché est passé comme pc */
@@ -410,12 +495,14 @@ static bool bc_send(Bc *b, size_t pc, uint32_t sym, uint32_t argc,
                 !sp_intern_name(&b->prog->names, each_sym, &eb, &el) ||
                 sym != each_sym) {
                 bc_fail(b, SP_ERR_UNSUPPORTED, bc_line(b, pc), 0,
-                        "bloc attaché supporté uniquement sur Array#each");
+                        "bloc attaché supporté uniquement sur Array#each "
+                        "ou Hash#each");
                 return false;
             }
-            if (recv.tag != SP_VAL_ARRAY) {
+            if (recv.tag != SP_VAL_ARRAY && recv.tag != SP_VAL_HASH) {
                 bc_fail(b, SP_ERR_UNSUPPORTED, bc_line(b, pc), 0,
-                        "bloc attaché supporté uniquement sur Array#each");
+                        "bloc attaché supporté uniquement sur Array#each "
+                        "ou Hash#each");
                 return false;
             }
             if (!sp_value_as_block(blk, &bp)) {
@@ -524,6 +611,21 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                              ((uint64_t)b->bc->code[pc + 2] << 32);
 
                 if (!bc_push(b, sp_value_int((int64_t)v))) {
+                    return false;
+                }
+                pc += 3;
+            }
+            break;
+        case OP_PUSH_DEC: /* CP-48 */
+            if (pc + 2 >= b->bc->code_len) {
+                bc_fail(b, SP_ERR_INTERNAL, 0, 0, "PUSH_DEC tronqué");
+                return false;
+            }
+            {
+                uint64_t v = (uint64_t)b->bc->code[pc + 1] |
+                             ((uint64_t)b->bc->code[pc + 2] << 32);
+
+                if (!bc_push(b, sp_value_decimal((int64_t)v))) {
                     return false;
                 }
                 pc += 3;
@@ -658,7 +760,22 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
             SpValue x;
             int64_t v, r = 0;
 
-            if (!bc_pop(b, &x) || !sp_value_as_int(x, &v)) {
+            if (!bc_pop(b, &x)) {
+                return false;
+            }
+            if (x.tag == SP_VAL_DECIMAL) { /* CP-48 */
+                if (sp_dec_neg(x.as.decimal, &r) != SP_DEC_OK) {
+                    bc_fail(b, SP_ERR_INTEGER_OVERFLOW, bc_line(b, pc), 0,
+                            "debordement arithmétique (decimal)");
+                    return false;
+                }
+                if (!bc_push(b, sp_value_decimal(r))) {
+                    return false;
+                }
+                pc += 1;
+                break;
+            }
+            if (!sp_value_as_int(x, &v)) {
                 bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
                         "entier attendu (négation)");
                 return false;
@@ -768,6 +885,18 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                     sp_array_get(recv.as.array, (int64_t)norm, &r) != SP_INDEX_OK) {
                     r = sp_value_nil(); /* lecture hors bornes -> nil (Ruby) */
                 }
+            } else if (recv.tag == SP_VAL_HASH) { /* CP-49 */
+                SpString *ks = NULL;
+
+                if (idx.tag != SP_VAL_STRING ||
+                    !sp_value_as_string(idx, &ks)) {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "cle de hash : String attendue (MVP)");
+                    return false;
+                }
+                if (!sp_hash_get(recv.as.hash, ks, &r)) {
+                    r = sp_value_nil();
+                }
             } else {
                 bc_fail(b, SP_ERR_UNSUPPORTED, bc_line(b, pc), 0,
                         "index non supporté pour ce type");
@@ -783,12 +912,25 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
             if (!bc_pop(b, &val) || !bc_pop(b, &idx) || !bc_pop(b, &recv)) {
                 return false;
             }
-            if (recv.tag != SP_VAL_ARRAY || idx.tag != SP_VAL_INT) {
+            if (recv.tag == SP_VAL_HASH) { /* CP-49 */
+                SpString *ks = NULL;
+
+                if (idx.tag != SP_VAL_STRING ||
+                    !sp_value_as_string(idx, &ks)) {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "cle de hash : String attendue (MVP)");
+                    return false;
+                }
+                if (!sp_hash_set(b->arena, recv.as.hash, ks, val)) {
+                    bc_fail(b, SP_ERR_OUT_OF_MEMORY, bc_line(b, pc), 0,
+                            "arene saturee (hash)");
+                    return false;
+                }
+            } else if (recv.tag != SP_VAL_ARRAY || idx.tag != SP_VAL_INT) {
                 bc_fail(b, SP_ERR_INDEX, bc_line(b, pc), 0,
                         "index hors bornes");
                 return false;
-            }
-            {
+            } else {
                 SpIndexStatus st;
 
                 (void)sp_array_set_extend(b->arena, recv.as.array,
@@ -827,6 +969,42 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 }
                 b->sp -= a1;
                 if (!bc_push(b, sp_value_array(arr))) return false;
+                pc += 2;
+            }
+            break;
+        case OP_HASH_LIT: /* CP-49 : a1 paires (2*a1 valeurs sur la pile) */
+            a1 = b->bc->code[pc + 1];
+            {
+                SpHash *h = sp_hash_new(b->arena);
+                size_t i;
+
+                if (h == NULL) {
+                    bc_fail(b, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (hash)");
+                    return false;
+                }
+                if (b->sp < 2 * a1) {
+                    bc_fail(b, SP_ERR_INTERNAL, 0, 0, "pile insuffisante");
+                    return false;
+                }
+                for (i = 0; i < a1; i++) {
+                    SpValue k = b->stack[b->sp - 2 * a1 + 2 * i];
+                    SpValue v = b->stack[b->sp - 2 * a1 + 2 * i + 1];
+                    SpString *ks = NULL;
+
+                    if (k.tag != SP_VAL_STRING ||
+                        !sp_value_as_string(k, &ks)) {
+                        bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                                "cle de hash : String attendue (MVP)");
+                        return false;
+                    }
+                    if (!sp_hash_set(b->arena, h, ks, v)) {
+                        bc_fail(b, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                                "arene (hash lit)");
+                        return false;
+                    }
+                }
+                b->sp -= 2 * a1;
+                if (!bc_push(b, sp_value_hash(h))) return false;
                 pc += 2;
             }
             break;

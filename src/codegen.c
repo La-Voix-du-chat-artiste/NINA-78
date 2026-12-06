@@ -197,6 +197,10 @@ static bool cg_expr(Cg *g, SpNodeId id)
         return cg_op(g, OP_PUSH_INT, n) &&
                cg_emit(g, (uint32_t)((uint64_t)n->ival & 0xFFFFFFFFu)) &&
                cg_emit(g, (uint32_t)(((uint64_t)n->ival >> 32) & 0xFFFFFFFFu));
+    case SP_NODE_DEC_LIT: /* CP-48 */
+        return cg_op(g, OP_PUSH_DEC, n) &&
+               cg_emit(g, (uint32_t)((uint64_t)n->ival & 0xFFFFFFFFu)) &&
+               cg_emit(g, (uint32_t)(((uint64_t)n->ival >> 32) & 0xFFFFFFFFu));
     case SP_NODE_STR_LIT: {
         uint32_t idx;
 
@@ -427,6 +431,18 @@ static bool cg_expr(Cg *g, SpNodeId id)
             count++;
         }
         return cg_op(g, OP_ARRAY_LIT, n) && cg_u32(g, (uint32_t)count);
+    }
+    case SP_NODE_HASH_LIT: { /* CP-49 : paires clé,valeur dans l'ordre */
+        size_t count = 0;
+
+        for (c = n->first_child; c != SP_NODE_INVALID;
+             c = sp_ast_get(g->ast, c)->next_sibling) {
+            if (!cg_expr(g, c)) {
+                return false;
+            }
+            count++;
+        }
+        return cg_op(g, OP_HASH_LIT, n) && cg_u32(g, (uint32_t)(count / 2));
     }
     case SP_NODE_BLOCK_LIT: {
         /* layout : JMP fin ; body_start: <corps> PUSH_NIL RETURN ;

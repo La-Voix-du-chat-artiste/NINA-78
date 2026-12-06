@@ -156,6 +156,7 @@ const char *sp_node_kind_name(SpNodeKind kind)
     case SP_NODE_NEXT:        return "next";
     case SP_NODE_EXPR_STMT:   return "expr_stmt";
     case SP_NODE_INT_LIT:     return "int_lit";
+    case SP_NODE_DEC_LIT:     return "dec_lit"; /* CP-48 */
     case SP_NODE_STR_LIT:     return "str_lit";
     case SP_NODE_NIL_LIT:     return "nil";
     case SP_NODE_TRUE_LIT:    return "true";
@@ -170,6 +171,7 @@ const char *sp_node_kind_name(SpNodeKind kind)
     case SP_NODE_METHOD_CALL: return "method_call";
     case SP_NODE_INDEX:       return "index";
     case SP_NODE_ARRAY_LIT:   return "array_lit";
+    case SP_NODE_HASH_LIT:    return "hash_lit"; /* CP-49 */
     case SP_NODE_UNARY:       return "unary";
     case SP_NODE_BINARY:      return "binary";
     case SP_NODE_ASSIGN:      return "assign";
@@ -254,6 +256,9 @@ static void dump_node(const SpAst *ast, SpNodeId id, size_t depth,
         break;
     case SP_NODE_INT_LIT:
         fprintf(out, " %lld", (long long)n->ival);
+        break;
+    case SP_NODE_DEC_LIT: /* CP-48 */
+        fprintf(out, " %lld(dec)", (long long)n->ival);
         break;
     case SP_NODE_STR_LIT:
         fputs(" ", out);

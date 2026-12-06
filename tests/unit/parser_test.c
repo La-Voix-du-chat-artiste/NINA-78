@@ -679,10 +679,12 @@ static void test_parser_fixtures(void)
     check_fixture("int_literal_too_large", SP_ERR_INTEGER_OVERFLOW);
     check_fixture("int64_min_negated", SP_ERR_INTEGER_OVERFLOW);
     check_fixture("unsupported_super", SP_ERR_SYNTAX);
-    check_fixture("unsupported_float_literal", SP_ERR_SYNTAX);
+    /* CP-48 : les littéraux décimaux sont désormais supportés
+     * (décimal fixe COBOL) ; plus de fixture d'erreur associée. */
     /* CP-23 : '{' et '|' lexient désormais (blocs) ; ces sources
      * échouent au PARSE (pas de production hash / '|' binaire). */
-    check_fixture("lex_brace", SP_ERR_SYNTAX);
+    /* CP-49 : '{' est un littéral de hash valide ; plus de fixture
+     * d'erreur lex_brace. */
     check_fixture("lex_pipe", SP_ERR_SYNTAX);
 }
 

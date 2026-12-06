@@ -5,6 +5,8 @@
 
 #include "parser.h"
 
+#include "decimal.h"
+
 /* ---------------------------------------------------------------- */
 /* Gestion des tokens                                                */
 /* ---------------------------------------------------------------- */
@@ -228,6 +230,57 @@ static SpNodeId parse_int_tok(SpParser *p, const SpToken *t)
     return id;
 }
 
+/* CP-48 — littéral décimal : texte "int.frac" (chiffres sans `_`).
+ * mantissa = int * 10^9 + frac complétée à 9 chiffres, calculée en
+ * __int128 puis validée contre int64. */
+static SpNodeId parse_dec_tok(SpParser *p, const SpToken *t)
+{
+    __int128 v = 0;
+    size_t i;
+    size_t dot = t->text_len; /* position du '.' */
+    SpNodeId id;
+
+    for (i = 0; i < t->text_len; i++) {
+        if (t->text[i] == '.') {
+            dot = i;
+            break;
+        }
+    }
+    for (i = 0; i < t->text_len; i++) {
+        if (i == dot) {
+            continue;
+        }
+        v = v * 10 + (t->text[i] - '0');
+    }
+    /* complète la partie fractionnaire à 9 chiffres */
+    {
+        size_t frac = t->text_len - dot - 1;
+
+        if (frac > SP_DEC_SCALE_DIGITS) {
+            fail(p, SP_ERR_LIMIT, t,
+                 "litteral decimal avec plus de %d chiffres apres la virgule",
+                 SP_DEC_SCALE_DIGITS);
+            return SP_NODE_INVALID;
+        }
+        while (frac < SP_DEC_SCALE_DIGITS) {
+            v *= 10;
+            frac++;
+        }
+    }
+    if (v > (__int128)INT64_MAX) {
+        fail(p, SP_ERR_INTEGER_OVERFLOW, t,
+             "litteral decimal trop grand pour la mantissa int64");
+        return SP_NODE_INVALID;
+    }
+    id = node_new(p, SP_NODE_DEC_LIT, t);
+    if (id == SP_NODE_INVALID) {
+        return SP_NODE_INVALID;
+    }
+    sp_ast_get(p->ast, id)->ival = (int64_t)v;
+    finish(p, id, t->offset);
+    return id;
+}
+
 static SpNodeId parse_expr(SpParser *p);
 static SpNodeId parse_statement(SpParser *p);
 /* CP-23 — blocs (DISCOVERY.md §16) : déclarations anticipées. */
@@ -276,6 +329,122 @@ static bool parse_args(SpParser *p, SpNodeId owner, SpTokenKind close,
  * `{|| corps }` (zéro paramètre). Le '{' courant est consommé ici.
  * Produit un noeud SP_NODE_BLOCK_LIT : enfants PARAM* (ordre source)
  * puis un unique BLOCK (corps). */
+/* CP-49 — `{` en position d'expression : hash littéral si la première
+ * paire contient `=>` (ou hash vide `{}`), bloc sinon. Scan spéculatif
+ * avec restauration complète de l'état lexer/parser. */
+static SpNodeId parse_brace_lit(SpParser *p)
+{
+    SpLexer saved_lx = p->lx;
+    SpToken saved_cur = p->cur;
+    SpToken saved_pend = p->pending;
+    bool saved_has = p->has_pending;
+    size_t saved_end = p->end_off;
+    bool saved_failed = p->failed;
+    SpDiag saved_diag = *p->diag;
+    SpToken t = p->cur; /* '{' */
+    SpNodeId id;
+
+    if (!advance(p)) {
+        return SP_NODE_INVALID;
+    }
+    if (!skip_newlines(p)) {
+        return SP_NODE_INVALID;
+    }
+    if (p->cur.kind == SP_TOK_RBRACE) {
+        /* `{}` : hash vide (convention Ruby) */
+        if (!advance(p)) {
+            return SP_NODE_INVALID;
+        }
+        id = node_new(p, SP_NODE_HASH_LIT, &t);
+        if (id == SP_NODE_INVALID) {
+            return SP_NODE_INVALID;
+        }
+        finish(p, id, t.offset);
+        return id;
+    }
+    {
+        SpNodeId key = parse_expr(p);
+
+        if (key == SP_NODE_INVALID || !check_pending(p, key)) {
+            goto restore_block;
+        }
+        if (p->cur.kind == SP_TOK_FATARROW) {
+            /* littéral de hash : paires clé => valeur */
+            id = node_new(p, SP_NODE_HASH_LIT, &t);
+            if (id == SP_NODE_INVALID) {
+                return SP_NODE_INVALID;
+            }
+            if (!advance(p)) { /* consomme '=>' */
+                return SP_NODE_INVALID;
+            }
+            {
+                SpNodeId val = parse_expr(p);
+
+                if (val == SP_NODE_INVALID || !check_pending(p, val) ||
+                    !add_kid(p, id, key, &t) || !add_kid(p, id, val, &t)) {
+                    return SP_NODE_INVALID;
+                }
+            }
+            for (;;) {
+                if (!skip_newlines(p)) {
+                    return SP_NODE_INVALID;
+                }
+                if (p->cur.kind != SP_TOK_COMMA) {
+                    break;
+                }
+                if (!advance(p) || !skip_newlines(p)) {
+                    return SP_NODE_INVALID;
+                }
+                {
+                    SpNodeId k2 = parse_expr(p);
+                    SpNodeId v2;
+
+                    if (k2 == SP_NODE_INVALID || !check_pending(p, k2)) {
+                        return SP_NODE_INVALID;
+                    }
+                    if (p->cur.kind != SP_TOK_FATARROW) {
+                        fail(p, SP_ERR_SYNTAX, &p->cur,
+                             "'=>' attendu dans un littéral de hash");
+                        return SP_NODE_INVALID;
+                    }
+                    if (!advance(p)) {
+                        return SP_NODE_INVALID;
+                    }
+                    v2 = parse_expr(p);
+                    if (v2 == SP_NODE_INVALID || !check_pending(p, v2) ||
+                        !add_kid(p, id, k2, &t) ||
+                        !add_kid(p, id, v2, &t)) {
+                        return SP_NODE_INVALID;
+                    }
+                }
+            }
+            if (!skip_newlines(p)) {
+                return SP_NODE_INVALID;
+            }
+            if (p->cur.kind != SP_TOK_RBRACE) {
+                fail(p, SP_ERR_SYNTAX, &p->cur,
+                     "'}' attendu à la fin d'un littéral de hash");
+                return SP_NODE_INVALID;
+            }
+            if (!advance(p)) {
+                return SP_NODE_INVALID;
+            }
+            finish(p, id, t.offset);
+            return id;
+        }
+    }
+restore_block:
+    /* pas un hash : restaurer et parser comme bloc (CP-23) */
+    p->lx = saved_lx;
+    p->cur = saved_cur;
+    p->pending = saved_pend;
+    p->has_pending = saved_has;
+    p->end_off = saved_end;
+    p->failed = saved_failed;
+    *p->diag = saved_diag;
+    return parse_block_lit(p);
+}
+
 static SpNodeId parse_block_lit(SpParser *p)
 {
     SpToken t = p->cur; /* '{' */
@@ -389,13 +558,20 @@ static SpNodeId parse_primary(SpParser *p)
 
     switch (t.kind) {
     case SP_TOK_LBRACE:
-        /* CP-23 : littéral de bloc en position d'expression. */
-        return parse_block_lit(p);
+        /* CP-23 : littéral de bloc en position d'expression.
+         * CP-49 : `{ "k" => v }` est un littéral de hash — désambiguation
+         * par scan spéculatif (lookahead `=>`), restauration sinon. */
+        return parse_brace_lit(p);
     case SP_TOK_INTEGER:
         if (!advance(p)) {
             return SP_NODE_INVALID;
         }
         return parse_int_tok(p, &t);
+    case SP_TOK_DECIMAL: /* CP-48 : décimal fixe façon COBOL */
+        if (!advance(p)) {
+            return SP_NODE_INVALID;
+        }
+        return parse_dec_tok(p, &t);
     case SP_TOK_STRING:
         if (!advance(p)) {
             return SP_NODE_INVALID;

@@ -53,6 +53,8 @@ typedef enum {
     OP_ACTOR_RECEIVE,
     OP_ACTOR_DRAIN,
     OP_HALT,
+    OP_PUSH_DEC,       /* CP-48 : u64 mantissa décimale (échelle 10^9) */
+    OP_HASH_LIT,       /* CP-49 : u32 n paires (2n valeurs sur la pile) */
     OP_KIND_COUNT
 } SpOp;
 

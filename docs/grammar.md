@@ -11,6 +11,7 @@
 |---|---|---|
 | `NEWLINE` | `\n` ou `\r\n` | CRLF compte pour un seul newline |
 | `INTEGER` | `[1-9] [0-9_]*` ou `0` | décimal uniquement ; zéro de tête autre que `0` refusé ; magnitude bornée à `2^63` (voir §5) |
+| `DECIMAL` | `INTEGER "." [0-9] [0-9_]*` | CP-48 : décimal fixe façon COBOL (mantissa int64, échelle 10^9) ; max 9 chiffres après la virgule ; `1.foo` reste `INTEGER` + appel de méthode |
 | `STRING` | `"..."` | pas d'interpolation ; échappements `\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\0` seulement (`\\r` ajouté en CP-30 pour le CRLF HTTP) ; NUL brut refusé |
 | `IVAR` | `@ [a-z_][a-z0-9_]*` | |
 | `CLASS_NAME` | `[A-Z][A-Za-z0-9_]*` | seules constantes du langage |
@@ -71,11 +72,12 @@ postfix          = primary { "[" expression "]"
                            | "." METHOD_NAME [ "(" [ arg_list ] ")" ]
                                           [ block_lit ]
                            | block_lit } ;
-primary          = INTEGER | STRING | "nil" | "true" | "false"
+primary          = INTEGER | DECIMAL | STRING | "nil" | "true" | "false"
                  | "self" | METHOD_NAME [ "(" [ arg_list ] ")" ] [ block_lit ]
                  | IVAR | CLASS_NAME
                  | "(" expression ")"
                  | "[" [ arg_list ] "]"
+                 | hash_lit
                  | block_lit
                  | "old" "(" expression ")"
                  | "result" ;
@@ -385,6 +387,22 @@ NINA-78 `while` ≈ 4× CRuby 4.0.10 (tree-walking vs VM à bytecode) et
 Hors fixtures golden (non déterministe).
 
 ---
+
+## 9bis. Hash (CP-49, DISCOVERY.md §23)
+
+```
+hash_lit = "{" [ pair { "," pair } ] "}" ;
+pair     = expression "=>" expression ;   /* clé : String uniquement */
+```
+
+- `{}` = hash vide ; `{ "k" => v, ... }` = littéral de hash (le parser
+  distingue du bloc par le `=>` après la première expression).
+- `h["k"]` -> valeur ou `nil` si absente ; `h["k"] = v` insère/écrase.
+- Méthodes : `length`/`size`, `has_key(k)`, `keys`, `values` (tableaux
+  dans l'ordre d'insertion), `each { |k, v| ... }` (acteur-par-entrée).
+- Clé non-String -> `SP_ERR_TYPE`. Égalité de hash : identité. Un Hash
+  est deep-copiable entre acteurs (contrairement aux objets).
+- Graphe : Hash de listes d'adjacence, `g["a"] = ["b", "c"]` (LIM-051).
 
 ## 10. Réseau réel : sockets TCP (CP-30)
 
