@@ -1,4 +1,4 @@
-# NINA-78 — no threads, no GC, no data races: actors, contracts, arena
+# NINA-78 — actors over threads, contracts over tests, arena over GC
 
 > **Every TCP connection is an actor, every method carries a contract,
 > and your `.rb` ships as a sub-kilobyte bytecode file — with a built-in
