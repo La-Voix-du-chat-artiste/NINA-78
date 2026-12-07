@@ -1250,6 +1250,11 @@ static SpNodeId parse_block_until(SpParser *p, const SpTokenKind *stops,
         bool stop = false;
         SpNodeId st;
 
+        /* ISS-056 : ignorer les NEWLINE (lignes vides / commentaires)
+         * entre les instructions d'un bloc. */
+        if (!skip_newlines(p)) {
+            return SP_NODE_INVALID;
+        }
         if (p->cur.kind == SP_TOK_EOF) {
             break;
         }

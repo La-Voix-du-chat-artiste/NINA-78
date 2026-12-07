@@ -19,6 +19,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1048,6 +1049,10 @@ static bool fn_tcp_read(SpBuiltinCtx *x)
             }
             continue; /* main hors acteur : poll bloquant puis retry */
         }
+        if (errno == ECONNRESET || errno == EPIPE) {
+            n = 0; /* ISS-057 : reset client = EOF, pas un crash */
+            break;
+        }
         sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
                     "read() a echoue : %s", strerror(errno));
         return false;
@@ -1084,6 +1089,9 @@ static bool fn_tcp_write(SpBuiltinCtx *x)
                 return false; /* yield : message re-joué plus tard */
             }
             continue; /* main hors acteur : poll bloquant puis retry */
+        }
+        if (n < 0 && (errno == ECONNRESET || errno == EPIPE)) {
+            break; /* ISS-057 : reset client = fin de connexion, pas un crash */
         }
         if (n <= 0) {
             sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
@@ -1280,6 +1288,36 @@ static bool fn_actor_memory_used(SpBuiltinCtx *x)
  * code par COW et communique par socketpair (g_fork_fd). */
 static int g_fork_parent_fd = -1;
 static int g_fork_child_fd = -1;
+/* CP-55 : table pid -> socketpair (supervision multi-workers). */
+#define SP_FORK_MAX 64
+static struct {
+    pid_t pid;
+    int fd;
+} g_fork_tab[SP_FORK_MAX];
+
+static int fork_tab_add(pid_t pid, int fd)
+{
+    size_t i;
+    for (i = 0; i < SP_FORK_MAX; i++) {
+        if (g_fork_tab[i].pid == 0) {
+            g_fork_tab[i].pid = pid;
+            g_fork_tab[i].fd = fd;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int fork_tab_fd(pid_t pid)
+{
+    size_t i;
+    for (i = 0; i < SP_FORK_MAX; i++) {
+        if (g_fork_tab[i].pid == pid) {
+            return g_fork_tab[i].fd;
+        }
+    }
+    return -1;
+}
 
 static bool fork_write_all(int fd, const void *buf, size_t len)
 {
@@ -1396,6 +1434,9 @@ static bool fn_actor_fork(SpBuiltinCtx *x)
                     "socketpair() a echoue : %s", strerror(errno));
         return false;
     }
+    /* évite que l'enfant ne re-affiche le tampon stdout hérité */
+    (void)fflush(stdout);
+    (void)fflush(stderr);
     pid = fork();
     if (pid < 0) {
         sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
@@ -1413,6 +1454,11 @@ static bool fn_actor_fork(SpBuiltinCtx *x)
     }
     (void)close(sv[1]);
     g_fork_parent_fd = sv[0];
+    if (fork_tab_add(pid, sv[0]) != 0) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "table fork pleine (max %d)", SP_FORK_MAX);
+        return false;
+    }
     *x->out = sp_value_int((int64_t)pid);
     return true;
 }
@@ -1421,12 +1467,17 @@ static bool fn_actor_fork(SpBuiltinCtx *x)
 static bool fn_actor_fork_send(SpBuiltinCtx *x)
 {
     int64_t h;
-    if (g_fork_parent_fd < 0 || !sp_value_as_int(x->args[0], &h) || h <= 0) {
+    int fd;
+    if (!sp_value_as_int(x->args[0], &h) || h <= 0) {
         sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
                     "actor_fork_send attend un pid > 0 (parent uniquement)");
         return false;
     }
-    if (!fork_send_value(g_fork_parent_fd, x->args[1], x->arena)) {
+    fd = fork_tab_fd((pid_t)h);
+    if (fd < 0) {
+        fd = g_fork_parent_fd; /* repli mono-worker */
+    }
+    if (fd < 0 || !fork_send_value(fd, x->args[1], x->arena)) {
         sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
                     "actor_fork_send : ecriture socketpair echouee");
         return false;
@@ -1447,6 +1498,30 @@ static bool fn_actor_fork_receive(SpBuiltinCtx *x)
     if (!fork_recv_value(fd, x->arena, x->out)) {
         sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
                     "actor_fork_receive : lecture socketpair echouee (EOF ?)");
+        return false;
+    }
+    return true;
+}
+
+/* CP-55 : actor_fork_recv(pid) -> valeur (parent : socketpair du worker). */
+static bool fn_actor_fork_recv(SpBuiltinCtx *x)
+{
+    int64_t h;
+    int fd;
+    if (!sp_value_as_int(x->args[0], &h) || h <= 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "actor_fork_recv attend un pid > 0");
+        return false;
+    }
+    fd = fork_tab_fd((pid_t)h);
+    if (fd < 0) {
+        sp_diag_set(x->diag, SP_ERR_NAME, x->line, x->col,
+                    "pid inconnu : %lld", (long long)h);
+        return false;
+    }
+    if (!fork_recv_value(fd, x->arena, x->out)) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "actor_fork_recv : lecture echouee (EOF ?)");
         return false;
     }
     return true;
@@ -1486,6 +1561,52 @@ static bool fn_actor_fork_wait(SpBuiltinCtx *x)
         return false;
     }
     *x->out = sp_value_int(WIFEXITED(status) ? WEXITSTATUS(status) : 128);
+    return true;
+}
+
+/* CP-55 : actor_fork_check(pid) -> -1 si l'enfant tourne encore, sinon
+ * son code de sortie (waitpid WNOHANG, non bloquant — pour la boucle de
+ * supervision). */
+static bool fn_actor_fork_check(SpBuiltinCtx *x)
+{
+    int64_t h;
+    int status = 0;
+    pid_t r;
+    if (!sp_value_as_int(x->args[0], &h) || h <= 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "actor_fork_check attend un pid > 0");
+        return false;
+    }
+    r = waitpid((pid_t)h, &status, WNOHANG);
+    if (r == 0) {
+        *x->out = sp_value_int(-1);
+        return true;
+    }
+    if (r < 0) {
+        *x->out = sp_value_int(-2); /* plus de tel enfant (déjà récolté) */
+        return true;
+    }
+    *x->out = sp_value_int(WIFEXITED(status) ? WEXITSTATUS(status) : 128);
+    return true;
+}
+
+/* CP-55 : actor_fork_kill(pid) -> nil : SIGTERM (arrêt gracieux, base
+ * du hot restart). */
+static bool fn_actor_fork_kill(SpBuiltinCtx *x)
+{
+    int64_t h;
+    if (!sp_value_as_int(x->args[0], &h) || h <= 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "actor_fork_kill attend un pid > 0");
+        return false;
+    }
+    if (kill((pid_t)h, SIGTERM) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "kill(%lld) a echoue : %s", (long long)h,
+                    strerror(errno));
+        return false;
+    }
+    *x->out = sp_value_nil();
     return true;
 }
 
@@ -1546,8 +1667,11 @@ static const SpBuiltinInfo k_builtins[] = {
     { "actor_fork",         10, SP_RECV_NONE, 0, 0, fn_actor_fork,        NULL },
     { "actor_fork_send",    15, SP_RECV_NONE, 2, 2, fn_actor_fork_send,   NULL },
     { "actor_fork_receive", 18, SP_RECV_NONE, 0, 0, fn_actor_fork_receive, NULL },
+    { "actor_fork_recv",    15, SP_RECV_NONE, 1, 1, fn_actor_fork_recv,    NULL },
     { "actor_fork_reply",   16, SP_RECV_NONE, 1, 1, fn_actor_fork_reply,  NULL },
     { "actor_fork_wait",    15, SP_RECV_NONE, 1, 1, fn_actor_fork_wait,   NULL },
+    { "actor_fork_check",   16, SP_RECV_NONE, 1, 1, fn_actor_fork_check,  NULL },
+    { "actor_fork_kill",    15, SP_RECV_NONE, 1, 1, fn_actor_fork_kill,   NULL },
     { "actor_fork_exit",    15, SP_RECV_NONE, 1, 1, fn_actor_fork_exit,   NULL },
 
     /* String (CP-10) */

@@ -681,8 +681,11 @@ static bool is_builtin_name(const SpAstNode *n)
                                                /* CP-54 step 2 : fork-per-actor */
                                                "actor_fork", "actor_fork_send",
                                                "actor_fork_receive",
+                                               "actor_fork_recv",
                                                "actor_fork_reply",
                                                "actor_fork_wait",
+                                               "actor_fork_check",
+                                               "actor_fork_kill",
                                                "actor_fork_exit" };
     size_t i;
 

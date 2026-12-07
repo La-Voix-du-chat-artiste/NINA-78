@@ -55,4 +55,7 @@ Nouveau builtin : `"a,b".split(",")` -> `["a", "b"]`. Séparateur littéral
 - Valeur d'header tronquée au premier `':'` après le nom (`LIM-042`).
 - Pas de `require` : `tests/run_regal.sh` concatène `examples/regal.rb`
   + `examples/regal_app.rb` (LIM-043).
-- Sockets bloquants, un seul thread OS, `Connection: close` (LIM-041).
+- Sockets bloquants, un seul thread OS (LIM-041).
+- CP-55 : **keep-alive HTTP/1.1** — la connexion reste ouverte tant que le
+  client n'envoie pas `Connection: close` (plafond 100 requêtes/connexion) ;
+  test : `tests/run_regal_ka.sh` + `tests/regal_keepalive.rb`.

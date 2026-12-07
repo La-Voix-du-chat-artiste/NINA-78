@@ -510,6 +510,14 @@ connexion) **8 349 req/s à -c 1, 21 813 req/s à -c 10, 0 échec** ;
 puma 8.1.4 (ruby 4.0.10) 7 190 req/s à -c 1, 5 975 req/s à -c 10.
 Détails : `DEVLOG.md` (CP-30 suite 2), `docs/grammar.md` §10.
 
+**CP-56 — REGAL vs puma, page 100 Ko + 16 images (set complet)** :
+REGAL compilé **216-240 ms** vs puma **247-269 ms** (17 URLs x 20,
+~162 Mo). **req/sec classique** (`ab -c 10`, 0 failed) : REGAL compilé
+**6 259 req/s (-n 50), 8 348 req/s (-n 300)** vs puma **3 895 / 4 948
+req/s**. Keep-alive HTTP/1.1 (CP-55), reset client toléré (ISS-057
+fixé). Détails : `DEVLOG.md` CP-55/56, `tests/run_www_bench.sh`,
+`tests/run_reqsec_bench.sh`.
+
 ## REGAL : mini-framework web « Rack-like » (CP-31)
 
 Inspiré de la [SPEC Rack](https://rack.github.io/rack/main/SPEC_rdoc.html),

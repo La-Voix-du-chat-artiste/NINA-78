@@ -70,17 +70,28 @@ class RegalApp
   # Un acteur par connexion : la classe app est spawnée avec le
   # descripteur dans sa mailbox. handle lit la requête, construit
   # l'env, appelle call(env), sérialise le triplet.
+  # CP-55 : keep-alive HTTP/1.1 — la connexion reste ouverte tant que
+  # le client n'envoie pas `Connection: close` (plafond 100 requêtes
+  # par connexion, comme puma `max_keep_alive`).
   def handle
     fd = actor_receive()
-    raw = tcp_read(fd, 65536)
-    if raw.length == 0
-      tcp_write(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-      tcp_close(fd)
-      return nil
+    n = 0
+    while n < 100
+      raw = tcp_read(fd, 65536)
+      if raw.length == 0
+        tcp_close(fd)
+        return nil
+      end
+      req = self.parse_request(raw, fd)
+      do_close = req.header("Connection") == " close" || req.version != "HTTP/1.1"
+      triple = self.call(req)
+      self.write_response(fd, triple[0], triple[1], triple[2], do_close)
+      n = n + 1
+      if do_close
+        tcp_close(fd)
+        return nil
+      end
     end
-    req = self.parse_request(raw, fd)
-    triple = self.call(req)
-    self.write_response(fd, triple[0], triple[1], triple[2])
     tcp_close(fd)
   end
 
@@ -117,7 +128,8 @@ class RegalApp
   end
 
   # Sérialise [status, headers, body] en réponse HTTP/1.1.
-  def write_response(fd, status, headers, body)
+  # CP-55 : `Connection: keep-alive` sauf si `close` demandé.
+  def write_response(fd, status, headers, body, close)
     head = "HTTP/1.1 " + to_s(status) + " " + self.reason(status) + "\r\n"
     length = 0
     i = 0
@@ -126,7 +138,11 @@ class RegalApp
       i = i + 1
     end
     head = head + "Content-Length: " + to_s(length) + "\r\n"
-    head = head + "Connection: close\r\n"
+    if close
+      head = head + "Connection: close\r\n"
+    else
+      head = head + "Connection: keep-alive\r\n"
+    end
     i = 0
     while i < headers.length
       pair = headers[i]

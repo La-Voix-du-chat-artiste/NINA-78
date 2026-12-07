@@ -707,3 +707,47 @@ Risques : LIM-056/057/058 (`docs/limitations.md`).
 Bug trouvé en passant : le gabarit C de `compile` n'initialisait pas
 `actor_heap_bytes`/`threads` -> valeur garbage -> échec des gros `each`
 en binaire compilé ; corrigé (champs initialisés explicitement).
+
+## CP-55 — REGAL : keep-alive HTTP/1.1
+
+`RegalApp#handle` boucle sur la connexion (plafond 100 requêtes) tant que
+le client n'envoie pas `Connection: close` ; `write_response` émet
+`Connection: keep-alive` sinon. Test : `tests/run_regal_ka.sh`
+(3 requêtes sur une même connexion puis close) — TOUT OK.
+Bug lexer trouvé en passant : ISS-056 (commentaire `#` dans un bloc).
+
+### CP-55 — clustering + supervision + hot restart (PoC façon puma)
+
+Nouveaux builtins : `actor_fork_check(pid)` (waitpid WNOHANG, -1 = vivant),
+`actor_fork_kill(pid)` (SIGTERM), `actor_fork_recv(pid)` (réponse d'un
+worker précis), table pid->socketpair. `examples/supervisor_demo.rb` :
+3 workers forkés, boucle de supervision (re-fork des morts), hot restart
+(SIGTERM + wait + re-fork) — sortie propre, 29 suites OK. Bug stdio
+corrigé : fflush avant fork (tampon stdout hérité).
+
+## CP-56 — benchmark ensemble page HTML 100 Ko + 16 images 500 Ko (REGAL vs puma)
+
+`www/index.html` (100 Ko) référence img0..img15 comme ressources <img> ;
+le client (`tests/www_client.rb`) sert l'ensemble des 17 URLs x 20
+itérations (~162 Mo) en `Connection: close`, wall `clock_ms()` :
+REGAL compilé **216-240 ms**, puma (ruby 4.0.10) **247-269 ms** — REGAL
+en tête sur le set complet. Scripts : `tests/gen_www_page.sh`,
+`tests/run_www_bench.sh`.
+
+### CP-56 — req/sec classique (ab -c 1, page 100 Ko) : REGAL vs puma
+
+ab -n 50 / -n 300, 0 failed : REGAL compilé **2 510-3 089 / 2 906-4 662
+req/s**, puma (ruby 4.0.10) **2 137-2 587 / 1 770-2 249 req/s**. Note :
+keep-alive HTTP/1.1 tient la connexion ouverte ; HTTP/1.0 (ab sans -k)
+ferme après la réponse. Robustesse : un reset client (ab -c 10) crash
+l'acteur connexion et propage au serveur — à isoler (ISS à ouvrir).
+Scripts : `tests/run_reqsec_bench.sh`.
+
+## CP-56 (fixes) — ISS-056 + ISS-057 corrigés
+
+- ISS-056 : lignes vides/commentaires dans un bloc -> `parse_block_until`
+  skippe désormais les NEWLINE entre instructions (parser.c).
+- ISS-057 : `ECONNRESET`/`EPIPE` = EOF sur tcp_read/tcp_write ; le serveur
+  REGAL ne meurt plus sur un reset client.
+- Re-bench ab -c 10 (page 100 Ko) : REGAL compilé **6 259 / 8 348 req/s**
+  (-n 50 / -n 300, 0 failed) vs puma **3 895 / 4 948 req/s**.
