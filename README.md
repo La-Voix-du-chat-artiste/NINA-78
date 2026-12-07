@@ -1,4 +1,6 @@
-# NINA-78 — actors over threads, contracts over tests, arena over GC
+# NINA-78: Ruby, with twists…
+
+**Actors over threads · Contracts over tests · Arena over GC**
 
 > **Every TCP connection is an actor, every method carries a contract,
 > and your `.rb` ships as a sub-kilobyte bytecode file — with a built-in
