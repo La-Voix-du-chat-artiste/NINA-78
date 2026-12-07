@@ -67,6 +67,14 @@ int sp_run_source_mode(const char *source, const char *name,
         sp_vm_destroy(&vm);
         return sp_exit_code(code);
     }
+    /* CP-51 : AST + programme partagés read-only avec tous les acteurs
+     * (DISCOVERY.md §25) — l'éval ne mutate jamais l'AST après resolve. */
+    actor_sys.shared_ast = &ast;
+    actor_sys.shared_prog = &prog_table;
+    /* CP-51 : les chaînes littérales sont internées dans l'arène du
+     * superviseur, partagée read-only par toutes les VMs d'acteurs. */
+    prog_table.lit_arena = &vm.arena;
+    prog_table.lit_arena_ready = true;
     if (dump_ast) {
         sp_ast_dump(&ast, stdout, SP_MAX_NODES);
         sp_actor_system_destroy(&actor_sys);

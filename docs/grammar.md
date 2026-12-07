@@ -289,6 +289,9 @@ uniquement des **builtins** (pas de nouveaux mots-clés ni productions) :
 | `actor_spawn("NomClasse", "methode")` | crée un acteur (VM + arène privées), lui dépose un message « start », et retourne le handle (entier) ; la méthode de la classe est exécutée dans la VM de l'acteur au premier tour du scheduler. **Pas de bloc, pas de `def` top-level** (grammaire gelée : `def` uniquement dans une classe) | `SP_ERR_LIMIT` si `SP_ACTOR_MAX` atteint ; `SP_ERR_NAME` (8) si la classe/méthode n'existe pas (crash de l'acteur au premier tour) |
 | `actor_send(h, value)` | deep-copy de `value` dans la mailbox de l'acteur `h` (jamais de pointeur partagé) | `SP_ERR_ACTOR_DEAD` (20) si acteur terminé ; `SP_ERR_MAILBOX_FULL` (19) si pleine ; `SP_ERR_OUT_OF_MEMORY` si la copie échoue ; `SP_ERR_UNSUPPORTED` si objet/classe |
 | `actor_receive()` | dépile le prochain message (FIFO) de la mailbox de l'acteur courant | `SP_ERR_LIMIT` (16) si mailbox vide (crash de l'acteur) ; `SP_ERR_UNSUPPORTED` hors d'un acteur |
+| `actor_memory_used(h)` | CP-50 : octets utilisés par l'arène **privée** de l'acteur `h` (le pool partagé superviseur n'est pas compté, DISCOVERY.md §24.6) | `SP_ERR_NAME` (8) si handle inconnu ; `SP_ERR_TYPE` si non entier |
+
+Option CLI CP-50 : `--actor-heap-bytes=N` limite l'arène privée de **chaque acteur** à N octets (0 = hérite de `--heap-bytes`) ; dépassement -> crash propre de l'acteur (`SP_ERR_OUT_OF_MEMORY`, 17), superviseur notifié, scheduler continue.
 
 Règles :
 

@@ -295,10 +295,19 @@ static void fail_intern(SpEval *ev, const SpAstNode *n)
 /* Symbole interné d'un nom d'appel ; false si diagnostic posé. Le nom
  * est déjà interné par le resolver (méthodes), l'appel est donc un
  * lookup en pratique ; seule une table saturée peut échouer. */
+/* CP-51 : arène d'internage des noms — le pool partagé du programme
+ * quand l'AST/programme est partagé entre acteurs (sinon l'arène locale),
+ * car la table `names` est dans le programme partagé : les octets des
+ * noms doivent vivre au moins aussi longtemps que lui. */
+static SpArena *intern_arena(SpEval *ev)
+{
+    return ev->prog->lit_arena_ready ? ev->prog->lit_arena : ev->arena;
+}
+
 static bool intern_call_name(SpEval *ev, const SpAstNode *n,
                              uint32_t *sym)
 {
-    if (!sp_intern(&ev->prog->names, ev->arena, n->text, n->text_len,
+    if (!sp_intern(&ev->prog->names, intern_arena(ev), n->text, n->text_len,
                    sym)) {
         fail_intern(ev, n);
         return false;
@@ -1007,7 +1016,7 @@ static uint32_t initialize_sym(SpEval *ev, bool *ok)
     uint32_t sym = 0;
 
     *ok = true;
-    if (!sp_intern(&ev->prog->names, ev->arena, "initialize", 10,
+    if (!sp_intern(&ev->prog->names, intern_arena(ev), "initialize", 10,
                    &sym)) {
         fail_at(ev, ev->prog->names.count >= SP_MAX_INTERNED_NAMES
                         ? SP_ERR_LIMIT
@@ -1681,9 +1690,29 @@ static bool eval_expr(SpEval *ev, SpNodeId e, SpValue *out)
     case SP_NODE_STR_LIT:
         {
             SpString *s = NULL;
+            /* CP-51 : littérale dans le pool partagé read-only du
+             * programme (une seule copie pour toutes les VMs). */
+            SpArena *pool = ev->prog->lit_arena_ready ? ev->prog->lit_arena
+                                                      : ev->arena;
 
-            if (!sp_string_from_bytes(ev->arena, n->text, n->text_len,
+            if (!sp_string_from_bytes(pool, n->text, n->text_len,
                                       &s)) {
+                if (pool != ev->arena &&
+                    !sp_string_from_bytes(ev->arena, n->text, n->text_len,
+                                          &s)) {
+                    /* repli sur l'arène locale si le pool partagé est plein */
+                    if (n->text_len > SP_MAX_STRING_BYTES) {
+                        fail_node(ev, SP_ERR_LIMIT, n,
+                                  "chaine trop grande (max %zu octets)",
+                                  SP_MAX_STRING_BYTES);
+                    } else {
+                        fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                                  "budget d'arene epuise (chaine)");
+                    }
+                    break;
+                }
+            }
+            if (s == NULL) {
                 if (n->text_len > SP_MAX_STRING_BYTES) {
                     fail_node(ev, SP_ERR_LIMIT, n,
                               "chaine trop grande (max %zu octets)",
@@ -2047,7 +2076,7 @@ static bool make_principal(SpEval *ev)
     uint32_t name = 0;
     SpClass *klass = NULL;
 
-    if (!sp_intern(&ev->prog->names, ev->arena, "Object", 6, &name)) {
+    if (!sp_intern(&ev->prog->names, intern_arena(ev), "Object", 6, &name)) {
         if (ev->prog->names.count >= SP_MAX_INTERNED_NAMES) {
             fail_at(ev, SP_ERR_LIMIT, 0, 0,
                     "limite de noms internes atteinte (max %zu)",

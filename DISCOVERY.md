@@ -910,3 +910,178 @@ servent tels quels si le hash partage le protocole d'index avec Array
 (ils lisent `recv[idx]`) — sinon `OP_HASH_GET`/`OP_HASH_SET` dédiés.
 Le hash littéral en bytecode empile clés et valeurs dans l'ordre
 source, donc l'ordre d'insertion est préservé.
+
+## 24 — Vers un GC : contrôler la mémoire des acteurs longévus (CP-50)
+
+### 24.1 Le problème
+
+L'arène monotone (CP-18) est un choix de sûreté : zéro free, zéro
+use-after-free, `check-alloc` prouve que toute allocation passe par
+`arena.c`. Le prix : **rien n'est jamais rendu**. Un acteur longévif
+(serveur REGAL, acteur de session) qui traite des millions de messages
+deep-copiés (CP-18 : chaque message est recopié dans l'arène de
+l'acteur) voit son arène croître sans limite jusqu'à `SP_ERR_OUT_OF_MEMORY`.
+Aujourd'hui la seule « GC » est la mort de l'acteur (libération de toute
+son arène d'un coup, `sp_actor_destroy`).
+
+### 24.2 Contraintes propres au modèle acteur
+
+- **Isolation** : aucun pointeur ne traverse entre arènes (deep-copy
+  CP-18). Un GC par arène est donc **local** : il ne peut jamais
+  libérer un objet référencé par un autre acteur. C'est un avantage
+  énorme par rapport à un GC global thread-safe.
+- **Pas de threads** : le scheduler est coopératif et single-thread ;
+  un GC mark-sweep stop-the-world par acteur ne bloque que l'acteur
+  lui-même, et le scheduler entrelace les acteurs entre deux tours.
+- **Pas de pointeurs bruts hors arène** : tout est dans l'arène, donc
+  un GC peut s'appuyer sur un graphe de racines connu (pile VM, frames,
+  registres, mailbox).
+
+### 24.3 Options évaluées
+
+1. **Arène par « génération » (region-based)** : chaque acteur a N
+   arènes (jeune/vieille). Les messages récents vont dans l'arène
+   jeune ; à chaque tour du scheduler, l'arène jeune est vidée (tout
+   ce qui survit est copié dans la vieille — ou référencé). Zéro
+   marquage si on accepte de copier les survivants. Simple, prévisible,
+   mais copie les objets persistants à chaque cycle.
+2. **Mark-sweep par arène avec bitmap de marquage** : chaque bloc arène
+   a un bit ; racines = pile + frames + mailbox de l'acteur ; sweep
+   libère les blocs non marqués. Vrai GC, coût O(arène) par cycle,
+   stop-the-world local. Nécessite que l'arène alloue par blocs de
+   taille fixe (ou une freelist par taille) — aujourd'hui l'arène est
+   un bump pointer monotone, il faudrait la généraliser.
+3. **Reference counting** : compteur par objet arène, decref à la
+   sortie de scope. Interdit par la contrainte arena-only (un compteur
+   est de la mémoire mutable partagée entre « propriétaires » — mais
+   ici tout est dans la même arène, donc faisable). Cycles impossibles
+   à collecter (Hash de listes d'adjacence CP-49 peut créer des cycles
+   si on autorise des valeurs hash contenant le hash lui-même — pas
+   possible aujourd'hui car deep-copy, mais un acteur peut s'auto-
+   référencer via ivars). Les cycles tuent le RC pur.
+4. **Ne rien faire + limites explicites** (statut quo) : `SP_HEAP_BYTES`
+   par acteur, crash propre de l'acteur quand l'arène est pleine, le
+   superviseur redémarre l'acteur (supervision « let it crash » à la
+   Erlang). Zéro coût, robustesse par isolation — c'est déjà le
+   comportement actuel.
+
+### 24.4 Recommandation
+
+**Option 4 maintenant, option 1 ensuite.** Le statut quo est déjà
+sûr (crash isolé + restart superviseur). La première vraie étape GC
+est l'arène générationnelle (option 1) : elle réutilise le mécanisme
+de deep-copy existant, ne demande aucun marquage, et se branche
+naturellement sur le scheduler (cycle = tour de boucle). Le mark-sweep
+(option 2) n'est utile que si les objets persistants dominent — à
+mesurer d'abord (compteur d'allocations par acteur, `clock_ms` des
+tours). Le RC (option 3) est à écarter à cause des cycles.
+
+### 24.5 Contrat proposé (CP-50)
+
+- `actor_memory_used(handle)` -> octets utilisés par l'arène de l'acteur.
+- Seuil par acteur : `--actor-heap-bytes=N` (défaut = heap global) ;
+  dépassement -> crash propre de l'acteur (diag `SP_ERR_OUT_OF_MEMORY`),
+  superviseur notifié, restart optionnel.
+- Plus tard : arène jeune/vieille par acteur, cycle au tour scheduler,
+  survivants copiés (deep-copy intra-arène).
+
+### 24.6 Révision après CP-51 (mémoire partagée read-only)
+
+CP-51 change le profil mémoire : l'AST résolu, les littérales et les
+noms internés vivent désormais dans l'arène **du superviseur**, partagée
+read-only — ils ne comptent plus dans l'arène de chaque acteur. Le poste
+qui croît encore par acteur longévif est donc uniquement : **messages
+deep-copiés + objets/arrays/hash créés à l'exécution + ivars**. Conséquences :
+
+- La cible du futur GC se réduit à l'arène privée de l'acteur : plus
+  petite, plus rapide à balayer (option 2 mark-sweep devient plus
+  attractive qu'estimé initialement).
+- L'option 1 (arène générationnelle jeune/vieille) s'applique
+  naturellement **par acteur** sur cette arène privée ; le pool partagé
+  superviseur n'est jamais collecté (read-only, immuable — pas besoin).
+- `actor_memory_used(handle)` doit compter **uniquement l'arène privée**
+  de l'acteur, pas le pool partagé — sinon la métrique serait trompeuse.
+- Le benchmark 100k acteurs (28,5 MiB après CP-51) montre que le gros du
+  poste « code » est déjà parti ; ce qui reste (~200 o/acteur) est
+  dominé par la VM/frame + le message deep-copié, donc par l'option 4
+  (transfert de propriété one-shot, §25.3 point 4) plus que par un GC.
+
+**Recommandation révisée** : CP-50 = `actor_memory_used` + seuil par
+acteur (option 4, crash propre + restart superviseur) ; puis option 4
+de §25.3 (ownership transfer one-shot pour `each`) avant toute
+arène générationnelle — le mark-sweep (option 2) ne se justifie que si
+les acteurs longévifs accumulent des objets persistants, à mesurer avec
+`actor_memory_used` en production.
+
+## 25 — Mémoire partagée « still » entre acteurs d'un même `.each` (CP-51)
+
+### 25.1 Le constat (CP-43 benchmark)
+
+100k acteurs spawnés par un `each` coûtent ~20 MiB en bytecode (contre
+34,5 MiB en AST) — soit ~200 octets/acteur. Chaque acteur a sa propre
+VM + arène privée (sécurité CP-18), et chaque message est deep-copié
+dans l'arène de l'acteur. La mémoire dupliquée vient de trois postes :
+(1) la **source/le code** re-parsé par acteur en mode AST (déjà
+résolu en bytecode : code partagé, lecture seule) ; (2) les **chaînes
+internées et noms** recopiés dans chaque arène ; (3) le **message**
+deep-copié par acteur.
+
+### 25.2 La règle d'or à préserver
+
+L'isolation acteur = « aucun pointeur mutable partagé entre arènes ».
+Tout partage doit donc porter sur du **read-only** ou du **copy-on-write**.
+Ne jamais partager : ivars d'objets, tableaux/hash mutables, buffers
+réseau. C'est ce qui fait la sûreté du modèle (pas de data race, pas de
+use-after-free cross-acteur).
+
+### 25.3 Pistes concrètes, du plus simple au plus ambitieux
+
+1. **Pool de noms/chaînes internées partagé (read-only)** : la table
+   `names` du programme est déjà globale ; l'étendre à un pool de
+   `SpString` internées **immutable** partagé entre toutes les arènes.
+   Une `SpValue` string internée pointerait vers ce pool (tag
+   `SP_VAL_STR_INTERNED`) — jamais écrit, donc partage sûr. Économie :
+   toute chaîne littérale du source n'existe plus qu'une fois.
+2. **Code partagé** : déjà fait en bytecode (`.nbc` = 1,6 Ko pour 100k
+   acteurs). En mode AST, remplacer le re-parse par un AST partagé
+   read-only (l'AST est déjà immutable après resolve) — gain ~14 MiB
+   sur le benchmark 100k.
+3. **Deep-copy avec partage structurel (persistent data structures)** :
+   au lieu de copier le message, ne copier que la branche modifiée
+   (chemin copying, comme Clojure). Un acteur qui ne fait que lire le
+   message partage tout l'arbre. Coût : les conteneurs (Array/Hash)
+   deviennent persistants (mise à jour = copie du chemin). Compatible
+   isolation : la copie-on-write garantit qu'aucun acteur ne voit les
+   mutations d'un autre.
+4. **Zero-copy avec transfert de propriété** : pour un message consommé
+   une seule fois (one-shot actor, le cas `each`), transférer la
+   propriété du buffer au lieu de copier, puis l'acteur le rend à
+   l'arène émettrice à sa mort. Zéro copie, isolation préservée (un
+   seul propriétaire à chaque instant). Limité aux messages non
+   réutilisés par l'émetteur.
+5. **Slab commun read-only pour les petites valeurs** : les petits
+   entiers/décimaux sont déjà par valeur. Les petites chaînes fréquentes
+   (ex. "GET", "200 OK" de REGAL) vont dans le pool interné (point 1).
+6. **Arène « vieille génération » partagée read-only** : les objets
+   immuables créés avant le spawn (ex. la page HTML de ./www lue une
+   fois) vivent dans une arène globale read-only ; les acteurs y
+   accèdent par référence immutable. Dangereux si un acteur tente d'écrire
+   -> refused at runtime (tag immutable).
+
+### 25.4 Recommandation (ordre de ROI)
+
+1. AST partagé read-only en mode interprété (tue le poste 1 AST).
+2. Pool de chaînes internées immutable (tue le poste 2, toutes modes).
+3. Chemin-copying sur Array/Hash pour les messages (poste 3) — le plus
+   gros gain sur 100k acteurs, mais change la sémantique interne des
+   conteneurs (à valider par la suite golden).
+4. Transfert de propriété one-shot (point 4) pour `each` : le cas
+   100k acteurs devient quasi gratuit en mémoire message.
+
+### 25.5 Contrat proposé (CP-51)
+
+- `actor_memory_used(handle)` (déjà proposé §24.5) pour mesurer.
+- Interned strings : transparentes, aucun changement de syntaxe.
+- Persistent Array/Hash : sémantique externe inchangée (les tests
+  golden CP-10/CP-49 doivent passer sans modification).
+- Benchmark cible : 100k acteurs `each` < 10 MiB (vs 20,4 MiB actuel).

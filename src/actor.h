@@ -12,8 +12,10 @@
 #include <stdbool.h>
 
 #include "config.h"
+#include "ast.h"
 #include "diag.h"
 #include "mailbox.h"
+#include "resolve.h"
 #include "vm.h"
 
 typedef enum {
@@ -51,6 +53,11 @@ typedef struct SpActorSystem {
     SpActor *pool;          /* SP_ACTOR_MAX acteurs, arène superviseur */
     SpMailbox supervisor;   /* notifications de crash, arène superviseur */
     SpVm *supervisor_vm;    /* CP-20 : VM du script principal (source/opts) */
+    /* CP-51 (DISCOVERY.md §25) : AST + programme résolus du superviseur,
+     * partagés read-only par tous les acteurs — l'éval ne mutate jamais
+     * l'AST après le resolver, donc aucun acteur n'écrit dedans. */
+    const SpAst *shared_ast;
+    const SpProgram *shared_prog;
     bool has_crash;
     SpErrorCode first_crash;
     SpDiag first_crash_diag; /* diagnostic du premier crash (CP-20) */

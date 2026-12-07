@@ -82,6 +82,12 @@ typedef struct SpClassInfo {
 
 typedef struct SpProgram {
     SpIntern names;         /* table des symboles */
+    /* CP-51 (DISCOVERY.md §25) : arène du pool de chaînes littérales,
+     * partagée read-only par toutes les VMs (superviseur + acteurs) —
+     * pointe vers l'arène du superviseur. Jamais muté : String#+ copie
+     * toujours dans une chaîne neuve. */
+    SpArena *lit_arena;
+    bool lit_arena_ready;
     SpClassInfo *classes;   /* arène ; ordre source */
     size_t class_count;
     SpMethodInfo *methods;  /* arène ; ordre source */

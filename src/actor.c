@@ -14,6 +14,8 @@ bool sp_actor_system_init(SpActorSystem *sys, SpVm *supervisor)
         return false;
     }
     sys->supervisor_vm = supervisor;
+    sys->shared_ast = NULL; /* renseigné par embed.c après resolve (CP-51) */
+    sys->shared_prog = NULL;
     sys->pool = sp_arena_alloc_array(&supervisor->arena, SP_ACTOR_MAX,
                                      sizeof(SpActor));
     if (sys->pool == NULL) {
@@ -49,7 +51,24 @@ static SpActor *spawn_common(SpActorSystem *sys, const SpVmOptions *opts,
     for (i = 0; i < SP_ACTOR_MAX; i++) {
         a = &sys->pool[i];
         if (a->state == SP_ACTOR_DEAD && a->id == SP_ACTOR_ID_NONE) {
-            if (!sp_vm_init(&a->vm, opts, source_path)) {
+            /* CP-50 : arène privée de l'acteur limitée à
+             * --actor-heap-bytes si positionné (DISCOVERY.md §24.6) */
+            SpVmOptions aopts;
+            const SpVmOptions *eff = opts;
+
+            if (eff == NULL) {
+                static const SpVmOptions k_defaults = {
+                    SP_CONTRACTS_ALL, SP_DEFAULT_HEAP_BYTES, 0,
+                    SP_DEFAULT_MAX_CALL_DEPTH, SP_DEFAULT_MAX_STEPS, false
+                };
+
+                eff = &k_defaults;
+            }
+            aopts = *eff;
+            if (aopts.actor_heap_bytes > 0) {
+                aopts.heap_bytes = aopts.actor_heap_bytes;
+            }
+            if (!sp_vm_init(&a->vm, &aopts, source_path)) {
                 return NULL;
             }
             if (!sp_mailbox_init(&a->mailbox, &a->vm.arena,
@@ -190,6 +209,32 @@ bool sp_actor_step(SpActorSystem *sys, SpActor *actor, SpValue message)
                                sp_bc_current(), sp_bc_prog_current(),
                                &limits, actor->class_name,
                                actor->method_name, sys, actor);
+    }
+    /* CP-51 (DISCOVERY.md §25) : en mode AST, l'acteur partage l'AST et
+     * le programme résolus du superviseur (read-only après resolve) au
+     * lieu de re-parser la source dans son arène — gain mémoire majeur
+     * sur les spawns massifs (each). Aucun acteur n'écrit dans l'AST. */
+    if (sys->shared_ast != NULL && sys->shared_prog != NULL) {
+        limits.max_steps = actor->vm.opts.max_steps;
+        limits.max_call_depth = actor->vm.opts.max_call_depth;
+        limits.contracts_disabled =
+            actor->vm.opts.contracts == SP_CONTRACTS_OFF;
+        actor->vm.actor_sys = sys;
+        actor->vm.current_actor = actor;
+        /* const cast : l'éval traite l'AST/programme comme read-only
+         * (seul le resolver les mutute, exécuté une fois côté superviseur) */
+        if (actor->block_node != SP_NODE_INVALID) {
+            return sp_eval_run_block(&actor->vm.arena, &actor->vm.diag,
+                                     (SpAst *)sys->shared_ast,
+                                     (SpProgram *)sys->shared_prog,
+                                     &limits, actor->block_node, message,
+                                     sys, actor);
+        }
+        return sp_eval_run_actor(&actor->vm.arena, &actor->vm.diag,
+                                 (SpAst *)sys->shared_ast,
+                                 (SpProgram *)sys->shared_prog, &limits,
+                                 actor->class_name, actor->method_name,
+                                 sys, actor);
     }
     if (!actor->prepared) {
         if (!sp_vm_read_file(&actor->vm, actor->vm.source_path)) {

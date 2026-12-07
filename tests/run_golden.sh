@@ -157,6 +157,12 @@ fi
     failures=$((failures + 1))
 }
 rm -f "$demo3_out" "$demo3_err"
+# CP-50 : limite d'arène PAR ACTEUR — l'acteur dépasse, crash propre
+# SP_ERR_OUT_OF_MEMORY (17), le superviseur rapporte le diagnostic.
+check "acteur hors arene"      17 "" "SP_ERR_OUT_OF_MEMORY" \
+    "$B --actor-heap-bytes=65536 tests/errors/actor_heap_exceeded.rb"
+check "actor-heap-bytes invalide" 2 "" "SP_ERR_USAGE" \
+    "$B --actor-heap-bytes=abc tests/golden/core_silent.rb"
 check "steps zero accepte"     0  "" ""              "$B --max-steps=0 tests/golden/core_silent.rb"
 check "contracts off accepte"  0  "" ""              "$B --contracts=off tests/golden/core_silent.rb"
 

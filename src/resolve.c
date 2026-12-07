@@ -675,7 +675,9 @@ static bool is_builtin_name(const SpAstNode *n)
                                                /* CP-45 : fichiers statiques */
                                                "read_file",
                                                /* CP-46 : poll accept */
-                                               "tcp_poll" };
+                                               "tcp_poll",
+                                               /* CP-50 : mémoire acteur */
+                                               "actor_memory_used" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {

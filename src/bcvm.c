@@ -490,8 +490,10 @@ static bool bc_send(Bc *b, size_t pc, uint32_t sym, uint32_t argc,
             const char *eb;
             size_t el;
 
-            if (!sp_intern(&b->prog->names, b->arena, "each", 4,
-                           &each_sym) ||
+            if (!sp_intern(&b->prog->names,
+                           b->prog->lit_arena_ready ? b->prog->lit_arena
+                                                    : b->arena,
+                           "each", 4, &each_sym) ||
                 !sp_intern_name(&b->prog->names, each_sym, &eb, &el) ||
                 sym != each_sym) {
                 bc_fail(b, SP_ERR_UNSUPPORTED, bc_line(b, pc), 0,
@@ -1059,8 +1061,11 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                     int32_t m;
                     int32_t def_class = -1;
 
-                    if (!sp_intern(&b->prog->names, b->arena, "initialize", 10,
-                                   &init_sym)) {
+                    if (!sp_intern(&b->prog->names,
+                                   b->prog->lit_arena_ready
+                                       ? b->prog->lit_arena
+                                       : b->arena,
+                                   "initialize", 10, &init_sym)) {
                         bc_fail(b, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (new)");
                         return false;
                     }

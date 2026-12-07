@@ -1177,6 +1177,30 @@ static bool fn_actor_receive(SpBuiltinCtx *x)
     return true;
 }
 
+/* CP-50 — actor_memory_used(handle) -> octets utilisés par l'arène
+ * PRIVÉE de l'acteur (le pool partagé superviseur n'est pas compté,
+ * DISCOVERY.md §24.6). Handle invalide -> SP_ERR_NAME. */
+static bool fn_actor_memory_used(SpBuiltinCtx *x)
+{
+    int64_t h;
+    SpActor *a;
+
+    if (x->actors == NULL ||
+        !sp_value_as_int(x->args[0], &h) || h < 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "actor_memory_used attend un handle d'acteur (entier)");
+        return false;
+    }
+    a = sp_registry_get(&x->actors->reg, (SpActorId)h);
+    if (a == NULL) {
+        sp_diag_set(x->diag, SP_ERR_NAME, x->line, x->col,
+                    "handle d'acteur inconnu : %lld", (long long)h);
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)sp_arena_used_bytes(&a->vm.arena));
+    return true;
+}
+
 /* ---------------------------------------------------------------- */
 /* Table unique                                                      */
 /* ---------------------------------------------------------------- */
@@ -1213,6 +1237,8 @@ static const SpBuiltinInfo k_builtins[] = {
     { "actor_spawn",   11, SP_RECV_NONE, 2, 2, fn_actor_spawn,   NULL },
     { "actor_send",    10, SP_RECV_NONE, 2, 2, fn_actor_send,    NULL },
     { "actor_receive", 13, SP_RECV_NONE, 0, 0, fn_actor_receive, NULL },
+    /* CP-50 : métrique mémoire de l'arène privée d'un acteur */
+    { "actor_memory_used", 17, SP_RECV_NONE, 1, 1, fn_actor_memory_used, NULL },
 
     /* String (CP-10) */
     { "length", 6, SP_RECV_STRING, 0, 0, fn_length, NULL },

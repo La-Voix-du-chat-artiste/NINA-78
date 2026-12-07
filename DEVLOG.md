@@ -604,3 +604,53 @@ index sur hash. Graphes = Hash de listes d'adjacence
 (`g["a"] = ["b","c"]`, LIM-051). Tests : `tests/golden/core_hash.rb`,
 `core_graph.rb`, `core_hash_bad_key.rb` (interprété + bytecode),
 `make test`/`test-asan`/`check-alloc` verts.
+
+## CP-51 — mémoire « still » partagée read-only entre acteurs (DISCOVERY §25)
+
+Les acteurs ne re-parsent plus la source en mode AST : ils partagent
+l'AST + le programme résolus du superviseur (read-only après resolve),
+via `SpActorSystem.shared_ast/shared_prog`. Les chaînes littérales et
+les noms internés vont dans l'arène du superviseur (`SpProgram.lit_arena`),
+pool immuable partagé. Isolation préservée : deep-copy CP-18 pour les
+messages, aucun pointeur mutable partagé. Bench 100k acteurs `each`
+(AST) : **37 MiB -> 28,5 MiB, 2 471 ms -> 66 ms** ; bytecode inchangé
+(~20 MiB, code déjà partagé). ASan a détecté un UAF (internage dans
+l'arène acteur d'une table partagée) — corrigé en internant dans le
+pool partagé. `make test`/`test-asan`/`check-alloc`/`run_golden_bc.sh`
+verts. Plan : `SHARED_MEMORY_CODING_PLAN.md`. Reste CP-52+ : persistent
+containers (path-copying) et transfert de propriété one-shot (§25.3).
+
+## CP-50 — contrôle mémoire des acteurs longévus (DISCOVERY §24.6)
+
+Pas de GC (l'arène reste monotone, sûreté avant tout) mais : builtin
+`actor_memory_used(handle)` (octets de l'arène privée de l'acteur, pool
+partagé exclu) + option `--actor-heap-bytes=N` qui limite l'arène de
+chaque acteur ; dépassement -> crash propre `SP_ERR_OUT_OF_MEMORY` (17),
+superviseur notifié. Tests : `tests/actor/actor_memory.rb` (golden),
+`tests/errors/actor_heap_exceeded.rb` + checks `run_golden.sh`.
+`make test`/`test-asan`/`check-alloc`/`run_golden_bc.sh` verts.
+Plan : `GC_ACTOR_CODING_PLAN.md`. CP-53+ : arène générationnelle ou
+mark-sweep par acteur si `actor_memory_used` le justifie en production.
+
+## CP-52 — revue complète du benchmark 100 000 (wall + RSS + taille)
+
+Relevé frais (macOS arm64, `clock_ms()` + `/usr/bin/time -l`, 100 000
+itérations, même corps ; CRuby 3.0.0p0 installé localement, Spinel AOT
+= relevé antérieur faute de binaire local) :
+
+| Runtime | while 100k | each 100k acteurs | RSS boucle | RSS acteurs | artefact |
+|---|---:|---:|---:|---:|---:|
+| NINA-78 AST | 7 ms | 71 ms | 2,75 Mo | 28,9 Mo | — |
+| NINA-78 --bytecode | 5 ms | 72 ms | 2,75 Mo | 22,2 Mo | — |
+| NINA-78 run .nbc | 5 ms | 80 ms | 2,74 Mo | 26,2 Mo | 707/945 o |
+| NINA-78 compile (C) | 7 ms | 70 ms | 2,70 Mo | 28,8 Mo | 149 376 o |
+| CRuby 3.0.0p0 | 3,0 ms | ~4 ms (each en ligne) | 32,1 Mo | — | — |
+| Spinel AOT -O2 | 0,05 ms | 0,10 ms | 2,8 MiB | 2,8 MiB | 285 Ko |
+
+Lecture : CP-51 a aplati le poste « code » (AST/littérales partagés) —
+100k acteurs en AST passent de 2 471 ms/37 MiB (CP-43) à 71 ms/28,9 Mo ;
+en bytecode le .nbc tient en < 1 Ko. Le compilé C embarque
+l'interpréteur (perf = mode AST, artefact 149 Ko). CRuby reste plus
+rapide en boucle nue (3,0 ms) mais 12x plus gourmand en RSS ; Spinel
+AOT natif reste la référence de vitesse (0,05 ms). Tableau à jour dans
+README.md.

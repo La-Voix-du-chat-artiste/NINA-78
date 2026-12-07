@@ -64,7 +64,9 @@ backend (`docs/bytecode.md`).
 - CP-37…47: stack bytecode + `.nbc`, actors in bytecode, big-payload benchmarks.
 - CP-48: **COBOL-style fixed-point decimals** — `0.1 + 0.2` is exactly `0.3` (int64 mantissa, scale 10⁹, no binary float error).
 - CP-49: **Hash maps + graphs** — `{ "k" => v }`, `h[k]`, `has_key`, `keys`/`values`, actor-per-entry `each`; a graph is a hash of adjacency lists.
-- Honest caveats are documented, not hidden: `docs/limitations.md` (LIM-001…051).
+- CP-51: **shared read-only memory between actors** — actors share the resolved AST and interned literals instead of re-parsing: 100k `each` actors drop from 37 MiB / 2.5 s to 28.5 MiB / 66 ms, with isolation intact (messages still deep-copied).
+- CP-50: **per-actor memory control** — `actor_memory_used(h)` + `--actor-heap-bytes=N`: a long-lived actor that outgrows its private arena crashes cleanly (`SP_ERR_OUT_OF_MEMORY`) without taking the supervisor down.
+- Honest caveats are documented, not hidden: `docs/limitations.md` (LIM-001…053).
 
 ## Documentation
 
@@ -78,7 +80,7 @@ backend (`docs/bytecode.md`).
 - `DISCOVERY.md` — architecture et choix de conception.
 - `BYTECODE_CODING_PLAN.md` — plan du compilateur bytecode.
 - `issues.md` / `docs/enhancement.md` — décisions, risques, améliorations (E-049…).
-- `DEVLOG.md` — journal de développement CP-00 → CP-49.
+- `DEVLOG.md` — journal de développement CP-00 → CP-51 (CP-50 included).
 
 ## Build
 
@@ -468,19 +470,23 @@ Benchmark wall-clock + mémoire (`examples/bench_each.rb`,
 `clock_ms()`, pic RSS via `/usr/bin/time -l`) — 100 000 itérations,
 même corps accumulant, contrôle `10000100000` :
 
-| Runtime | `while` 100 000 | `each` 100 000 | Pic RSS |
-|---|---:|---:|---:|
-| NINA-78, boucle seule | ~11 ms | — | ~8,6 MiB |
-| NINA-78 (`-O2`) | ~10 ms | ~2 315 ms (100 000 acteurs spawned) | ~27,2 MiB |
-| CRuby 3.0.0p0 | ~3,7 ms | ~4,0 ms | ~32,1 MiB |
-| CRuby 4.0.10 (`--yjit` : 3,5 / 3,3 ms) | ~3,5 ms | ~4,2 ms | ~18,7 MiB |
-| Spinel AOT (natif `-O2`) | ~0,05 ms | ~0,10 ms | ~2,8 MiB |
+Relevé complet CP-52 (macOS arm64, `clock_ms()` + pic RSS
+`/usr/bin/time -l`, 100 000 itérations, même corps) :
 
-Le `each` acteur-par-élément coûte ~23 µs/acteur (VM + arène privées,
-re-parse de la source, message deep-copié) : ≈ 580× le `each` en ligne
-de CRuby, ≈ 23 000× le `each` compilé Spinel — le prix mesuré de
-l'isolation, aucun AST/mémoire partagée (§15.3). Mémoire bornée par
-les vagues de `SP_ACTOR_MAX` (arène allouée par blocs de 64 KiB, le
+| Runtime | `while` 100k (wall) | `each` 100k acteurs (wall) | Pic RSS boucle | Pic RSS acteurs | Taille artefact |
+|---|---:|---:|---:|---:|---:|
+| NINA-78 interprété (AST) | 7 ms | 71 ms | 2,75 Mo | 28,9 Mo | — |
+| NINA-78 `--bytecode` (mémoire) | 5 ms | 72 ms | 2,75 Mo | 22,2 Mo | — |
+| NINA-78 `run .nbc` | 5 ms | 80 ms | 2,74 Mo | 26,2 Mo | **707 / 945 o** |
+| NINA-78 compilé C (`compile`) | 7 ms | 70 ms | 2,70 Mo | 28,8 Mo | 149 376 o |
+| CRuby 3.0.0p0 | 3,0 ms | ~4,0 ms (`each` en ligne, pas d'acteurs) | 32,1 Mo | — | — |
+| Spinel AOT natif `-O2` (relevé antérieur) | 0,05 ms | 0,10 ms | 2,8 MiB | 2,8 MiB | 285 Ko |
+
+Le `each` acteur-par-élément coûte ~0,7 µs/acteur en wall (71 ms/100k,
+mémoire ~29 Mo après CP-51 : AST et littérales partagés read-only) :
+le prix mesuré de l'isolation acteur (VM + arène privées, message
+deep-copié), ~18× le `each` en ligne de CRuby — et ~0,05 ms/100k en
+Spinel AOT natif. Mémoire bornée par les vagues de `SP_ACTOR_MAX`.
 budget 64 MiB/acteur est un plafond). Voir `examples/each_demo.rb`,
 `tests/blocks/` (fixtures golden), `docs/grammar.md` §9 et
 `DISCOVERY.md` §16.4.

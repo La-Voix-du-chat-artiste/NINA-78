@@ -28,6 +28,7 @@ bool sp_vm_init(SpVm *vm, const SpVmOptions *opts, const char *source_path)
     } else {
         vm->opts.contracts = SP_CONTRACTS_ALL;
         vm->opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;
+        vm->opts.actor_heap_bytes = 0;
         vm->opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
         vm->opts.max_steps = SP_DEFAULT_MAX_STEPS;
         vm->opts.dump_ast = false;
