@@ -1,8 +1,8 @@
-# NINA-78 — Ruby-subset, actor-first, compiled to a 1.6 KB bytecode
+# NINA-78 — a tiny Ruby-like language where actors replace threads
 
-> **A tiny Ruby-like language in C17 where every connection is an actor,
-> every method carries contracts, and your `.rb` ships as a 1.6 KB
-> bytecode file that beats puma on HTML pages.**
+> **Every TCP connection is an actor, every method carries a contract,
+> and your `.rb` ships as a sub-kilobyte bytecode file — with a built-in
+> web framework that out-serves puma on real pages.**
 
 NINA-78 is a tree-walking interpreter **and** a stack-bytecode compiler
 for a small, strict subset of Ruby — designed like a mainframe: GCOS 8
@@ -17,8 +17,8 @@ method, and a monotone arena instead of a garbage collector.
 | **Design by Contract, native** | `require` / `ensure` / `invariant` / `old(...)` / `result` are executed, not comments. A failed precondition never runs the body. |
 | **Exact decimal arithmetic (COBOL-style)** | Fixed-point int64 at scale 10⁹ — `0.1 + 0.2` is exactly `0.3`, no binary float error. Money-safe by construction. |
 | **Memory safety by construction** | Monotone arena (zero free, zero use-after-free), checked int64 arithmetic, explicit limits everywhere. `check-alloc` proves allocation happens only in `arena.c`. |
-| **Real bytecode compiler** | `NINA-78 compile --bytecode app.rb -o app.nbc` → `NINA-78 run app.nbc`. 100k loop: **5 ms**, 100k actors: **72 ms / 20 MiB** — ~32× faster than the AST interpreter, artifact 1.6 KB. |
-| **A web framework that holds its own** | REGAL (Rack-like, `call(env) -> [status, headers, body]`) served from bytecode: **7.7k req/s on a 133 KB HTML page vs puma's 4.8k** (ab -c 10, 0 failed). |
+| **Real bytecode compiler** | `NINA-78 compile --bytecode app.rb -o app.nbc` → `NINA-78 run app.nbc`. 100k loop: **5 ms**, 100k actors: **80 ms / 26 MiB**, artifact **< 1 KB**. |
+| **A web framework that holds its own** | REGAL (Rack-like, `call(env) -> [status, headers, body]`), one actor per connection, keep-alive: **8 348 req/s vs puma's 4 948** on a 100 KB page (ab -c 10, -n 300, 0 failed). |
 | **Zero dependencies** | `cc` + `make` + `ar`. No gems, no runtime, no external libs. ASan/UBSan/LSan clean, libFuzzer harnesses included. |
 
 ## 60-second quickstart
@@ -28,7 +28,7 @@ make                # build/NINA-78
 ./build/NINA-78 examples/actor_demo.rb        # pizza+sauce+baked, via actors
 sh tests/run_regal.sh                          # web server on :8080, curl it
 ./build/NINA-78 compile --bytecode examples/regal_app.rb -o /tmp/app.nbc
-./build/NINA-78 run /tmp/app.nbc               # same app, 1.6 KB bytecode
+./build/NINA-78 run /tmp/app.nbc               # same app, sub-KB bytecode
 ```
 
 ```ruby
