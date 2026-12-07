@@ -482,6 +482,19 @@ Relevé complet CP-52 (macOS arm64, `clock_ms()` + pic RSS
 | CRuby 3.0.0p0 | 3,0 ms | ~4,0 ms (`each` en ligne, pas d'acteurs) | 32,1 Mo | — | — |
 | Spinel AOT natif `-O2` (relevé antérieur) | 0,05 ms | 0,10 ms | 2,8 MiB | 2,8 MiB | 285 Ko |
 
+Relevé complet CP-54 contre **CRuby 4.0.10 (rvm, +PRISM)** — 29 suites de
+tests vertes, 100 000 itérations, pic RSS `/usr/bin/time -l` :
+
+| Implémentation | `while` 100k | `each`/acteurs 100k | Pic RSS | Artefact |
+|---|---:|---:|---:|---:|
+| NINA-78 AST | 8 ms | 98 ms | 28,9 Mo | — |
+| NINA-78 `--bytecode` | 8 ms | 81 ms | 25,1 Mo | — |
+| NINA-78 `--io=reactor` (CP-53) | 8 ms | 74 ms | 28,9 Mo | — |
+| NINA-78 `--threads=8` (CP-54) | 8 ms | 318 ms (mutex domine sur petits messages) | 29,1 Mo | — |
+| NINA-78 compilé C (`compile`) | 7 ms | 69 ms | 28,9 Mo | 184 Ko |
+| CRuby 4.0.10 | 3,4 ms | 4,1 ms (`each` en ligne) | 19,7 Mo | — |
+| CRuby 4.0.10 `--yjit` | 3,5 ms | 2,8 ms | 20,1 Mo | — |
+
 Le `each` acteur-par-élément coûte ~0,7 µs/acteur en wall (71 ms/100k,
 mémoire ~29 Mo après CP-51 : AST et littérales partagés read-only) :
 le prix mesuré de l'isolation acteur (VM + arène privées, message

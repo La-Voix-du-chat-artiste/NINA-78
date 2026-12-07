@@ -44,7 +44,11 @@ typedef enum {
     /* CP-16 — extension Actor (docs/grammar.md §8) : 18 -> exit 19,
      * 19 -> exit 20. */
     SP_ERR_MAILBOX_FULL,
-    SP_ERR_ACTOR_DEAD
+    SP_ERR_ACTOR_DEAD,
+    /* CP-53 — PoC reacteur IO (--io=reactor) : signal interne de
+     * « yield coopératif » (EAGAIN sur socket non bloquante). Jamais
+     * un crash : le scheduler le consomme (DISCOVERY §26). */
+    SP_ERR_WOULDBLOCK
 } SpErrorCode;
 
 typedef struct SpDiag {

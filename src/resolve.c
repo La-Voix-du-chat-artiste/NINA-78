@@ -677,7 +677,13 @@ static bool is_builtin_name(const SpAstNode *n)
                                                /* CP-46 : poll accept */
                                                "tcp_poll",
                                                /* CP-50 : mémoire acteur */
-                                               "actor_memory_used" };
+                                               "actor_memory_used",
+                                               /* CP-54 step 2 : fork-per-actor */
+                                               "actor_fork", "actor_fork_send",
+                                               "actor_fork_receive",
+                                               "actor_fork_reply",
+                                               "actor_fork_wait",
+                                               "actor_fork_exit" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {

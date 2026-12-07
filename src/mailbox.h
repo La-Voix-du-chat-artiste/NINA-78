@@ -50,6 +50,10 @@ void sp_mailbox_destroy(SpMailbox *mb);
  * (SP_ERR_MAILBOX_FULL côté appelant). */
 bool sp_mailbox_push(SpMailbox *mb, SpValue v);
 
+/* CP-53 : dépose un message en TÊTE (re-jeu après yield IO). Retourne
+ * false si la mailbox est pleine. */
+bool sp_mailbox_push_front(SpMailbox *mb, SpValue v);
+
 /* Retire le plus ancien message. Retourne false si vide. */
 bool sp_mailbox_pop(SpMailbox *mb, SpValue *out);
 

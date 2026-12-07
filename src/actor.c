@@ -33,6 +33,11 @@ bool sp_actor_system_init(SpActorSystem *sys, SpVm *supervisor)
     }
     sys->has_crash = false;
     sys->first_crash = SP_ERR_NONE;
+    sys->io_reactor = supervisor->opts.io_reactor; /* CP-53 */
+    sys->threads = supervisor->opts.threads;       /* CP-54 step 4 */
+    if (pthread_mutex_init(&sys->lock, NULL) != 0) {
+        return false;
+    }
     return true;
 }
 
@@ -59,7 +64,8 @@ static SpActor *spawn_common(SpActorSystem *sys, const SpVmOptions *opts,
             if (eff == NULL) {
                 static const SpVmOptions k_defaults = {
                     SP_CONTRACTS_ALL, SP_DEFAULT_HEAP_BYTES, 0,
-                    SP_DEFAULT_MAX_CALL_DEPTH, SP_DEFAULT_MAX_STEPS, false
+                    SP_DEFAULT_MAX_CALL_DEPTH, SP_DEFAULT_MAX_STEPS, false,
+                    false, 1
                 };
 
                 eff = &k_defaults;
@@ -87,6 +93,9 @@ static SpActor *spawn_common(SpActorSystem *sys, const SpVmOptions *opts,
             a->block_node = SP_NODE_INVALID;
             a->prepared = false;
             a->state = SP_ACTOR_RUNNING;
+            a->wait_fd = -1; /* CP-53 */
+            a->wait_events = 0;
+            a->has_pending = false;
             return a;
         }
     }
@@ -179,6 +188,7 @@ void sp_actor_system_destroy(SpActorSystem *sys)
         }
     }
     sp_mailbox_destroy(&sys->supervisor);
+    (void)pthread_mutex_destroy(&sys->lock); /* CP-54 */
     sys->pool = NULL;
 }
 
@@ -191,6 +201,13 @@ bool sp_actor_step(SpActorSystem *sys, SpActor *actor, SpValue message)
     (void)message; /* le message dépilé est le simple déclencheur */
     if (sys == NULL || actor == NULL || actor->state != SP_ACTOR_RUNNING) {
         return false;
+    }
+    /* CP-54 (step 1) : budget de pas PAR MESSAGE — un acteur ne peut pas
+     * monopoliser le scheduler au-delà de SP_ACTOR_STEP_BUDGET pas, même
+     * avec --max-steps=0 (illimité) au niveau programme. */
+    if (actor->vm.opts.max_steps == 0 ||
+        actor->vm.opts.max_steps > SP_ACTOR_STEP_BUDGET) {
+        actor->vm.opts.max_steps = SP_ACTOR_STEP_BUDGET;
     }
     /* CP-43 : contexte bytecode attaché -> exécute le bytecode partagé
      * au lieu de re-parser la source dans la VM de l'acteur. */

@@ -32,6 +32,10 @@ typedef struct SpVmOptions {
     size_t max_call_depth;  /* >= 1 */
     size_t max_steps;       /* 0 = illimité */
     bool dump_ast;
+    bool io_reactor;        /* CP-53 : --io=reactor, sockets non bloquantes
+                             * + poll() dans le scheduler (PoC, DISCOVERY §26) */
+    size_t threads;         /* CP-54 step 4 : --threads=N, pool de workers
+                             * OS pour le scheduler (1 = mono-thread) */
 } SpVmOptions;
 
 /* CP-20 — feature Actor : contexte acteur attaché à la VM (défini dans

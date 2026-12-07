@@ -10,6 +10,7 @@
 #define SP_ACTOR_H
 
 #include <stdbool.h>
+#include <pthread.h>
 
 #include "config.h"
 #include "ast.h"
@@ -44,6 +45,14 @@ struct SpActor {
     SpAst ast;
     SpProgram prog;
     SpNodeId program;
+    /* CP-53 (--io=reactor) : acteur suspendu sur IO non bloquante.
+     * wait_fd >= 0 = descripteur surveillé par le poll() du scheduler ;
+     * le message interrompu est conservé dans pending_msg et remis en
+     * tête de mailbox quand le fd est prêt. */
+    int wait_fd;
+    short wait_events;      /* POLLIN / POLLOUT */
+    SpValue pending_msg;
+    bool has_pending;
 };
 
 /* Superviseur : registre + pool d'acteurs + mailbox de notification.
@@ -61,6 +70,10 @@ typedef struct SpActorSystem {
     bool has_crash;
     SpErrorCode first_crash;
     SpDiag first_crash_diag; /* diagnostic du premier crash (CP-20) */
+    bool io_reactor;         /* CP-53 : copié depuis opts du superviseur */
+    size_t threads;          /* CP-54 step 4 : nb de workers OS (1 = mono) */
+    pthread_mutex_t lock;    /* CP-54 : protège registre + mailboxes en
+                              * mode --threads=N (les arènes restent privées) */
 } SpActorSystem;
 
 /* Initialise le système dans l'arène de la VM superviseur. */

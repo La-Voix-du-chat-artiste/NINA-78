@@ -15,10 +15,12 @@
 /* CP-30 — sockets POSIX (réseau réel, ex. :8080). Aucun malloc ici :
  * tampons sur la pile, l'arène reste le seul allocateur du projet. */
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "actor.h"
@@ -843,6 +845,45 @@ static bool fd_arg(SpBuiltinCtx *x, size_t i, int *out)
     return true;
 }
 
+/* CP-53 (--io=reactor) : helpers reacteur. */
+static bool reactor_on(const SpBuiltinCtx *x)
+{
+    return x->actors != NULL && x->actors->io_reactor;
+}
+
+static void set_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
+
+/* Signale un yield coopératif : l'acteur courant est suspendu sur `fd`
+ * (events = POLLIN/POLLOUT), le message interrompu sera re-joué quand
+ * le fd sera prêt (scheduler.c). Hors acteur (main sans superviseur),
+ * on retombe sur un poll() bloquant simple. Retourne false avec
+ * SP_ERR_WOULDBLOCK dans diag. */
+static bool io_yield(SpBuiltinCtx *x, int fd, short events)
+{
+    if (x->current_actor != NULL) {
+        x->current_actor->wait_fd = fd;
+        x->current_actor->wait_events = events;
+        sp_diag_set(x->diag, SP_ERR_WOULDBLOCK, x->line, x->col,
+                    "yield IO sur fd %d", fd);
+        return false;
+    }
+    {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = events;
+        pfd.revents = 0;
+        while (poll(&pfd, 1, -1) < 0 && errno == EINTR) {
+        }
+    }
+    return true; /* main hors acteur : poll bloquant, on continue */
+}
+
 /* tcp_listen(port) -> descripteur d'écoute (entier). */
 static bool fn_tcp_listen(SpBuiltinCtx *x)
 {
@@ -879,6 +920,9 @@ static bool fn_tcp_listen(SpBuiltinCtx *x)
                     "listen() a echoue : %s", strerror(errno));
         (void)close(fd);
         return false;
+    }
+    if (reactor_on(x)) {
+        set_nonblock(fd); /* CP-53 : accept() non bloquant + yield */
     }
     *x->out = sp_value_int((int64_t)fd);
     return true;
@@ -936,6 +980,9 @@ static bool fn_tcp_connect(SpBuiltinCtx *x)
                     strerror(errno));
         return false;
     }
+    if (reactor_on(x)) {
+        set_nonblock(fd); /* CP-53 : read/write non bloquants + yield */
+    }
     *x->out = sp_value_int((int64_t)fd);
     return true;
 }
@@ -949,11 +996,23 @@ static bool fn_tcp_accept(SpBuiltinCtx *x)
     if (!fd_arg(x, 0, &lfd)) {
         return false;
     }
-    cfd = accept(lfd, NULL, NULL);
-    if (cfd < 0) {
+    for (;;) {
+        cfd = accept(lfd, NULL, NULL);
+        if (cfd >= 0) {
+            break;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (reactor_on(x) && !io_yield(x, lfd, POLLIN)) {
+                return false; /* yield : message re-joué plus tard */
+            }
+            continue; /* main hors acteur : poll bloquant puis retry */
+        }
         sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
                     "accept() a echoue : %s", strerror(errno));
         return false;
+    }
+    if (reactor_on(x)) {
+        set_nonblock(cfd);
     }
     *x->out = sp_value_int((int64_t)cfd);
     return true;
@@ -978,8 +1037,17 @@ static bool fn_tcp_read(SpBuiltinCtx *x)
                     SP_TCP_READ_MAX);
         return false;
     }
-    n = read(cfd, buf, (size_t)max);
-    if (n < 0) {
+    for (;;) {
+        n = read(cfd, buf, (size_t)max);
+        if (n >= 0) {
+            break;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (reactor_on(x) && !io_yield(x, cfd, POLLIN)) {
+                return false; /* yield : message re-joué plus tard */
+            }
+            continue; /* main hors acteur : poll bloquant puis retry */
+        }
         sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
                     "read() a echoue : %s", strerror(errno));
         return false;
@@ -1011,6 +1079,12 @@ static bool fn_tcp_write(SpBuiltinCtx *x)
     while (off < s->len) {
         ssize_t n = write(cfd, s->bytes + off, s->len - off);
 
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (reactor_on(x) && !io_yield(x, cfd, POLLOUT)) {
+                return false; /* yield : message re-joué plus tard */
+            }
+            continue; /* main hors acteur : poll bloquant puis retry */
+        }
         if (n <= 0) {
             sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
                         "write() a echoue : %s", strerror(errno));
@@ -1201,6 +1275,235 @@ static bool fn_actor_memory_used(SpBuiltinCtx *x)
     return true;
 }
 
+/* CP-54 (step 2) — acteur-processus : fork-per-actor façon GCOS 8.
+ * actor_fork() -> pid (>0, parent) ou 0 (enfant) ; l'enfant partage le
+ * code par COW et communique par socketpair (g_fork_fd). */
+static int g_fork_parent_fd = -1;
+static int g_fork_child_fd = -1;
+
+static bool fork_write_all(int fd, const void *buf, size_t len)
+{
+    const char *p = buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n <= 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool fork_read_all(int fd, void *buf, size_t len)
+{
+    char *p = buf;
+    while (len > 0) {
+        ssize_t n = read(fd, p, len);
+        if (n <= 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+/* Sérialise une valeur (nil/int/string) : 1 octet de tag + payload. */
+static bool fork_send_value(int fd, SpValue v, SpArena *a)
+{
+    char tag;
+    if (v.tag == SP_VAL_NIL) {
+        tag = 'N';
+        return fork_write_all(fd, &tag, 1);
+    }
+    if (v.tag == SP_VAL_INT) {
+        int64_t n = v.as.integer;
+        tag = 'I';
+        return fork_write_all(fd, &tag, 1) &&
+               fork_write_all(fd, &n, sizeof(n));
+    }
+    if (v.tag == SP_VAL_STRING && v.as.string != NULL) {
+        SpString *s = v.as.string;
+        uint32_t len = (uint32_t)s->len;
+        tag = 'S';
+        return fork_write_all(fd, &tag, 1) &&
+               fork_write_all(fd, &len, sizeof(len)) &&
+               fork_write_all(fd, s->bytes, s->len);
+    }
+    (void)a;
+    return false;
+}
+
+static bool fork_recv_value(int fd, SpArena *a, SpValue *out)
+{
+    char tag;
+    if (!fork_read_all(fd, &tag, 1)) {
+        return false;
+    }
+    if (tag == 'N') {
+        *out = sp_value_nil();
+        return true;
+    }
+    if (tag == 'I') {
+        int64_t n;
+        if (!fork_read_all(fd, &n, sizeof(n))) {
+            return false;
+        }
+        *out = sp_value_int(n);
+        return true;
+    }
+    if (tag == 'S') {
+        uint32_t len;
+        SpString *s = NULL;
+        if (!fork_read_all(fd, &len, sizeof(len)) ||
+            len > SP_MAX_STRING_BYTES) {
+            return false;
+        }
+        /* lit directement dans l'arène via buffer temporaire */
+        {
+            char *buf = sp_arena_alloc(a, len == 0 ? 1 : len);
+            if (buf == NULL) {
+                return false;
+            }
+            if (len > 0 && !fork_read_all(fd, buf, len)) {
+                return false;
+            }
+            if (!sp_string_from_bytes(a, buf, len, &s)) {
+                return false;
+            }
+        }
+        *out = sp_value_string(s);
+        return true;
+    }
+    return false;
+}
+
+/* actor_fork() -> pid (parent) / 0 (enfant). */
+static bool fn_actor_fork(SpBuiltinCtx *x)
+{
+    int sv[2];
+    pid_t pid;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "socketpair() a echoue : %s", strerror(errno));
+        return false;
+    }
+    pid = fork();
+    if (pid < 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "fork() a echoue : %s", strerror(errno));
+        (void)close(sv[0]);
+        (void)close(sv[1]);
+        return false;
+    }
+    if (pid == 0) {
+        /* enfant : fd dédié, le parent ferme sv[0] côté enfant */
+        (void)close(sv[0]);
+        g_fork_child_fd = sv[1];
+        *x->out = sp_value_int(0);
+        return true;
+    }
+    (void)close(sv[1]);
+    g_fork_parent_fd = sv[0];
+    *x->out = sp_value_int((int64_t)pid);
+    return true;
+}
+
+/* actor_fork_send(pid, valeur) -> nil (parent -> enfant). */
+static bool fn_actor_fork_send(SpBuiltinCtx *x)
+{
+    int64_t h;
+    if (g_fork_parent_fd < 0 || !sp_value_as_int(x->args[0], &h) || h <= 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "actor_fork_send attend un pid > 0 (parent uniquement)");
+        return false;
+    }
+    if (!fork_send_value(g_fork_parent_fd, x->args[1], x->arena)) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "actor_fork_send : ecriture socketpair echouee");
+        return false;
+    }
+    *x->out = sp_value_nil();
+    return true;
+}
+
+/* actor_fork_receive() -> valeur (lit la socketpair, parent ou enfant). */
+static bool fn_actor_fork_receive(SpBuiltinCtx *x)
+{
+    int fd = g_fork_child_fd >= 0 ? g_fork_child_fd : g_fork_parent_fd;
+    if (fd < 0) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "actor_fork_receive : aucun acteur fork actif");
+        return false;
+    }
+    if (!fork_recv_value(fd, x->arena, x->out)) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "actor_fork_receive : lecture socketpair echouee (EOF ?)");
+        return false;
+    }
+    return true;
+}
+
+/* actor_fork_reply(valeur) -> nil (enfant -> parent). */
+static bool fn_actor_fork_reply(SpBuiltinCtx *x)
+{
+    if (g_fork_child_fd < 0) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "actor_fork_reply : enfant fork uniquement");
+        return false;
+    }
+    if (!fork_send_value(g_fork_child_fd, x->args[0], x->arena)) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "actor_fork_reply : ecriture echouee");
+        return false;
+    }
+    *x->out = sp_value_nil();
+    return true;
+}
+
+/* actor_fork_wait(pid) -> code de sortie (parent). */
+static bool fn_actor_fork_wait(SpBuiltinCtx *x)
+{
+    int64_t h;
+    int status = 0;
+    if (!sp_value_as_int(x->args[0], &h) || h <= 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "actor_fork_wait attend un pid > 0");
+        return false;
+    }
+    if (waitpid((pid_t)h, &status, 0) < 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "waitpid(%lld) a echoue : %s", (long long)h,
+                    strerror(errno));
+        return false;
+    }
+    *x->out = sp_value_int(WIFEXITED(status) ? WEXITSTATUS(status) : 128);
+    return true;
+}
+
+/* actor_fork_exit(code) -> ne retourne jamais (enfant). */
+static bool fn_actor_fork_exit(SpBuiltinCtx *x)
+{
+    int64_t code = 0;
+    if (!sp_value_as_int(x->args[0], &code)) {
+        code = 0;
+    }
+    if (g_fork_child_fd >= 0) {
+        (void)close(g_fork_child_fd);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    _exit((int)(code & 0xff));
+}
+
 /* ---------------------------------------------------------------- */
 /* Table unique                                                      */
 /* ---------------------------------------------------------------- */
@@ -1239,6 +1542,13 @@ static const SpBuiltinInfo k_builtins[] = {
     { "actor_receive", 13, SP_RECV_NONE, 0, 0, fn_actor_receive, NULL },
     /* CP-50 : métrique mémoire de l'arène privée d'un acteur */
     { "actor_memory_used", 17, SP_RECV_NONE, 1, 1, fn_actor_memory_used, NULL },
+    /* CP-54 (step 2) : acteur-processus fork-per-actor (PoC) */
+    { "actor_fork",         10, SP_RECV_NONE, 0, 0, fn_actor_fork,        NULL },
+    { "actor_fork_send",    15, SP_RECV_NONE, 2, 2, fn_actor_fork_send,   NULL },
+    { "actor_fork_receive", 18, SP_RECV_NONE, 0, 0, fn_actor_fork_receive, NULL },
+    { "actor_fork_reply",   16, SP_RECV_NONE, 1, 1, fn_actor_fork_reply,  NULL },
+    { "actor_fork_wait",    15, SP_RECV_NONE, 1, 1, fn_actor_fork_wait,   NULL },
+    { "actor_fork_exit",    15, SP_RECV_NONE, 1, 1, fn_actor_fork_exit,   NULL },
 
     /* String (CP-10) */
     { "length", 6, SP_RECV_STRING, 0, 0, fn_length, NULL },

@@ -31,6 +31,10 @@ static void usage(FILE *out)
         "  --max-call-depth=N     profondeur d'appel maximale (defaut : %zu)\n"
         "  --max-steps=N          pas d'evaluation max, 0 = illimite (defaut : %zu)\n"
         "  --dump-ast             afficher l'AST apres le parsing (CP-06)\n"
+        "  --io=blocking|reactor  IO sockets (defaut : blocking ; reactor =\n"
+        "                         sockets non bloquantes + poll(), CP-53 PoC)\n"
+        "  --threads=N            pool de N workers OS pour le scheduler\n"
+        "                         d'acteurs (defaut : 1, mono-thread, CP-54)\n"
         "  --help                 afficher cette aide\n"
         "  --version              afficher la version\n",
         SP_VERSION, g_progname, g_progname, SP_DEFAULT_HEAP_BYTES,
@@ -62,6 +66,8 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
     opts->max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
     opts->max_steps = SP_DEFAULT_MAX_STEPS;
     opts->dump_ast = false;
+    opts->io_reactor = false;
+    opts->threads = 1;
     *path = NULL;
     *bytecode = false;
 
@@ -77,6 +83,21 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
             opts->dump_ast = true;
         } else if (strcmp(arg, "--bytecode") == 0) {
             *bytecode = true; /* CP-38 : exécution via la VM bytecode */
+        } else if (strcmp(arg, "--io=reactor") == 0) {
+            opts->io_reactor = true; /* CP-53 : reacteur IO (PoC) */
+        } else if (strcmp(arg, "--io=blocking") == 0) {
+            opts->io_reactor = false;
+        } else if (strncmp(arg, "--io=", 5) == 0) {
+            usage_error("valeur --io invalide (blocking|reactor)", arg + 5);
+            return 2;
+        } else if (strncmp(arg, "--threads=", 10) == 0) {
+            size_t v;
+            if (!sp_parse_size(arg + 10, &v) || v == 0) {
+                usage_error("--threads doit etre un entier >= 1",
+                            arg + 10);
+                return 2;
+            }
+            opts->threads = v;
         } else if (strcmp(arg, "--contracts=all") == 0) {
             opts->contracts = SP_CONTRACTS_ALL;
         } else if (strcmp(arg, "--contracts=off") == 0) {
@@ -251,9 +272,12 @@ static int cmd_compile(const char *src_path, const char *out_path)
                 "       --contracts=all les reactive. */\n"
                 "    opts.contracts = SP_CONTRACTS_OFF;\n"
                 "    opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;\n"
+                "    opts.actor_heap_bytes = 0;\n"
                 "    opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;\n"
                 "    opts.max_steps = SP_DEFAULT_MAX_STEPS;\n"
                 "    opts.dump_ast = false;\n"
+                "    opts.io_reactor = false;\n"
+                "    opts.threads = 1;\n"
                 "    for (i = 1; i < argc; i++) {\n"
                 "        if (strcmp(argv[i], \"--contracts=all\") == 0) {\n"
                 "            opts.contracts = SP_CONTRACTS_ALL;\n"
@@ -354,6 +378,8 @@ static int cmd_run_bc(const char *path)
     opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
     opts.max_steps = SP_DEFAULT_MAX_STEPS;
     opts.dump_ast = false;
+    opts.io_reactor = false;
+    opts.threads = 1;
     if (!sp_vm_init(&vm, &opts, path)) {
         fprintf(stderr, "%s: SP_ERR_INTERNAL: initialisation VM impossible\n",
                 g_progname);
@@ -433,6 +459,8 @@ static int cmd_compile_bc(const char *src_path, const char *out_path)
     opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
     opts.max_steps = SP_DEFAULT_MAX_STEPS;
     opts.dump_ast = false;
+    opts.io_reactor = false;
+    opts.threads = 1;
     source = read_whole_file(src_path, &len);
     if (source == NULL) {
         usage_error("fichier introuvable ou illisible", src_path);

@@ -42,6 +42,17 @@ bool sp_mailbox_push(SpMailbox *mb, SpValue v)
     return true;
 }
 
+bool sp_mailbox_push_front(SpMailbox *mb, SpValue v)
+{
+    if (mb == NULL || mb->slots == NULL || sp_mailbox_is_full(mb)) {
+        return false;
+    }
+    mb->head = (mb->head + mb->cap - 1) % mb->cap;
+    mb->slots[mb->head] = v;
+    mb->len++;
+    return true;
+}
+
 bool sp_mailbox_pop(SpMailbox *mb, SpValue *out)
 {
     if (mb == NULL || mb->slots == NULL || sp_mailbox_is_empty(mb)) {

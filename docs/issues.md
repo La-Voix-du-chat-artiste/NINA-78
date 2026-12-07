@@ -272,3 +272,5 @@ Les points suivants ne sont donc **pas** des issues ouvertes :
 | LIM-047 | Bytecode (CP-37…43) | En mode bytecode, seuls les contrats DbC restent hors périmètre (`SP_ERR_UNSUPPORTED`) ; acteurs et blocs sont supportés. |
 | LIM-048 | Fichiers statiques (CP-45) | `read_file` lit le fichier entier en mémoire arène à chaque appel — pas de streaming. |
 | LIM-049 | Concurrence réseau (CP-46, honest caveat) | **NINA-78 reste mono-thread coopératif — un `tcp_read`/`tcp_write` bloquant à l'intérieur d'un acteur bloque tout le processus.** Pas de vrai parallélisme comme les threads OS de puma ; sur les gros payloads bruts, puma peut dépasser NINA-78 en débit (mesuré CP-45/46). Proposition : E-049 dans `enhancement.md`. |
+| LIM-054 | Reacteur IO PoC (CP-53) | En mode `--io=reactor`, un yield IO re-joue le message entier de l'acteur (pas de continuation) — sûr uniquement si l'appel IO bloquant est le premier effet du bloc. |
+| LIM-055 | Reacteur IO PoC (CP-53) | `Array#each` draine le scheduler en ligne : un acteur qui yield sur IO pendant ce drain bloque le script principal. |

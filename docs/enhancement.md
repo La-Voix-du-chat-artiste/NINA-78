@@ -763,3 +763,13 @@ bytecode 2 788-3 225 req/s en ab -c 10).
 suivant). Le scheduler coopératif entrelace alors vraiment les
 transferts, toujours sans thread OS ni mémoire partagée — dans l'esprit
 GCOS 8 (mailboxes + poll), pas dans celui des threads puma.
+
+## E-053 (P2, CP-53) — reacteur IO : PoC livré, suite = continuations
+
+Le PoC `--io=reactor` (CP-53) livre le mécanisme (sockets non
+bloquantes + `poll()` scheduler + yield `SP_ERR_WOULDBLOCK`), mais avec
+deux limites honnêtes : LIM-054 (le message est re-joué en entier après
+un yield — il faut des continuations/une VM à pile allouée pour
+reprendre mid-message) et LIM-055 (`each` draine en ligne). La suite
+propre est une VM CPS ou à segments de pile pour suspendre un acteur
+mid-message sans re-jeu.

@@ -32,6 +32,8 @@ bool sp_vm_init(SpVm *vm, const SpVmOptions *opts, const char *source_path)
         vm->opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
         vm->opts.max_steps = SP_DEFAULT_MAX_STEPS;
         vm->opts.dump_ast = false;
+        vm->opts.io_reactor = false;
+        vm->opts.threads = 1;
     }
     if (vm->opts.heap_bytes == 0 || vm->opts.max_call_depth == 0) {
         return false;

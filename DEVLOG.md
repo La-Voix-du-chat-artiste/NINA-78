@@ -654,3 +654,56 @@ l'interpréteur (perf = mode AST, artefact 149 Ko). CRuby reste plus
 rapide en boucle nue (3,0 ms) mais 12x plus gourmand en RSS ; Spinel
 AOT natif reste la référence de vitesse (0,05 ms). Tableau à jour dans
 README.md.
+
+## CP-53 — PoC reacteur IO (`--io=reactor`) : yield coopératif sur EAGAIN
+
+Opt-in `--io=reactor` : sockets non bloquantes (`O_NONBLOCK` sur
+listen/connect/accept), `tcp_read`/`tcp_write`/`tcp_accept` rendent
+`SP_ERR_WOULDBLOCK` sur `EAGAIN`, le scheduler stash le message de
+l'acteur (`pending_msg`), `poll()` les fds des acteurs suspendus, et
+re-joue le message quand le fd est prêt. Hors acteur (main), poll
+bloquant de repli. PoC : `tests/reactor_poc.rb` (2 acteurs lecteurs
+servis sur un seul thread, OK en mode blocking, reactor et bytecode).
+
+Bench 100k (wall / RSS) : reacteur = blocking (while 8 ms, 100k acteurs
+72 ms / 28,9 Mo en AST ; 7 ms / 89 ms en bytecode) — le poll() ne coûte
+rien tant qu'aucun acteur n'attend sur IO.
+
+Risques exposés (honnêtes) : LIM-054 (re-jeu du message entier après
+yield — pas de continuation ; sûr si l'IO bloquant est le premier effet
+du bloc) et LIM-055 (`each` draine en ligne — un acteur qui yield
+pendant ce drain bloque le main). Voir `docs/limitations.md`,
+`docs/enhancement.md` §CP-46/CP-53.
+
+## CP-54 — trois pas vers le parallélisme (PoC)
+
+- **Step 1 (gratuit)** : `SP_ACTOR_STEP_BUDGET` (100 000 pas) enfin
+  appliqué PAR MESSAGE d'acteur — préemption coopérative, un acteur
+  glouton est crashé SP_ERR_LIMIT au lieu d'affamer le scheduler.
+- **Step 2 (fork-per-actor, GCOS 8)** : builtins `actor_fork` /
+  `actor_fork_send` / `actor_fork_receive` / `actor_fork_reply` /
+  `actor_fork_wait` / `actor_fork_exit` — socketpair + fork, sérialisation
+  nil/int/string. PoC `tests/fork_poc.rb`. Bench : 200 forks + aller-retour
+  = 145 ms, RSS 2,75 Mo (COW) vs ~0,0007 ms/acteur in-process.
+- **Step 4 (pool de threads)** : `--threads=N` — N workers OS dépilent
+  sous mutex, exécutent hors mutex (arènes privées). Bench 1000 acteurs
+  × 8000 itérations : 441 ms (mono) -> 168 ms (4) -> 137 ms (8 threads,
+  8 cœurs). Le mutex ne paie que si le travail par acteur est conséquent.
+
+Risques : LIM-056/057/058 (`docs/limitations.md`).
+
+### CP-54 — benchmark complet re-joué contre CRuby 4.0.10 (rvm, +PRISM)
+
+| implémentation | 100k while | 100k acteurs/each | RSS | artefact |
+|---|---:|---:|---:|---:|
+| NINA-78 AST | 8 ms | 98 ms | 28,9 Mo | — |
+| NINA-78 --bytecode | 8 ms | 81 ms | 25,1 Mo | — |
+| NINA-78 --io=reactor | 8 ms | 74 ms | 28,9 Mo | — |
+| NINA-78 --threads=8 | 8 ms | 318 ms (mutex domine sur petits messages) | 29,1 Mo | — |
+| NINA-78 compile (C) | 7 ms | 69 ms | 28,9 Mo | 184 272 o |
+| CRuby 4.0.10 | 3,4 ms | 4,1 ms (each en ligne) | 19,7 Mo | — |
+| CRuby 4.0.10 --yjit | 3,5 ms | 2,8 ms | 20,1 Mo | — |
+
+Bug trouvé en passant : le gabarit C de `compile` n'initialisait pas
+`actor_heap_bytes`/`threads` -> valeur garbage -> échec des gros `each`
+en binaire compilé ; corrigé (champs initialisés explicitement).
