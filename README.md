@@ -1,4 +1,4 @@
-# NINA-78 — a tiny Ruby-like language where actors replace threads
+# NINA-78 — a tiny Ruby-like language designed like a mainframe
 
 > **Every TCP connection is an actor, every method carries a contract,
 > and your `.rb` ships as a sub-kilobyte bytecode file — with a built-in
