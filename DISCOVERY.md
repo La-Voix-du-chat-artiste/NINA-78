@@ -1163,3 +1163,40 @@ pour les acteurs ?
   pour le benchmark.
 - Cible : serveur REGAL 10k requêtes keep-alive avec RSS stable
   (plat), vs croissance linéaire actuelle.
+
+## 27 — REGAL en MVC « à la Camping » (CP-58)
+
+### 27.1 Le constat
+
+REGAL (CP-31) est Rack-like : une classe `MonApp < RegalApp` avec
+`call(env) -> [status, headers, body]`. Ça suffit pour un hello-world,
+mais _why's Camping montrait qu'un mini-framework gagne à structurer
+l'app en **MVC** : contrôleurs (routes), vues (templates), modèles
+(données + invariants).
+
+### 27.2 Contraintes NINA-78 à respecter
+
+- Pas de métaprogrammation, pas de `def self`, pas de Hash, pas de
+  `require` : le MVC doit tenir dans classes + méthodes + `if/elsif`.
+- Les objets ne passent pas entre acteurs : le `env` et les réponses
+  restent des valeurs copiables (String/Array/entiers).
+- DbC natif : les modèles MVC se prêtent parfaitement aux `invariant`.
+
+### 27.3 Proposition de mapping Camping -> NINA-78
+
+| Camping | NINA-78 / REGAL |
+|---|---|
+| `class App < Camping; def get; ... end` | `class App < RegalApp` + dispatch `if/elsif` sur `env.path` + `env.method` dans `call` |
+| routes `/path` -> méthode | table de routes = Array de paires `["GET /hello", "hello"]` + lookup linéaire |
+| vues (Markaby) | méthodes `view_*` retournant des String (concaténation `+`) |
+| modèles (ActiveRecord) | classes « modèle » avec `invariant`, stockage en mémoire (Array de l'app) |
+| `H()` helper HTML | builtin `html_escape(s)` (CP-58) |
+
+### 27.4 Contrat proposé (CP-58)
+
+- `RegalApp#route(method, path, action)` : enregistre une route ;
+  `call` dispatche (méthode + path) vers la méthode d'instance nommée.
+- Vues : méthodes `view_<name>` -> String ; `html_escape` builtin.
+- Modèles : classes avec `invariant`, instanciées dans `initialize`.
+- `RegalServer` inchangé (un acteur par connexion, keep-alive CP-55).
+- Tests golden : app MVC (CRUD mini sur un modèle), keep-alive, 404.

@@ -157,6 +157,45 @@ class RegalApp
     end
   end
 
+  # CP-58 (MVC « à la Camping », DISCOVERY.md §27) : table de routes =
+  # Array de triplets [method, path, action] (pas de Hash, pas de
+  # métaprogrammation en NINA-78).
+  def route(method, path, action)
+    if @routes == nil
+      @routes = []
+    end
+    @routes.push([method, path, action])
+  end
+
+  # CP-58 : dispatch linéaire -> nom d'action (String) ou nil.
+  # Pas de dispatch dynamique (pas de `send`) : l'app surcharge
+  # call(env) et fait le if/elsif sur le nom d'action retourné.
+  def dispatch(env)
+    if @routes == nil
+      return nil
+    end
+    i = 0
+    while i < @routes.length
+      r = @routes[i]
+      if r[0] == env.method && r[1] == env.path
+        return r[2]
+      end
+      i = i + 1
+    end
+    return nil
+  end
+
+  # CP-58 : vue 404 par défaut (échappement HTML via html_escape).
+  def view_404(env)
+    return "<h1>404</h1><p>" + env.path.html_escape + "</p>"
+  end
+
+  # CP-58 : call par défaut = 404. L'app MVC surcharge call(env),
+  # appelle dispatch(env) et aiguille sur le nom d'action.
+  def call(env)
+    return [404, [["Content-Type", "text/html"]], [self.view_404(env)]]
+  end
+
   def reason(status)
     if status == 200
       return "OK"

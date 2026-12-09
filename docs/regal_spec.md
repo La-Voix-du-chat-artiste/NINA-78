@@ -59,3 +59,14 @@ Nouveau builtin : `"a,b".split(",")` -> `["a", "b"]`. Séparateur littéral
 - CP-55 : **keep-alive HTTP/1.1** — la connexion reste ouverte tant que le
   client n'envoie pas `Connection: close` (plafond 100 requêtes/connexion) ;
   test : `tests/run_regal_ka.sh` + `tests/regal_keepalive.rb`.
+
+## 5. MVC « à la Camping » (CP-58, DISCOVERY.md §27)
+
+- `RegalApp#route(method, path, action)` : table de routes (Array de
+  triplets). `RegalApp#dispatch(env)` -> nom d'action (String) ou nil —
+  pas de dispatch dynamique (pas de `send`) : l'app surcharge `call`.
+- `RegalApp#call(env)` par défaut -> 404 + `view_404(env)`.
+- Vues : méthodes `view_*` -> String ; builtin `String#html_escape`.
+- Modèles : classes avec `invariant` ; stockage en Array de paires
+  (les objets ne passent pas entre acteurs, `each` compris).
+- Démo : `examples/regal_mvc_app.rb` + `tests/run_regal_mvc.sh`.

@@ -1,0 +1,5 @@
+0
+stdout:
+&lt;b&gt;&amp;&quot;x&quot;&lt;/b&gt;
+plain
+stderr-pattern:

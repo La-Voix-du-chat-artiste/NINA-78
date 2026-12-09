@@ -208,6 +208,51 @@ static bool fn_length(SpBuiltinCtx *x)
  * (1+ octets, sans regex). Tous les champs sont conservés, y compris
  * les vides de fin ("a,b,".split(",") -> ["a","b",""]) ; une chaîne
  * vide donne un tableau vide (comme CRuby). sep vide -> erreur. */
+/* CP-58 — String#html_escape -> String : & < > " -> entités HTML. */
+static bool fn_html_escape(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpString *out = NULL;
+    size_t i;
+
+    if (!sp_value_as_string(x->recv, &s)) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "html_escape attend un recepteur String");
+        return false;
+    }
+    out = sp_string_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (html_escape)");
+        return false;
+    }
+    for (i = 0; i < s->len; i++) {
+        const char *ent = NULL;
+        switch (s->bytes[i]) {
+        case '&': ent = "&amp;"; break;
+        case '<': ent = "&lt;"; break;
+        case '>': ent = "&gt;"; break;
+        case '"': ent = "&quot;"; break;
+        default: break;
+        }
+        if (ent != NULL) {
+            if (!sp_string_append(x->arena, out, ent, strlen(ent))) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (html_escape)");
+                return false;
+            }
+        } else {
+            if (!sp_string_append(x->arena, out, s->bytes + i, 1)) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (html_escape)");
+                return false;
+            }
+        }
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
 static bool fn_split(SpBuiltinCtx *x)
 {
     SpString *s = NULL;
@@ -1773,6 +1818,7 @@ static const SpBuiltinInfo k_builtins[] = {
     { "size",   4, SP_RECV_STRING, 0, 0, fn_length, NULL },
     /* CP-31 : String#split(sep) -> Array (docs/regal_spec.md) */
     { "split",  5, SP_RECV_STRING, 1, 1, fn_split,   NULL },
+    { "html_escape", 11, SP_RECV_STRING, 0, 0, fn_html_escape, NULL },
     /* + et == : opérateurs binaires seulement (eval.c : concaténation
      * dans une nouvelle chaîne ; égalité par octets, value.c) — la
      * grammaire refuse un opérateur après '.', aucune entrée ici.

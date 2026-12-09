@@ -807,3 +807,23 @@ Source : `ACTOR_GC_CODING_PLAN.md` §4 (option 2, DISCOVERY.md §26.3).
 - LIM-060 révisé : le sweep conservateur ne tourne qu'en séquentiel,
   hors pas d'évaluation (mailbox vide) — un acteur longévif a désormais
   une arène principale recyclable, RSS plafonnable.
+
+## CP-58 — REGAL en MVC « à la Camping » (DISCOVERY.md §27)
+
+- builtin `String#html_escape` (builtins.c, resolve.c) + golden
+  `tests/golden/strings_html_escape.rb`.
+- `examples/regal.rb` : `RegalApp#route/dispatch/view_404` + `call`
+  par défaut (404). Dispatch = nom d'action (pas de `send` en NINA-78).
+- `examples/regal_mvc_app.rb` : modèle `Post` (invariant), routes
+  GET /, /posts, /hello, vues `view_*` avec html_escape. Init paresseux
+  (actor_spawn n'appelle pas initialize) ; boucle `while` (les objets
+  ne passent pas dans les acteurs `each`).
+- `tests/run_regal_mvc.sh` : 200 + contenu HTML échappé + 404 -> TOUT OK.
+- `make test`, `run_golden_bc.sh` : TOUT OK. README : note _why.
+
+## CP-58 (suite) — page de lancement façon rubycamping.org
+
+- `examples/camping_home.rb` : app REGAL servant la page « Camping,
+  25/12 0:00 — the site goes camping » (NINA-78 edition).
+- `tests/run_camping_home.sh` : vérifie Camping / 25/12 0:00 / REGAL
+  + 404 -> TOUT OK.

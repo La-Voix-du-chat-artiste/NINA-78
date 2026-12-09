@@ -11,6 +11,10 @@ for a small, strict subset of Ruby — designed like a mainframe: GCOS 8
 mailbox actors instead of threads, Eiffel's Design by Contract in every
 method, and a simplified Ruby-like keyword set learnable in 20 minutes.
 
+> In memory of **_why (why the lucky stiff, 1981–2009)**, whose Camping
+> showed that a whole web framework can fit in a single small file —
+> the spirit REGAL carries forward in NINA-78.
+
 ## Why NINA-78?
 
 | Strength | What it means for you |
