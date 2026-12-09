@@ -751,3 +751,59 @@ Scripts : `tests/run_reqsec_bench.sh`.
   REGAL ne meurt plus sur un reset client.
 - Re-bench ab -c 10 (page 100 Ko) : REGAL compilé **6 259 / 8 348 req/s**
   (-n 50 / -n 300, 0 failed) vs puma **3 895 / 4 948 req/s**.
+
+## CP-57.1 — GC acteurs, phase 1 : transfert de propriété one-shot (`each`)
+
+Source : `DISCOVERY.md` §26, plan `ACTOR_GC_CODING_PLAN.md` §2 (option 4).
+
+- `SpActor.msg_owned` (src/actor.h) : true si le message de la mailbox a
+  été transféré SANS deep-copy.
+- `spawn_block_actor` (src/builtins.c) : les scalaires
+  (nil/bool/int/decimal — des valeurs, pas des pointeurs) sont poussés
+  tels quels, sans deep-copy. Les conteneurs (string/array/hash) restent
+  deep-copiés : le superviseur conserve la référence de l'élément du
+  tableau, aucun pointeur mutable partagé entre arènes (§25.2).
+- Test : `tests/actor/each_oneshot.rb` (scalaires + isolation conteneur).
+- `make test` + `run_golden_bc.sh` : TOUT OK.
+- Bench 100k : while 7 ms, acteurs `each` **61 ms** (81-98 ms avant).
+- Phases 2 (arène générationnelle) et 3 (mark-sweep local) : plan §3/§4.
+
+## CP-57.2 — GC acteurs, phase 2 : arène jeune/vieille par acteur
+
+Source : `ACTOR_GC_CODING_PLAN.md` §3 (option 1, DISCOVERY.md §26.3).
+
+- `SpVmOptions.actor_gc_bytes` + `--actor-gc-bytes=N` (défaut 1 MiB,
+  clampé au heap acteur) ; template `compile` mis à jour (main.c).
+- Chaque acteur a une **arène jeune** (`SpActor.young`) : les messages
+  entrants (deep-copy, `actor_send` et spawn `each`) y sont déposés.
+- `actor_receive` **promène** le message : deep-copy jeune -> arène
+  principale, la valeur retournée reste valide après recyclage.
+- Cycle GC en fin de tour scheduler (sequential only, LIM-060) :
+  mailbox vide + pas de pending -> recyclage de l'arène jeune si
+  `used >= gc_threshold` ; `gc_cycles++`, `gc_freed_bytes +=`.
+- Builtins `actor_gc_cycles(h)`, `actor_gc_freed_bytes(h)`.
+- Tests : `tests/actor/each_gc_young.rb` (conteneurs via arène jeune +
+  isolation), `tests/actor/actor_gc_metrics.rb`, checks CLI
+  `--actor-gc-bytes`. `make test` + `run_golden_bc.sh` : TOUT OK.
+- ISS-058 ouvert : segfault pré-existant `--bytecode` classe + `each`.
+- Bench 100k : while 7 ms, acteurs 72 ms (phase 1 : 61 ms ; mesure
+  bruitée, même ordre de grandeur).
+
+## CP-57.3 — GC acteurs, phase 3 : mark-sweep conservateur local
+
+Source : `ACTOR_GC_CODING_PLAN.md` §4 (option 2, DISCOVERY.md §26.3).
+
+- `arena.c` : en-tête de chunk 16 octets (hors accounting `used_total`,
+  budget = charge utile) + freelist first-fit avec split ; nouveau
+  `sp_arena_gc(a, roots, n)` : marquage conservateur (racines externes
+  + balayage des mots alignés pointant dans l'arène) puis sweep.
+- `scheduler.c` : en fin de tour, mailbox vide et pas de pending,
+  si l'arène principale de l'acteur >= `--actor-gc-bytes` ->
+  `sp_arena_gc` avec racines {vm.source, mailbox.slots} ;
+  `gc_cycles++`, `gc_freed_bytes +=`.
+- `make test`, `run_golden_bc.sh`, `make test-asan`, `check-alloc` :
+  TOUT OK. Bench 100k : 61 ms (défaut) / 57 ms avec
+  `--actor-gc-bytes=4096` (cycles GC actifs).
+- LIM-060 révisé : le sweep conservateur ne tourne qu'en séquentiel,
+  hors pas d'évaluation (mailbox vide) — un acteur longévif a désormais
+  une arène principale recyclable, RSS plafonnable.

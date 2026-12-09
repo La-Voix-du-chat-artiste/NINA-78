@@ -470,7 +470,7 @@ static bool spawn_block_actor(SpBuiltinCtx *x, SpVm *sup, SpValue msg)
 {
     SpActor *a;
     SpValue copy;
-    SpCopyStatus st;
+    SpCopyStatus st = SP_COPY_OK; /* CP-57 phase 1 : scalaire = pas de copie */
 
     a = sp_actor_spawn_block(x->actors, &sup->opts, sup->source_path,
                              x->block);
@@ -494,26 +494,49 @@ static bool spawn_block_actor(SpBuiltinCtx *x, SpVm *sup, SpValue msg)
             return false;
         }
     }
-    /* le message traverse par deep-copy : jamais de pointeur
-     * partagé entre l'arène du main et celle de l'acteur (CP-18) */
-    st = sp_value_deep_copy(&a->vm.arena, msg, 0, &copy);
-    if (st == SP_COPY_OOM) {
-        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
-                    "budget d'arene de l'acteur epuise (copie du "
-                    "message)");
-        return false;
+    /* CP-57 phase 1 (ACTOR_GC_CODING_PLAN.md §2, option 4 §0.4) :
+     * transfert de propriété one-shot — un scalaire (nil/bool/int/
+     * decimal) est une valeur, pas un pointeur : aucun deep-copy
+     * nécessaire, le message est transféré tel quel (msg_owned).
+     * Les conteneurs (string/array/hash) restent deep-copiés : le
+     * superviseur conserve la référence de l'élément du tableau
+     * (règle d'isolation DISCOVERY.md §25.2, aucun pointeur mutable
+     * partagé entre arènes). */
+    switch (msg.tag) {
+    case SP_VAL_NIL:
+    case SP_VAL_BOOL:
+    case SP_VAL_INT:
+    case SP_VAL_DECIMAL:
+        copy = msg;
+        a->msg_owned = true;
+        break;
+    default:
+        a->msg_owned = false;
+        /* CP-57 phase 2 : le message conteneur est deep-copié dans
+         * l'arène JEUNE de l'acteur (recyclée au tour scheduler) ;
+         * il est promu dans l'arène principale à actor_receive. */
+        st = sp_value_deep_copy(&a->young, msg, 0, &copy);
+        break;
     }
-    if (st == SP_COPY_DEPTH) {
-        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
-                    "profondeur max de copie de message atteinte "
-                    "(%zu)", SP_COPY_DEPTH_MAX);
-        return false;
-    }
-    if (st != SP_COPY_OK) {
-        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
-                    "les objets/classes/blocs ne passent pas entre "
-                    "acteurs (deep-copy uniquement)");
-        return false;
+    if (!a->msg_owned) {
+        if (st == SP_COPY_OOM) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene de l'acteur epuise (copie du "
+                        "message)");
+            return false;
+        }
+        if (st == SP_COPY_DEPTH) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "profondeur max de copie de message atteinte "
+                        "(%zu)", SP_COPY_DEPTH_MAX);
+            return false;
+        }
+        if (st != SP_COPY_OK) {
+            sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                        "les objets/classes/blocs ne passent pas entre "
+                        "acteurs (deep-copy uniquement)");
+            return false;
+        }
     }
     if (!sp_mailbox_push(&a->mailbox, copy)) {
         sp_diag_set(x->diag, SP_ERR_MAILBOX_FULL, x->line, x->col,
@@ -1215,7 +1238,8 @@ static bool fn_actor_send(SpBuiltinCtx *x)
                     "acteur %lld termine ou inconnu", (long long)h);
         return false;
     }
-    st = sp_value_deep_copy(&target->vm.arena, x->args[1], 0, &copy);
+    /* CP-57 phase 2 : deep-copy dans l'arène JEUNE de la cible. */
+    st = sp_value_deep_copy(&target->young, x->args[1], 0, &copy);
     if (st == SP_COPY_OOM) {
         sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
                     "budget d'arene de l'acteur epuise (copie du message)");
@@ -1256,6 +1280,27 @@ static bool fn_actor_receive(SpBuiltinCtx *x)
                     "mailbox de l'acteur vide (receive bloquant)");
         return false;
     }
+    /* CP-57 phase 2 : promotion du message de l'arène JEUNE vers
+     * l'arène principale (vieille) de l'acteur — la valeur retournée
+     * reste valide après le recyclage de l'arène jeune. Les scalaires
+     * sont copiés par valeur (aucune allocation). */
+    {
+        SpValue promoted;
+        SpCopyStatus st = sp_value_deep_copy(&x->current_actor->vm.arena,
+                                             *x->out, 0, &promoted);
+        if (st == SP_COPY_OOM) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene de l'acteur epuise (promotion "
+                        "du message)");
+            return false;
+        }
+        if (st != SP_COPY_OK) {
+            sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                        "message non copiable (interne)");
+            return false;
+        }
+        *x->out = promoted;
+    }
     return true;
 }
 
@@ -1280,6 +1325,53 @@ static bool fn_actor_memory_used(SpBuiltinCtx *x)
         return false;
     }
     *x->out = sp_value_int((int64_t)sp_arena_used_bytes(&a->vm.arena));
+    return true;
+}
+
+/* CP-57 phase 2 — actor_gc_cycles(handle) -> cycles GC de l'arène
+ * jeune de l'acteur (recyclages effectués au tour scheduler). */
+static bool fn_actor_gc_cycles(SpBuiltinCtx *x)
+{
+    int64_t h;
+    SpActor *a;
+
+    if (x->actors == NULL ||
+        !sp_value_as_int(x->args[0], &h) || h < 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "actor_gc_cycles attend un handle d'acteur (entier)");
+        return false;
+    }
+    a = sp_registry_get(&x->actors->reg, (SpActorId)h);
+    if (a == NULL) {
+        sp_diag_set(x->diag, SP_ERR_NAME, x->line, x->col,
+                    "handle d'acteur inconnu : %lld", (long long)h);
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)a->gc_cycles);
+    return true;
+}
+
+/* CP-57 phase 2 — actor_gc_freed_bytes(handle) -> octets recyclés au
+ * total par les cycles GC de l'arène jeune de l'acteur. */
+static bool fn_actor_gc_freed_bytes(SpBuiltinCtx *x)
+{
+    int64_t h;
+    SpActor *a;
+
+    if (x->actors == NULL ||
+        !sp_value_as_int(x->args[0], &h) || h < 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "actor_gc_freed_bytes attend un handle d'acteur "
+                    "(entier)");
+        return false;
+    }
+    a = sp_registry_get(&x->actors->reg, (SpActorId)h);
+    if (a == NULL) {
+        sp_diag_set(x->diag, SP_ERR_NAME, x->line, x->col,
+                    "handle d'acteur inconnu : %lld", (long long)h);
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)a->gc_freed_bytes);
     return true;
 }
 
@@ -1663,6 +1755,8 @@ static const SpBuiltinInfo k_builtins[] = {
     { "actor_receive", 13, SP_RECV_NONE, 0, 0, fn_actor_receive, NULL },
     /* CP-50 : métrique mémoire de l'arène privée d'un acteur */
     { "actor_memory_used", 17, SP_RECV_NONE, 1, 1, fn_actor_memory_used, NULL },
+    { "actor_gc_cycles", 15, SP_RECV_NONE, 1, 1, fn_actor_gc_cycles, NULL },
+    { "actor_gc_freed_bytes", 20, SP_RECV_NONE, 1, 1, fn_actor_gc_freed_bytes, NULL },
     /* CP-54 (step 2) : acteur-processus fork-per-actor (PoC) */
     { "actor_fork",         10, SP_RECV_NONE, 0, 0, fn_actor_fork,        NULL },
     { "actor_fork_send",    15, SP_RECV_NONE, 2, 2, fn_actor_fork_send,   NULL },

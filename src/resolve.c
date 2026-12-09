@@ -678,6 +678,9 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "tcp_poll",
                                                /* CP-50 : mémoire acteur */
                                                "actor_memory_used",
+                                               /* CP-57 phase 2 : métriques GC acteur */
+                                               "actor_gc_cycles",
+                                               "actor_gc_freed_bytes",
                                                /* CP-54 step 2 : fork-per-actor */
                                                "actor_fork", "actor_fork_send",
                                                "actor_fork_receive",

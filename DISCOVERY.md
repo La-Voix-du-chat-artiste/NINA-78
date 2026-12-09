@@ -1085,3 +1085,81 @@ use-after-free cross-acteur).
 - Persistent Array/Hash : sémantique externe inchangée (les tests
   golden CP-10/CP-49 doivent passer sans modification).
 - Benchmark cible : 100k acteurs `each` < 10 MiB (vs 20,4 MiB actuel).
+
+## 26 — GC pour acteurs, et uniquement pour les acteurs (CP-57)
+
+### 26.1 Le constat
+
+Après CP-50/CP-51, le profil mémoire est clair : le code (AST résolu,
+littérales, noms internés) vit dans l'arène du superviseur, partagée
+read-only ; chaque acteur possède une **arène privée** qui ne contient
+que ses messages deep-copiés, ses objets d'exécution et ses ivars.
+Aujourd'hui, cette arène privée est monotone : rien n'est jamais rendu
+tant que l'acteur vit (§24.1). Un acteur longévif (handler REGAL,
+session) croît sans limite jusqu'au seuil `--actor-heap-bytes` puis
+crash — « let it crash » à la Erlang, sûr mais coûteux en restarts.
+
+La question : faut-il un **vrai GC**, et si oui, pourquoi seulement
+pour les acteurs ?
+
+### 26.2 Pourquoi un GC d'acteur est plus simple qu'un GC global
+
+- **Graphe de racines connu et local** : pile VM, frames, registres et
+  mailbox de l'acteur. Aucun autre acteur ne peut y référencer (deep-copy
+  CP-18, partage read-only CP-51) — le GC d'un acteur ne peut jamais
+  libérer un objet vivant chez un autre. Pas de stop-the-world global.
+- **Pas de threads** : scheduler coopératif single-thread (hors
+  `--threads=N`, LIM-058) ; un cycle GC ne bloque que l'acteur
+  collecté, le scheduler entrelace les autres entre deux tours.
+- **Pas de pointeurs bruts hors arène** : tout est dans l'arène privée,
+  donc balayable par blocs.
+- **Le superviseur n'a pas besoin de GC** : son arène read-only
+  (code + littérales) est petite, bornée par la taille du programme,
+  et immuable — la collecter n'apporterait rien. D'où la règle :
+  **GC pour acteurs uniquement**.
+
+### 26.3 Options évaluées (arène privée de l'acteur uniquement)
+
+1. **Arène générationnelle jeune/vieille par acteur** : messages récents
+   en arène jeune ; à chaque tour scheduler, l'arène jeune est vidée et
+   les survivants (référencés depuis pile/frames/mailbox) copiés dans la
+   vieille. Zéro marquage, prévisible, réutilise le deep-copy existant.
+   Coût : copie des persistants à chaque cycle.
+2. **Mark-sweep local par bitmap** : blocs d'arène à taille fixe +
+   freelist ; racines = pile + frames + mailbox ; sweep libère les blocs
+   non marqués. Vrai GC, O(arène privée) par cycle, stop-the-world
+   local à l'acteur. Demande de généraliser l'arène bump-pointer en
+   allocateur par blocs.
+3. **Reference counting** : à écarter — les cycles (acteur auto-référencé
+   via ivars, graphes CP-49) ne sont pas collectables.
+4. **Transfert de propriété one-shot (§25.3 point 4)** : pour les acteurs
+   one-shot (`each`), transférer le buffer message au lieu de copier ;
+   rendu à la mort de l'acteur. Zéro copie, mais ne traite pas les
+   acteurs longévifs.
+5. **Statut quo + supervision** : seuil par acteur, crash propre,
+   restart superviseur (CP-55). Zéro coût, déjà en place.
+
+### 26.4 Recommandation (ordre de ROI)
+
+1. **Option 4 d'abord** (one-shot ownership transfer pour `each`) :
+   tue le poste message du benchmark 100k, quasi gratuit.
+2. **Option 1 ensuite** (arène jeune/vieille par acteur, cycle au tour
+   scheduler) : premier vrai GC, sans marquage, pour les acteurs
+   longévifs REGAL.
+3. **Option 2 (mark-sweep local) seulement si la mesure le justifie** :
+   avec `actor_memory_used(handle)` en production, si les persistants
+   dominent. C'est le seul cas où le coût d'un vrai GC se défend.
+4. Jamais de GC sur l'arène superviseur (read-only, bornée, immuable).
+
+### 26.5 Contrat proposé (CP-57)
+
+- `actor_memory_used(handle)` compte **uniquement** l'arène privée.
+- GC déclenché par tour de scheduler (coopératif) ou par seuil
+  `--actor-gc-bytes=N` (défaut : 2× `--actor-heap-bytes`) — jamais
+  bloquant pour les autres acteurs.
+- Sémantique externe inchangée : tests golden CP-10/CP-49/CP-55 passent
+  sans modification ; aucun nouveau mot-clé.
+- Métriques : `actor_gc_cycles(handle)`, `actor_gc_freed_bytes(handle)`
+  pour le benchmark.
+- Cible : serveur REGAL 10k requêtes keep-alive avec RSS stable
+  (plat), vs croissance linéaire actuelle.

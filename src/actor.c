@@ -63,7 +63,7 @@ static SpActor *spawn_common(SpActorSystem *sys, const SpVmOptions *opts,
 
             if (eff == NULL) {
                 static const SpVmOptions k_defaults = {
-                    SP_CONTRACTS_ALL, SP_DEFAULT_HEAP_BYTES, 0,
+                    SP_CONTRACTS_ALL, SP_DEFAULT_HEAP_BYTES, 0, 0,
                     SP_DEFAULT_MAX_CALL_DEPTH, SP_DEFAULT_MAX_STEPS, false,
                     false, 1
                 };
@@ -74,7 +74,20 @@ static SpActor *spawn_common(SpActorSystem *sys, const SpVmOptions *opts,
             if (aopts.actor_heap_bytes > 0) {
                 aopts.heap_bytes = aopts.actor_heap_bytes;
             }
+            /* CP-57 phase 2 : arène jeune de l'acteur (seuil GC). */
+            a->gc_threshold = aopts.actor_gc_bytes > 0
+                                  ? aopts.actor_gc_bytes
+                                  : (size_t)1024 * 1024;
+            if (a->gc_threshold > aopts.heap_bytes) {
+                a->gc_threshold = aopts.heap_bytes;
+            }
+            a->gc_cycles = 0;
+            a->gc_freed_bytes = 0;
+            if (!sp_arena_init(&a->young, a->gc_threshold)) {
+                return NULL;
+            }
             if (!sp_vm_init(&a->vm, &aopts, source_path)) {
+                sp_arena_destroy(&a->young);
                 return NULL;
             }
             if (!sp_mailbox_init(&a->mailbox, &a->vm.arena,
@@ -96,6 +109,7 @@ static SpActor *spawn_common(SpActorSystem *sys, const SpVmOptions *opts,
             a->wait_fd = -1; /* CP-53 */
             a->wait_events = 0;
             a->has_pending = false;
+            a->msg_owned = false; /* CP-57 phase 1 */
             return a;
         }
     }
@@ -152,6 +166,7 @@ void sp_actor_destroy(SpActorSystem *sys, SpActor *actor)
     }
     sp_registry_remove(&sys->reg, actor->id);
     sp_mailbox_destroy(&actor->mailbox);
+    sp_arena_destroy(&actor->young); /* CP-57 phase 2 */
     sp_vm_destroy(&actor->vm);
     actor->id = SP_ACTOR_ID_NONE;
     actor->state = SP_ACTOR_DEAD;

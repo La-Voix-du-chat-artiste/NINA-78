@@ -1,6 +1,6 @@
 # NINA-78: Ruby, with twists…
 
-## Actors over threads · Contracts over tests · Arena over GC
+## Actors over threads · Contracts over tests · Simplicity over Complexity
 
 > **Every TCP connection is an actor, every method carries a contract,
 > and your `.rb` ships as a sub-kilobyte bytecode file — with a built-in
@@ -9,7 +9,7 @@
 NINA-78 is a tree-walking interpreter **and** a stack-bytecode compiler
 for a small, strict subset of Ruby — designed like a mainframe: GCOS 8
 mailbox actors instead of threads, Eiffel's Design by Contract in every
-method, and a monotone arena instead of a garbage collector.
+method, and a simplified Ruby-like keyword set learnable in 20 minutes.
 
 ## Why NINA-78?
 
@@ -59,8 +59,8 @@ backend (`docs/bytecode.md`).
 
 ## What it feels like
 
-Actors instead of threads, contracts instead of tests, an arena instead
-of a GC — the whole language is built so that whole classes of bugs
+Actors instead of threads, contracts instead of tests, simplicity instead
+of complexity — the whole language is built so that whole classes of bugs
 cannot exist: no shared mutable memory between actors (messages are
 deep-copied between private arenas), no signed-overflow UB (every
 arithmetic op is checked before it runs), no use-after-free (one

@@ -240,6 +240,33 @@ SpSchedStatus sp_scheduler_run(SpActorSystem *sys, SpActorStepFn step)
             }
             break; /* plus aucun message en attente */
         }
+        /* CP-57 phase 2 : cycle GC de l'arène JEUNE par acteur, en fin
+         * de tour. Sûr uniquement si la mailbox de l'acteur est vide
+         * (les messages non consommés pointent dans l'arène jeune) et
+         * qu'aucun message n'est en attente de re-jeu (reactor). */
+        for (id = 1; id <= SP_ACTOR_MAX; id++) {
+            SpActor *a = sp_registry_get(&sys->reg, id);
+            if (a != NULL && a->state == SP_ACTOR_RUNNING &&
+                sp_mailbox_is_empty(&a->mailbox) && !a->has_pending) {
+                if (sp_arena_used_bytes(&a->young) >= a->gc_threshold) {
+                    a->gc_freed_bytes += sp_arena_used_bytes(&a->young);
+                    a->gc_cycles++;
+                    sp_arena_destroy(&a->young);
+                    (void)sp_arena_init(&a->young, a->gc_threshold);
+                }
+                /* CP-57 phase 3 : mark-sweep conservateur de l'arène
+                 * PRINCIPALE de l'acteur (mailbox vide = point sûr,
+                 * hors pas d'évaluation). Racines externes : source
+                 * et slots de mailbox (structures hors arène). */
+                if (sp_arena_used_bytes(&a->vm.arena) >= a->gc_threshold) {
+                    const void *roots[2];
+                    roots[0] = a->vm.source;
+                    roots[1] = a->mailbox.slots;
+                    a->gc_freed_bytes += sp_arena_gc(&a->vm.arena, roots, 2);
+                    a->gc_cycles++;
+                }
+            }
+        }
     }
 
     if (sys->has_crash) {

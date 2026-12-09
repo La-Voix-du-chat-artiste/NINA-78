@@ -53,6 +53,24 @@ struct SpActor {
     short wait_events;      /* POLLIN / POLLOUT */
     SpValue pending_msg;
     bool has_pending;
+    /* CP-57 phase 1 (ACTOR_GC_CODING_PLAN.md §2) : true si le message
+     * de la mailbox a été transféré SANS deep-copy (propriété one-shot,
+     * ACTOR_GC_CODING_PLAN §0.4). Sûr uniquement pour les scalaires
+     * (nil/bool/int/decimal, copiés par valeur) : les conteneurs
+     * (string/array/hash) restent deep-copiés car le superviseur en
+     * conserve la référence (règle d'isolation DISCOVERY.md §25.2). */
+    bool msg_owned;
+    /* CP-57 phase 2 (ACTOR_GC_CODING_PLAN.md §3) : arène JEUNE de
+     * l'acteur — les messages entrants (deep-copy) y sont déposés ;
+     * à chaque actor_receive le message est promu (deep-copy) dans
+     * l'arène principale (vieille). Au tour du scheduler, si la
+     * mailbox est vide et aucun message n'est en attente (reactor),
+     * l'arène jeune est recyclée : gc_cycles++ et gc_freed_bytes +=.
+     * Budget = gc_threshold (--actor-gc-bytes, defaut 1 MiB). */
+    SpArena young;
+    size_t gc_threshold;
+    size_t gc_cycles;
+    size_t gc_freed_bytes;
 };
 
 /* Superviseur : registre + pool d'acteurs + mailbox de notification.

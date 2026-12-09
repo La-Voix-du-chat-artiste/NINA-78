@@ -28,6 +28,8 @@ static void usage(FILE *out)
         "  --contracts=all|off    verification des contrats (defaut : all)\n"
         "  --heap-bytes=N         budget d'arene en octets (defaut : %zu)\n"
         "  --actor-heap-bytes=N   budget d'arene PAR ACTEUR, 0 = herite (CP-50)\n"
+        "  --actor-gc-bytes=N     seuil de l'arene jeune par acteur, cycle GC\n"
+        "                         au tour scheduler (defaut 1 MiB, CP-57)\n"
         "  --max-call-depth=N     profondeur d'appel maximale (defaut : %zu)\n"
         "  --max-steps=N          pas d'evaluation max, 0 = illimite (defaut : %zu)\n"
         "  --dump-ast             afficher l'AST apres le parsing (CP-06)\n"
@@ -63,6 +65,7 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
     opts->contracts = SP_CONTRACTS_ALL;
     opts->heap_bytes = SP_DEFAULT_HEAP_BYTES;
     opts->actor_heap_bytes = 0;
+    opts->actor_gc_bytes = 0; /* CP-57 phase 2 */
     opts->max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
     opts->max_steps = SP_DEFAULT_MAX_STEPS;
     opts->dump_ast = false;
@@ -121,6 +124,14 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
                 return 2;
             }
             opts->actor_heap_bytes = v; /* 0 = herite de --heap-bytes */
+        } else if (strncmp(arg, "--actor-gc-bytes=", 17) == 0) {
+            size_t v;
+            if (!sp_parse_size(arg + 17, &v)) {
+                usage_error("--actor-gc-bytes doit etre un entier >= 0",
+                            arg + 17);
+                return 2;
+            }
+            opts->actor_gc_bytes = v; /* CP-57 phase 2 : 0 = defaut 1 MiB */
         } else if (strncmp(arg, "--max-call-depth=", 17) == 0) {
             size_t v;
             if (!sp_parse_size(arg + 17, &v) || v == 0) {
@@ -273,6 +284,7 @@ static int cmd_compile(const char *src_path, const char *out_path)
                 "    opts.contracts = SP_CONTRACTS_OFF;\n"
                 "    opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;\n"
                 "    opts.actor_heap_bytes = 0;\n"
+                "    opts.actor_gc_bytes = 0;\n"
                 "    opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;\n"
                 "    opts.max_steps = SP_DEFAULT_MAX_STEPS;\n"
                 "    opts.dump_ast = false;\n"
@@ -375,6 +387,7 @@ static int cmd_run_bc(const char *path)
     opts.contracts = SP_CONTRACTS_OFF;
     opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;
     opts.actor_heap_bytes = 0;
+    opts.actor_gc_bytes = 0; /* CP-57 phase 2 */
     opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
     opts.max_steps = SP_DEFAULT_MAX_STEPS;
     opts.dump_ast = false;
@@ -456,6 +469,7 @@ static int cmd_compile_bc(const char *src_path, const char *out_path)
     opts.contracts = SP_CONTRACTS_ALL;
     opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;
     opts.actor_heap_bytes = 0;
+    opts.actor_gc_bytes = 0; /* CP-57 phase 2 */
     opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
     opts.max_steps = SP_DEFAULT_MAX_STEPS;
     opts.dump_ast = false;

@@ -163,6 +163,10 @@ check "acteur hors arene"      17 "" "SP_ERR_OUT_OF_MEMORY" \
     "$B --actor-heap-bytes=65536 tests/errors/actor_heap_exceeded.rb"
 check "actor-heap-bytes invalide" 2 "" "SP_ERR_USAGE" \
     "$B --actor-heap-bytes=abc tests/golden/core_silent.rb"
+check "actor-gc-bytes invalide" 2 "" "SP_ERR_USAGE" \
+    "$B --actor-gc-bytes=abc tests/golden/core_silent.rb"
+check "actor-gc-bytes accepte" 0 "" "" \
+    "$B --actor-gc-bytes=65536 tests/golden/core_silent.rb"
 check "steps zero accepte"     0  "" ""              "$B --max-steps=0 tests/golden/core_silent.rb"
 check "contracts off accepte"  0  "" ""              "$B --contracts=off tests/golden/core_silent.rb"
 

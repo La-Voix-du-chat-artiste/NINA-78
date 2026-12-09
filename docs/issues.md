@@ -278,3 +278,4 @@ Les points suivants ne sont donc **pas** des issues ouvertes :
 | ISS-057 | REGAL (CP-56) | Un `Connection reset by peer` sur une connexion (ex. ab -c 10) crash l'acteur de connexion et propage au serveur via `actor_drain` — le serveur s'arrête. À isoler : crash acteur = fermer la connexion, pas tuer le serveur. |
 | ISS-056 | FIXED (CP-56) | Lignes vides / commentaires dans un bloc : `parse_block_until` ignorait les NEWLINE entre instructions — corrigé (skip_newlines en tête de boucle). |
 | ISS-057 | FIXED (CP-56) | `ECONNRESET`/`EPIPE` sur tcp_read/tcp_write = EOF (pas un crash) — le serveur REGAL survit à un reset client (ab -c 10 : 0 failed, 8 348 req/s). |
+| ISS-058 | OPEN (CP-57) | Mode `--bytecode` : définir une classe puis appeler `Array#each` avec bloc segfault (139) — pré-existant (reproduit à HEAD sans CP-57) ; `each` sans classe et classe sans `each` passent. À investiguer dans bcvm (spawn acteur-bloc après OP_DEF_CLASS). |

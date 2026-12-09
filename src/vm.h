@@ -29,6 +29,10 @@ typedef struct SpVmOptions {
     size_t actor_heap_bytes; /* CP-50 : 0 = hérite de heap_bytes ; sinon
                               * arène privée de chaque acteur limitée à
                               * N octets (DISCOVERY.md §24.6) */
+    size_t actor_gc_bytes;   /* CP-57 phase 2 : 0 = défaut (1 MiB) ; sinon
+                              * seuil de l'arène JEUNE par acteur — cycle GC
+                              * au tour scheduler quand l'arène jeune
+                              * atteint N octets (ACTOR_GC_CODING_PLAN.md) */
     size_t max_call_depth;  /* >= 1 */
     size_t max_steps;       /* 0 = illimité */
     bool dump_ast;

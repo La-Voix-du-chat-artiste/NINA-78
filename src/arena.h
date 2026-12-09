@@ -26,9 +26,20 @@ typedef struct SpArenaBlock {
     max_align_t payload[]; /* aligne tout le bloc sur max_align_t */
 } SpArenaBlock;
 
+/* CP-57 phase 3 : en-tête de chunk (16 octets, hors accounting) —
+ * permet au GC mark-sweep conservateur de parcourir les allocations. */
+typedef struct SpArenaChunk {
+    size_t size;        /* taille payload (alignée), hors en-tête */
+    union {
+        struct SpArenaChunk *free_next; /* chaînage freelist si libre */
+        size_t mark;                    /* bit de marquage si alloué */
+    } u;
+} SpArenaChunk;
+
 typedef struct SpArena {
     SpArenaBlock *head;
     SpArenaBlock *tail;
+    SpArenaChunk *free_list; /* CP-57 phase 3 : chunks libérés réutilisables */
     size_t budget;
     size_t used_total;   /* somme des 'used' de tous les blocs */
     size_t alloc_count;
@@ -67,5 +78,15 @@ size_t sp_arena_budget(const SpArena *a);
 
 /* Nombre de tentatives d'allocation réussies depuis l'initialisation. */
 size_t sp_arena_alloc_count(const SpArena *a);
+
+/* CP-57 phase 3 — GC mark-sweep CONSERVATEUR par arène (acteur).
+ * Marque : (1) les chunks contenant les racines externes `roots`
+ * (ex. vm.source, mailbox.slots — structures hors arène) ; (2) tout
+ * mot aligné du payload qui pointe dans le payload d'un chunk de cette
+ * arène (balayage conservateur : un faux positif retient un objet,
+ * jamais l'inverse). Sweep : chunks non marqués -> freelist.
+ * Retourne les octets payload libérés. Ne JAMAIS appeler pendant un
+ * pas d'évaluation (les racines C-stack ne sont pas scannées). */
+size_t sp_arena_gc(SpArena *a, const void **roots, size_t nroots);
 
 #endif /* SP_ARENA_H */

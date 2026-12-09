@@ -7,6 +7,7 @@
  */
 #include "arena.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -67,6 +68,12 @@ void sp_arena_destroy(SpArena *a)
     memset(a, 0, sizeof(*a));
 }
 
+/* CP-57 phase 3 : chaque allocation est précédée d'un en-tête de chunk
+ * (16 octets, aligné max_align_t, HORS accounting used_total). */
+#define SP_CHUNK_HDR ((size_t)sizeof(SpArenaChunk))
+_Static_assert((SP_CHUNK_HDR & (sizeof(max_align_t) - 1u)) == 0,
+               "l'en-tete de chunk doit preserver l'alignement max_align_t");
+
 void *sp_arena_alloc(SpArena *a, size_t n)
 {
     struct SpArenaBlock *b;
@@ -92,12 +99,44 @@ void *sp_arena_alloc(SpArena *a, size_t n)
         }
     }
 
+    /* CP-57 phase 3 : freelist d'abord (first-fit, split si le reste
+     * vaut au moins un chunk + 16 octets). */
+    {
+        SpArenaChunk **pp;
+        for (pp = &a->free_list; *pp != NULL; pp = &(*pp)->u.free_next) {
+            SpArenaChunk *c = *pp;
+            if (c->size >= need) {
+                if (c->size - need >= SP_CHUNK_HDR + 16) {
+                    SpArenaChunk *rest =
+                        (SpArenaChunk *)((unsigned char *)c + SP_CHUNK_HDR +
+                                         need);
+                    rest->size = c->size - need - SP_CHUNK_HDR;
+                    rest->u.free_next = c->u.free_next;
+                    c->size = need;
+                    c->u.free_next = NULL;
+                    *pp = rest;
+                } else {
+                    *pp = c->u.free_next;
+                }
+                c->u.mark = 0;
+                a->used_total += c->size;
+                a->alloc_count++;
+                memset((unsigned char *)c + SP_CHUNK_HDR, 0, n);
+                return (unsigned char *)c + SP_CHUNK_HDR;
+            }
+        }
+    }
+
     b = a->tail;
     if (b != NULL) {
         avail = b->cap - b->used;
-        if (need <= avail) {
-            void *p = (unsigned char *)b->payload + b->used;
-            b->used += need;
+        if (SP_CHUNK_HDR + need <= avail) {
+            SpArenaChunk *c = (SpArenaChunk *)((unsigned char *)b->payload +
+                                               b->used);
+            void *p = (unsigned char *)c + SP_CHUNK_HDR;
+            c->size = need;
+            c->u.mark = 0;
+            b->used += SP_CHUNK_HDR + need;
             a->used_total += need;
             a->alloc_count++;
             memset(p, 0, n);
@@ -107,17 +146,23 @@ void *sp_arena_alloc(SpArena *a, size_t n)
 
     /* Nouveau bloc : au moins 'need', clampé au budget restant. */
     {
-        size_t want = need > SP_ARENA_CHUNK ? need : SP_ARENA_CHUNK;
+        size_t want = need + SP_CHUNK_HDR > SP_ARENA_CHUNK
+                          ? need + SP_CHUNK_HDR
+                          : SP_ARENA_CHUNK;
         size_t remaining;
         size_t cap;
         size_t block_size;
 
-        if (a->used_total > a->budget || need > a->budget - a->used_total) {
+        if (a->used_total > a->budget ||
+            need > a->budget - a->used_total) {
             return NULL; /* plafond atteint : SP_ERR_OUT_OF_MEMORY côté VM */
         }
         remaining = a->budget - a->used_total;
-        cap = want <= remaining ? want : remaining;
-        if (cap < need) {
+        /* Le budget compte la charge utile (used_total) ; l'en-tête de
+         * chunk est des métadonnées : le bloc peut dépasser 'remaining'
+         * d'au plus SP_CHUNK_HDR. */
+        cap = want <= remaining + SP_CHUNK_HDR ? want : remaining + SP_CHUNK_HDR;
+        if (cap < SP_CHUNK_HDR + need) {
             return NULL;
         }
         if (sp_checked_add_size(cap, sizeof(struct SpArenaBlock),
@@ -130,18 +175,112 @@ void *sp_arena_alloc(SpArena *a, size_t n)
         }
         b->next = NULL;
         b->cap = cap;
-        b->used = need;
+        b->used = SP_CHUNK_HDR + need;
         if (a->tail != NULL) {
             a->tail->next = b;
         } else {
             a->head = b;
         }
         a->tail = b;
+        {
+            SpArenaChunk *c = (SpArenaChunk *)b->payload;
+            c->size = need;
+            c->u.mark = 0;
+        }
         a->used_total += need;
         a->alloc_count++;
-        memset(b->payload, 0, n);
-        return b->payload;
+        memset((unsigned char *)b->payload + SP_CHUNK_HDR, 0, n);
+        return (unsigned char *)b->payload + SP_CHUNK_HDR;
     }
+}
+
+/* CP-57 phase 3 — retrouve le chunk dont le payload contient p. */
+static SpArenaChunk *sp_arena_find_chunk(SpArena *a,
+                                         const unsigned char *p)
+{
+    struct SpArenaBlock *b;
+
+    for (b = a->head; b != NULL; b = b->next) {
+        const unsigned char *base = (const unsigned char *)b->payload;
+        if (p >= base && p < base + b->used) {
+            size_t off = 0;
+            while (off + SP_CHUNK_HDR <= b->used) {
+                SpArenaChunk *c = (SpArenaChunk *)(base + off);
+                const unsigned char *pl = base + off + SP_CHUNK_HDR;
+                if (p >= pl && p < pl + c->size) {
+                    return c;
+                }
+                if (c->size == 0) {
+                    break; /* sécurité : évite une boucle infinie */
+                }
+                off += SP_CHUNK_HDR + c->size;
+            }
+            return NULL; /* dans la zone d'en-tête du bloc */
+        }
+    }
+    return NULL;
+}
+
+size_t sp_arena_gc(SpArena *a, const void **roots, size_t nroots)
+{
+    struct SpArenaBlock *b;
+    size_t freed = 0;
+    size_t i;
+    const size_t align = sizeof(max_align_t);
+
+    if (a == NULL || !a->initialized) {
+        return 0;
+    }
+
+    /* (1) racines externes explicites. */
+    for (i = 0; i < nroots; i++) {
+        SpArenaChunk *c =
+            sp_arena_find_chunk(a, (const unsigned char *)roots[i]);
+        if (c != NULL) {
+            c->u.mark = 1;
+        }
+    }
+
+    /* (2) balayage conservateur des payloads : tout mot aligné qui
+     * pointe dans le payload d'un chunk de cette arène marque ce chunk. */
+    for (b = a->head; b != NULL; b = b->next) {
+        size_t off;
+        for (off = 0; off + sizeof(size_t) <= b->used; off += align) {
+            size_t w;
+            memcpy(&w, (const unsigned char *)b->payload + off,
+                   sizeof(size_t));
+            if (w != 0 && (w & (align - 1u)) == 0) {
+                SpArenaChunk *c = sp_arena_find_chunk(
+                    a, (const unsigned char *)(uintptr_t)w);
+                if (c != NULL) {
+                    c->u.mark = 1;
+                }
+            }
+        }
+    }
+
+    /* (3) sweep : chunks non marqués -> freelist. */
+    for (b = a->head; b != NULL; b = b->next) {
+        size_t off = 0;
+        while (off + SP_CHUNK_HDR <= b->used) {
+            SpArenaChunk *c = (SpArenaChunk *)((unsigned char *)b->payload +
+                                               off);
+            size_t sz = c->size;
+            if (sz == 0) {
+                break; /* sécurité */
+            }
+            if (c->u.mark) {
+                c->u.mark = 0;
+            } else {
+                c->u.free_next = a->free_list;
+                a->free_list = c;
+                a->used_total -= sz;
+                freed += sz;
+            }
+            off += SP_CHUNK_HDR + sz;
+        }
+    }
+    return freed;
 }
 
 void *sp_arena_alloc_array(SpArena *a, size_t count, size_t elem_size)
