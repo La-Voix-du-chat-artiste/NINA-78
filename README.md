@@ -166,7 +166,7 @@ read-only arena (shared AST + literals) is never collected.
 puma's 3 895 / 4 948. Scripts: `tests/run_www_bench.sh`,
 `tests/run_reqsec_bench.sh`.
 
-## Web: REGAL (Rack-like)
+## Web: REGAL (Rack-like, MVC à la Camping)
 
 ```ruby
 class HelloApp < RegalApp
@@ -176,9 +176,28 @@ class HelloApp < RegalApp
 end
 ```
 
+MVC version (CP-58): `route("GET", "/posts", "posts")` + `dispatch(env)`
+in `call`, `view_*` methods returning Strings, `String#html_escape`,
+models as classes with `invariant`:
+
+```ruby
+class MvcApp < RegalApp
+  def call(env)
+    self.ensure_routes            # route("GET", "/", "index"), ...
+    action = self.dispatch(env)   # -> "index" | "posts" | nil
+    if action == "index"
+      return [200, [["Content-Type", "text/html"]], [self.view_index]]
+    end
+    return [404, [["Content-Type", "text/html"]], [self.view_404(env)]]
+  end
+end
+```
+
 One actor per TCP connection, keep-alive HTTP/1.1, static files from
-`./www` via `read_file`. Spec: `docs/regal_spec.md`; demo:
-`sh tests/run_regal.sh`.
+`./www` via `read_file`. Spec: `docs/regal_spec.md`; demos:
+`sh tests/run_regal.sh`, `sh tests/run_regal_mvc.sh`,
+`sh tests/run_camping_home.sh` (rubycamping.org-style launch page,
+25/12 0:00).
 
 ## Compiler & bytecode
 
