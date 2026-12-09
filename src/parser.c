@@ -1,6 +1,7 @@
 /* parser.c — descente récursive + précédence -> AST (CP-06).
  * Voir parser.h pour les décisions et la politique d'erreurs. */
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "parser.h"
@@ -277,6 +278,40 @@ static SpNodeId parse_dec_tok(SpParser *p, const SpToken *t)
         return SP_NODE_INVALID;
     }
     sp_ast_get(p->ast, id)->ival = (int64_t)v;
+    finish(p, id, t->offset);
+    return id;
+}
+
+/* CP-60 : littéral float (suffixe f ou exposant) -> IEEE 754 binary64
+ * via strtod sur une copie NUL-terminée (le texte du token ne l'est
+ * pas). */
+static SpNodeId parse_float_tok(SpParser *p, const SpToken *t)
+{
+    /* Tampon borné (64 o) : un littéral binary64 tient en ~25 caractères.
+     * Un tampon de SP_MAX_TOKEN_BYTES ici gonflerait la frame de
+     * parse_primary (inlining à -O2) et épuiserait la pile sur les
+     * imbrications profondes (test_depth_limit). */
+    char buf[64 + 1];
+    char *end = NULL;
+    double d;
+    SpNodeId id;
+
+    if (t->text_len > 64) {
+        fail(p, SP_ERR_LIMIT, t, "litteral float trop long");
+        return SP_NODE_INVALID;
+    }
+    memcpy(buf, t->text, t->text_len);
+    buf[t->text_len] = '\0';
+    d = strtod(buf, &end);
+    if (end == buf || *end != '\0') {
+        fail(p, SP_ERR_SYNTAX, t, "litteral float invalide");
+        return SP_NODE_INVALID;
+    }
+    id = node_new(p, SP_NODE_FLOAT_LIT, t);
+    if (id == SP_NODE_INVALID) {
+        return SP_NODE_INVALID;
+    }
+    sp_ast_get(p->ast, id)->fval = d;
     finish(p, id, t->offset);
     return id;
 }
@@ -572,6 +607,11 @@ static SpNodeId parse_primary(SpParser *p)
             return SP_NODE_INVALID;
         }
         return parse_dec_tok(p, &t);
+    case SP_TOK_FLOAT: /* CP-60 : IEEE 754 binary64 */
+        if (!advance(p)) {
+            return SP_NODE_INVALID;
+        }
+        return parse_float_tok(p, &t);
     case SP_TOK_STRING:
         if (!advance(p)) {
             return SP_NODE_INVALID;

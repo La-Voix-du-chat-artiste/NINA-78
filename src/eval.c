@@ -6,6 +6,7 @@
  */
 #include "eval.h"
 
+#include <math.h>
 #include <stdarg.h>
 #include <string.h>
 
@@ -13,6 +14,7 @@
 #include "builtins.h"
 #include "checked.h"
 #include "decimal.h"
+#include "graph.h"
 #include "hash.h"
 #include "config.h"
 #include "contract.h"
@@ -205,6 +207,65 @@ static bool apply_arith(SpEval *ev, const SpAstNode *n, uint32_t op,
         return false;
     }
     *out = sp_value_int(r);
+    return true;
+}
+
+/* CP-60 — conversion d'un opérande numérique en double (float, int
+ * ou décimal promu). */
+static bool value_as_double(const SpAstNode *n, SpValue v, double *out)
+{
+    if (v.tag == SP_VAL_FLOAT) {
+        *out = v.as.floating;
+        return true;
+    }
+    if (v.tag == SP_VAL_INT) {
+        *out = (double)v.as.integer;
+        return true;
+    }
+    if (v.tag == SP_VAL_DECIMAL) {
+        *out = (double)v.as.decimal / (double)SP_DEC_SCALE;
+        return true;
+    }
+    (void)n;
+    return false;
+}
+
+/* CP-60 — arithmétique float IEEE 754 : si un opérande est float,
+ * l'autre est promu en double. Division par zéro -> inf/nan (jamais
+ * d'erreur) ; modulo via fmod. */
+static bool apply_arith_float(SpEval *ev, const SpAstNode *n, uint32_t op,
+                              SpValue lhs, SpValue rhs, SpValue *out)
+{
+    double a, b, r = 0.0;
+
+    if (!value_as_double(n, lhs, &a) || !value_as_double(n, rhs, &b)) {
+        fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                  "operande non numerique pour un float (MVP)");
+        return false;
+    }
+    switch (op) {
+    case SP_TOK_PLUS:
+    case SP_TOK_PLUS_ASSIGN:
+        r = a + b;
+        break;
+    case SP_TOK_MINUS:
+    case SP_TOK_MINUS_ASSIGN:
+        r = a - b;
+        break;
+    case SP_TOK_STAR:
+        r = a * b;
+        break;
+    case SP_TOK_SLASH:
+        r = a / b;
+        break;
+    case SP_TOK_PERCENT:
+        r = fmod(a, b);
+        break;
+    default:
+        fail_node(ev, SP_ERR_INTERNAL, n, "operateur binaire inconnu");
+        return false;
+    }
+    *out = sp_value_float(r);
     return true;
 }
 
@@ -1139,6 +1200,48 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
         return false;
     }
     if (recv->kind == SP_NODE_CLASS_REF) {
+        /* CP-62 : sentinelle -2 = pseudo-classe "Graph" (natif C). */
+        if (recv->ival == -2) {
+            if (n->text_len == 3 && memcmp(n->text, "new", 3) == 0) {
+                SpGraph *g = sp_graph_new(ev->arena);
+
+                if (g == NULL) {
+                    fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                              "budget d'arene epuise (Graph.new)");
+                    return false;
+                }
+                *out = sp_value_graph(g);
+                return true;
+            }
+            if (n->text_len == 4 && memcmp(n->text, "load", 4) == 0) {
+                SpValue *args = NULL;
+                SpBuiltinStatus st;
+                bool ok = false;
+
+                if (argc > 0 && !eval_args(ev, n, 1, argc, &args)) {
+                    return false;
+                }
+                st = sp_builtin_dispatch(ev->arena, ev->diag, n->text,
+                                         n->text_len, false, sp_value_nil(),
+                                         args, argc, n->line, n->col, out,
+                                         &ok, ev->actors, ev->current_actor,
+                                         ev->ast, n->block);
+                if (st == SP_BUILTIN_NONE) {
+                    fail_node(ev, SP_ERR_NAME, n,
+                              "methode 'Graph.%.*s' inconnue",
+                              n->text != NULL ? (int)n->text_len : 0,
+                              n->text != NULL ? n->text : "");
+                    return false;
+                }
+                return st == SP_BUILTIN_ARITY ? false : ok;
+            }
+            fail_node(ev, SP_ERR_NAME, n,
+                      "methode de classe 'Graph.%.*s' inconnue (new/load "
+                      "seuls)",
+                      n->text != NULL ? (int)n->text_len : 0,
+                      n->text != NULL ? n->text : "");
+            return false;
+        }
         if (n->text_len == 3 && memcmp(n->text, "new", 3) == 0) {
             /* le resolver a marque CLASS_REF (SP_RSLT_CLASS, ival =
              * index de classe) ; défense sinon */
@@ -1216,7 +1319,8 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
         }
         if (sp_value_as_array(recv_val, &arr) ||
             sp_value_as_string(recv_val, &str) ||
-            recv_val.tag == SP_VAL_HASH) {
+            recv_val.tag == SP_VAL_HASH ||
+            recv_val.tag == SP_VAL_GRAPH) { /* CP-62 */
             /* méthodes natives String/Array (CP-10) : table unique,
              * arité vérifiée avant tout appel de fn */
             SpValue *args = NULL;
@@ -1385,7 +1489,15 @@ static bool eval_binary(SpEval *ev, const SpAstNode *n, SpValue *out)
          * documentée, CP-10 point 7) */
         int cmp;
 
-        if (lhs.tag == SP_VAL_DECIMAL || rhs.tag == SP_VAL_DECIMAL) {
+        if (lhs.tag == SP_VAL_FLOAT || rhs.tag == SP_VAL_FLOAT) {
+            double lm, rm;
+
+            if (!value_as_double(n, lhs, &lm) ||
+                !value_as_double(n, rhs, &rm)) {
+                goto unsupported_cmp;
+            }
+            cmp = lm < rm ? -1 : (lm > rm ? 1 : 0);
+        } else if (lhs.tag == SP_VAL_DECIMAL || rhs.tag == SP_VAL_DECIMAL) {
             __int128 lm, rm;
 
             if (lhs.tag == SP_VAL_DECIMAL) {
@@ -1452,6 +1564,11 @@ static bool eval_binary(SpEval *ev, const SpAstNode *n, SpValue *out)
                       "operation arithmetique non supportee pour ce "
                       "type (MVP)");
             return false;
+        }
+        /* CP-60 : si l'un des opérandes est float, arithmétique IEEE
+         * binary64 (l'autre promu en double). */
+        if (lhs.tag == SP_VAL_FLOAT || rhs.tag == SP_VAL_FLOAT) {
+            return apply_arith_float(ev, n, n->op, lhs, rhs, out);
         }
         /* CP-48 : si l'un des opérandes est décimal, arithmétique fixe
          * (mantissa à échelle SP_DEC_SCALE, int promu). */
@@ -1687,6 +1804,9 @@ static bool eval_expr(SpEval *ev, SpNodeId e, SpValue *out)
     case SP_NODE_DEC_LIT: /* CP-48 : mantissa à l'échelle SP_DEC_SCALE */
         *out = sp_value_decimal(n->ival);
         break;
+    case SP_NODE_FLOAT_LIT: /* CP-60 : IEEE 754 binary64 */
+        *out = sp_value_float(n->fval);
+        break;
     case SP_NODE_STR_LIT:
         {
             SpString *s = NULL;
@@ -1842,7 +1962,11 @@ static bool eval_expr(SpEval *ev, SpNodeId e, SpValue *out)
             if (n->op == (uint32_t)SP_TOK_MINUS) {
                 int64_t a, r = 0;
 
-                if (v.tag == SP_VAL_DECIMAL) { /* CP-48 */
+                if (v.tag == SP_VAL_FLOAT) { /* CP-60 */
+                *out = sp_value_float(-v.as.floating);
+                break;
+            }
+            if (v.tag == SP_VAL_DECIMAL) { /* CP-48 */
                     if (sp_dec_neg(v.as.decimal, &r) != SP_DEC_OK) {
                         fail_node(ev, SP_ERR_INTEGER_OVERFLOW, n,
                                   "debordement arithmetique (decimal)");

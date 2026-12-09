@@ -368,6 +368,10 @@ static bool lex_string(SpLexer *l, SpToken *out, size_t start,
 /* Magnitude décimale sans perte jusqu'à 2^63 : le lexer ne valide PAS
  * contre int64_t (parser : docs/grammar.md §5). Il garantit la forme
  * [1-9][0-9_]* ou 0, et remet les chiffres sans `_` dans l'arène. */
+static bool lex_float_tail(SpLexer *l, SpToken *out, size_t start,
+                           uint32_t sline, uint32_t scol,
+                           const char *text, size_t len);
+
 static bool lex_integer(SpLexer *l, SpToken *out, size_t start,
                         uint32_t sline, uint32_t scol)
 {
@@ -423,6 +427,10 @@ static bool lex_integer(SpLexer *l, SpToken *out, size_t start,
                             text[w++] = l->src[p];
                         }
                     }
+                }
+                if (lex_float_tail(l, out, start, sline, scol, text,
+                                   2 + frac_digits)) {
+                    return true;
                 }
                 return emit(l, out, SP_TOK_DECIMAL, start, sline, scol,
                             text, 2 + frac_digits);
@@ -510,12 +518,94 @@ static bool lex_integer(SpLexer *l, SpToken *out, size_t start,
                     text[w++] = ch;
                 }
             }
+            if (lex_float_tail(l, out, start, sline, scol, text, w)) {
+                return true;
+            }
             return emit(l, out, SP_TOK_DECIMAL, start, sline, scol, text,
                         w);
         }
     }
+    if (lex_float_tail(l, out, start, sline, scol, magnitude, digits)) {
+        return true;
+    }
     return emit(l, out, SP_TOK_INTEGER, start, sline, scol, magnitude,
                 digits);
+}
+
+/* CP-60 : suffixe float. Après un littéral numérique (texte déjà
+ * construit), un `f`/`F` (non suivi d'un caractère d'identifiant) ou un
+ * exposant `e[+-]?chiffres` produit un SP_TOK_FLOAT (binary64). Retourne
+ * true si un suffixe float a été consommé (token émis). */
+static bool lex_float_tail(SpLexer *l, SpToken *out, size_t start,
+                           uint32_t sline, uint32_t scol,
+                           const char *text, size_t len)
+{
+    char c, c1, c2;
+
+    if (peek(l, 0, &c) && (c == 'e' || c == 'E')) {
+        size_t p = 1;
+        size_t exp_start;
+        size_t exp_len = 0;
+        size_t total;
+        char *ftext;
+        size_t w;
+
+        if (peek(l, p, &c1) && (c1 == '+' || c1 == '-')) {
+            p++;
+        }
+        if (peek(l, p, &c2) && is_digit(c2)) {
+            exp_start = l->pos;
+            while (peek(l, p, &c2) && (is_digit(c2) || c2 == '_')) {
+                p++;
+            }
+            /* longueur utile : 'e' + signe + chiffres (sans '_') */
+            {
+                size_t q;
+
+                for (q = exp_start; q < exp_start + p; q++) {
+                    if (l->src[q] != '_') {
+                        exp_len++;
+                    }
+                }
+            }
+            total = len + exp_len;
+            if (total > SP_MAX_TOKEN_BYTES) {
+                return fail(l, SP_ERR_LIMIT, sline, scol,
+                            "litteral float trop long");
+            }
+            ftext = sp_arena_alloc_array(l->arena, total, sizeof(char));
+            if (ftext == NULL) {
+                return fail(l, SP_ERR_OUT_OF_MEMORY, sline, scol,
+                            "arene saturee pendant le lexing d'un float");
+            }
+            memcpy(ftext, text, len);
+            w = len;
+            {
+                size_t q;
+
+                for (q = exp_start; q < exp_start + p; q++) {
+                    if (l->src[q] != '_') {
+                        ftext[w++] = l->src[q];
+                    }
+                }
+            }
+            advance(l, p);
+            return emit(l, out, SP_TOK_FLOAT, start, sline, scol, ftext,
+                        total);
+        }
+        /* 'e' non suivi de chiffres : pas un exposant, retombe */
+    }
+    if (peek(l, 0, &c) && (c == 'f' || c == 'F')) {
+        bool ident_next = peek(l, 1, &c1) &&
+                          (is_digit(c1) || is_lower(c1) ||
+                           (c1 >= 'A' && c1 <= 'Z') || c1 == '_');
+
+        if (!ident_next) {
+            advance(l, 1);
+            return emit(l, out, SP_TOK_FLOAT, start, sline, scol, text, len);
+        }
+    }
+    return false;
 }
 
 /* ---------------------------------------------------------------- */

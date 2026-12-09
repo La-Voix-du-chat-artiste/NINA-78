@@ -12,6 +12,7 @@
 | `NEWLINE` | `\n` ou `\r\n` | CRLF compte pour un seul newline |
 | `INTEGER` | `[1-9] [0-9_]*` ou `0` | décimal uniquement ; zéro de tête autre que `0` refusé ; magnitude bornée à `2^63` (voir §5) |
 | `DECIMAL` | `INTEGER "." [0-9] [0-9_]*` | CP-48 : décimal fixe façon COBOL (mantissa int64, échelle 10^9) ; max 9 chiffres après la virgule ; `1.foo` reste `INTEGER` + appel de méthode |
+| `FLOAT` | suffixe `f`/`F` (`2.5f`, `2f`) ou exposant (`1e3`, `2.5e-2`) | CP-60 : IEEE 754 binary64 (`double` C) ; `2.5` seul reste DECIMAL |
 | `STRING` | `"..."` | pas d'interpolation ; échappements `\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\0` seulement (`\\r` ajouté en CP-30 pour le CRLF HTTP) ; NUL brut refusé |
 | `IVAR` | `@ [a-z_][a-z0-9_]*` | |
 | `CLASS_NAME` | `[A-Z][A-Za-z0-9_]*` | seules constantes du langage |
@@ -421,7 +422,8 @@ acteur spawned) :
 | `tcp_read(conn, max)` | lit jusqu'à `max` octets (≤ 65536, tampon de pile) → chaîne ; `""` si EOF | `SP_ERR_IO`, `SP_ERR_TYPE` |
 | `tcp_write(conn, chaine)` | écrit toute la chaîne (boucle) → nombre d'octets écrits | `SP_ERR_IO`, `SP_ERR_TYPE` |
 | `tcp_close(fd)` | `close(fd)` → nil | `SP_ERR_TYPE` |
-| `to_s(x)` | nil → `""`, bool → `"true"`/`"false"`, entier → décimal, chaîne inchangée | `SP_ERR_UNSUPPORTED` (5) pour array/objet/classe/bloc |
+| `to_s(x)` | nil → `""`, bool → `"true"`/`"false"`, entier → décimal, décimal → fixe COBOL, float → plus court aller-retour (`inf`/`nan` affichés), chaîne inchangée | `SP_ERR_UNSUPPORTED` (5) pour array/objet/classe/bloc |
+| `float(x)` | CP-60 : int/décimal/float → Float (binary64) | `SP_ERR_TYPE` (7) sinon |
 | `actor_drain()` | exécute immédiatement tous les acteurs prêts (scheduler coopératif) — ex. traiter les gestionnaires spawned depuis la boucle principale | crash d'acteur → code du premier crash ; `SP_ERR_LIMIT` si acteur bloqué |
 
 Exemple serveur réel (un acteur par connexion) : `examples/webserver_real.rb`
@@ -438,6 +440,19 @@ Mesures de référence (CP-30, `ab` sur :8080, même corps 24 octets,
 -c 1, 21 813 req/s à -c 10, 0 échec** ; puma 8.1.4 (ruby 4.0.10) 7 190
 req/s à -c 1, 5 975 req/s à -c 10 — tableau complet dans `DEVLOG.md`
 (CP-30 suite 2).
+
+### 10.1 Fichiers (CP-45, CP-59)
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `read_file(path)` | lit le fichier **entier** en mémoire arène → chaîne d'octets brute (binaire-compris) | `SP_ERR_IO` (3) si introuvable, `SP_ERR_LIMIT` (16) si chemin ≥ 4096 |
+| `write_file(path, data)` | tronque/crée (`wb`), écrit toute la `String` (binaire-compris) → octets écrits (entier) | `SP_ERR_TYPE` (7) si `data` non-String, `SP_ERR_IO`, `SP_ERR_LIMIT` |
+| `append_file(path, data)` | ajoute/crée (`ab`), idem → octets écrits | idem |
+
+Pas de streaming, pas d'accès aléatoire, pas de verrou : la String
+source (déjà en arène) est écrite d'un coup, aucun tampon intermédiaire
+(`make check-alloc` reste vert). C'est le premier pas vers la
+persistance (WAL append-only, snapshots) — voir `DISCOVERY.md` §29.
 
 ## 11. REGAL : mini-framework web « Rack-like » (CP-31)
 
@@ -470,3 +485,26 @@ Un binaire produit par `NINA-78 compile` démarre avec
 `--contracts=off` (défaut) ; passer `--contracts=all` (ou
 `--contracts=off`) en argument de l'exécutable change le mode.
 L'interpréteur CLI garde `all` par défaut.
+
+## 11. Graph natif C (CP-62)
+
+Type `SP_VAL_GRAPH` en C (`src/graph.{h,c}`), style Glyphes-lite
+(DISCOVERY.md §32). Un graphe est un pointeur mutable de l'arène :
+**jamais copiable entre acteurs** (`SP_COPY_UNSUPPORTED`, LIM-063) —
+il vit dans l'arène du superviseur, les acteurs y accèdent via les
+builtins. Pas de suppression au MVP.
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `Graph.new` | nouveau graphe vide | `SP_ERR_OUT_OF_MEMORY` (17) |
+| `g.add_node(label, props)` | ajoute un nœud (label String, props Hash ou nil) → id (entier croissant) | `SP_ERR_TYPE` (7), `SP_ERR_OUT_OF_MEMORY` |
+| `g.add_edge(src, dst, type, weight)` | arête orientée, `type` String, `weight` nombre ou nil (défaut 1.0) | `SP_ERR_INDEX` (10) si id inconnu, `SP_ERR_TYPE` |
+| `g.node(id)` | Hash des propriétés du nœud | `SP_ERR_INDEX` |
+| `g.neighbors(id)` | Array des ids voisins (ordre d'insertion) | `SP_ERR_INDEX` |
+| `g.edges_from(id)` | Array de `[dst, type, weight]` | `SP_ERR_INDEX` |
+| `g.bfs(start, max_depth)` | Array des ids en largeur (max_depth 0 = illimité) | `SP_ERR_INDEX` |
+| `g.size` | Array `[nb_noeuds, nb_aretes]` | — |
+| `g.save(path)` | sérialisation binaire (magic `NGB1`) → octets écrits | `SP_ERR_IO` (3), `SP_ERR_UNSUPPORTED` (5) si prop non scalaire |
+| `Graph.load(path)` | charge un graphe sérialisé | `SP_ERR_IO` (3) si corrompu/tronqué |
+
+Exemple : `tests/golden/core_graph_native.rb` (CRUD + BFS + save/load).

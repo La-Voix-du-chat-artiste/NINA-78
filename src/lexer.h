@@ -35,6 +35,7 @@ typedef enum {
     /* littéraux */
     SP_TOK_INTEGER,
     SP_TOK_DECIMAL,    /* CP-48 : littéral à virgule, décimal fixe COBOL */
+    SP_TOK_FLOAT,      /* CP-60 : suffixe f ou exposant -> IEEE 754 binary64 */
     SP_TOK_STRING,
     /* noms */
     SP_TOK_IVAR,

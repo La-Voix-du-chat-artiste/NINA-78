@@ -59,6 +59,14 @@ check "erreur arite methode"   9  "" "SP_ERR_ARITY"      "$B tests/errors/classe
 check "erreur ordre string"    5  "" "SP_ERR_UNSUPPORTED" "$B tests/errors/strings_order.rb"
 check "erreur ecriture oob"   10  "" "SP_ERR_INDEX"      "$B tests/errors/arrays_oob_write.rb"
 check "erreur arite builtin"   9  "" "SP_ERR_ARITY"      "$B tests/errors/builtins_bad_arity.rb"
+# CP-59 : write_file/append_file — erreur de type et chemin trop long.
+check "erreur write_file type" 7  "" "SP_ERR_TYPE"       "$B tests/errors/io_write_bad_type.rb"
+check "erreur write_file chemin" 16 "" "SP_ERR_LIMIT"     "$B tests/errors/io_write_bad_path.rb"
+# CP-60 : littéral float invalide.
+check "erreur float invalide"  4  "" "SP_ERR_SYNTAX"     "$B tests/errors/float_bad_literal.rb"
+# CP-62 : Graph natif — id inconnu et fichier corrompu.
+check "erreur graph id inconnu" 10 "" "SP_ERR_INDEX"     "$B tests/errors/graph_bad_id.rb"
+check "erreur graph load corrompu" 3 "" "SP_ERR_IO"      "$B tests/errors/graph_load_corrupt.rb"
 # CP-26 : `each` existe mais exige un bloc attaché (acteur-par-élément).
 check "erreur each sans bloc"   5  "" "Array#each exige un bloc" "$B tests/errors/arrays_each.rb"
 check "erreur ordre string msg" 5  "" "comparaison d'ordre" "$B tests/errors/strings_order.rb"

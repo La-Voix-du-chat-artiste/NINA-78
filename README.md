@@ -107,8 +107,10 @@ Requirements: `cc` (Clang or GCC), `make`, `ar`. Zero external dependencies.
 
 A strict Ruby subset — everything below is enforced, not documented away:
 
-- **Values**: `nil`, booleans, int64, exact fixed-point decimals, strings,
-  arrays, hashes, objects, classes. Ruby truthiness (`nil`/`false` only).
+- **Values**: `nil`, booleans, int64, exact fixed-point decimals (COBOL
+  style), IEEE 754 floats (`2.5f`, `1e3`), strings, arrays, hashes,
+  native graphs, objects, classes. Ruby truthiness (`nil`/`false` only).
+  Numbers share a virtual `Number` interface: `.to_i` / `.to_f` / `.to_s`.
 - **Contracts (Eiffel-style, executed)**: `require` / `ensure` /
   `invariant` / `old(...)` / `result` — a failed precondition never runs
   the body; invariants are checked at dynamic boundaries.
@@ -198,6 +200,33 @@ One actor per TCP connection, keep-alive HTTP/1.1, static files from
 `sh tests/run_regal.sh`, `sh tests/run_regal_mvc.sh`,
 `sh tests/run_camping_home.sh` (rubycamping.org-style launch page,
 25/12 0:00).
+
+## Graphs: a native graph database type (CP-62)
+
+`Graph` is a first-class type implemented **in C** (`src/graph.c`), not
+as a Hash of adjacency lists — Glyphes-style, one process, no daemon:
+
+```ruby
+g = Graph.new
+a = g.add_node("Person", {"name" => "Ana"})
+b = g.add_node("Person", {"name" => "Bob"})
+g.add_edge(a, b, "KNOWS", 1.0f)
+g.neighbors(a)        # => [1]
+g.bfs(a, 0)           # breadth-first ids, in C
+g.save("social.ngb")  # binary snapshot (magic NGB1)
+h = Graph.load("social.ngb")
+```
+
+- Dense arena-allocated nodes (interned labels + property hashes) and
+  edges with float weights; BFS/traversal are C loops, not interpreted
+  hash lookups.
+- Persistence via `save`/`Graph.load` (binary format on top of
+  `write_file`/`read_file`), WAL-style append possible with
+  `append_file`.
+- Actor-safe by construction: a graph is a mutable arena pointer, so it
+  is never deep-copied between actors — it lives in the supervisor's
+  arena and actors access it through builtins (same discipline as the
+  shared read-only AST).
 
 ## Compiler & bytecode
 

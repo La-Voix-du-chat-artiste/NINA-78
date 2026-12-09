@@ -1200,3 +1200,239 @@ l'app en **MVC** : contrôleurs (routes), vues (templates), modèles
 - Modèles : classes avec `invariant`, instanciées dans `initialize`.
 - `RegalServer` inchangé (un acteur par connexion, keep-alive CP-55).
 - Tests golden : app MVC (CRUD mini sur un modèle), keep-alive, 404.
+
+## 28 — Reproduire Glyphes (Nim) à 100 % en NINA-78 pur : difficulté
+
+### 28.1 Le constat
+
+Glyphes (`../glyphes/src`, ~5 400 lignes Nim) est une base de graphes
+« SQLite des graphes » : un fichier disque, WAL + snapshots, index
+vectoriel/texte/range, sous-ensemble Cypher en lecture, couche modèle
+façon ActiveRecord, exposé à Ruby via un ABI C (`glyphes.h`, dlopen).
+Question : que faudrait-il pour le reproduire à 100 % en NINA-78 pur ?
+
+### 28.2 Ce qui se mappe déjà
+
+| Glyphes | NINA-78 |
+|---|---|
+| graphe = nœuds/arêtes à labels | `Hash` de listes d'adjacence (CP-49, LIM-051) |
+| mini-Cypher read-only | lexer/parser/plan faisables en pur NINA-78 (String + Array) |
+| couche modèle avec validations | classes + `invariant`/`require` (DbC natif) |
+| serveur embarqué | REGAL (CP-31/58), un acteur par connexion |
+| CRC32 du WAL | calculable en pur NINA-78 (entiers + opérations bit à bit limitées) |
+
+### 28.3 Bloqueurs durs (impossibles aujourd'hui en NINA-78 pur)
+
+| # | Fonction Glyphes | Pourquoi bloqué en NINA-78 |
+|---|---|---|
+| B1 | **Persistance « one file »** (WAL, snapshot, recover) | pas d'écriture binaire, pas d'append, pas de mmap — `read_file` lit tout en mémoire (LIM-048), aucun `write_file` |
+| B2 | **ABI C / bibliothèque embarquable** (`require "glyphes"` depuis Ruby) | NINA-78 est un langage, pas une lib : pas de FFI, pas de cible embarquable, pas de `require` (LIM-043) |
+| B3 | **Index vectoriel 768-dim en float** | pas de float natif — décimal fixe COBOL échelle 10⁹, ~9 chiffres entiers (LIM-050) : similarité cosinus impraticable à l'échelle |
+| B4 | **Échelle** (10⁶ nœuds / 4·10⁶ arêtes en ~1,6 s) | tree-walking ~2× plus lent que CRuby (LIM-045), arène monotone plafonnée `--heap-bytes`, GC acteur conservateur et séquentiel (LIM-060) |
+| B5 | **Transactions ACID disque + reprise après crash** | découle de B1 ; la « transaction » NINA-78 serait purement mémoire |
+| B6 | **Modèle ActiveRecord-like** (`has_many`, `validates`, `find_by`) | pas de métaprogrammation ni `def self` : dispatch manuel `if/elsif` uniquement |
+
+### 28.4 Verdict
+
+- **100 % : impossible en l'état.** B1 (persistance binaire) et B2 (ABI
+  embarquable) sont des absences de capacités, pas des efforts : aucun
+  sucre syntaxique ne les fournit.
+- **Sous-ensemble faisable et utile** : un graphe en mémoire (Hash
+  d'adjacence CP-49), un mini-Cypher read-only (MATCH/WHERE/RETURN
+  simples), un modèle à `invariant`, servi par REGAL — un « Glyphes
+  de poche » mono-processus, sans persistance ni vector search.
+- **Ce qu'il faudrait ajouter à NINA-78** pour viser le 100 % :
+  `write_file`/`append_file` binaires + CRC32 builtin (persistance),
+  float ou décimal étendu (vectoriel), cible bibliothèque embarquable
+  (ABI), et un ordre de grandeur de perf en plus (bytecode natif).
+
+### 28.5 Contrat proposé (si on fait le sous-ensemble)
+
+- `Graph` = Hash String -> Array de `[label, voisin]` (CP-49 étendu).
+- `query("MATCH (a)-[:KNOWS]->(b) WHERE ... RETURN ...")` : parser
+  read-only, erreurs nommées comme Glyphes (`GLY_ERR_UNSUPPORTED`
+  -> `SP_ERR_UNSUPPORTED` avec le nom de la clause).
+- Persistance : **refusée explicitement** (LIM-048), documentée.
+
+## 29 — Écriture de fichiers binaires : premier pas vers la persistance (CP-59)
+
+### 29.1 Le constat
+
+§28 (reproduire Glyphes) a identifié le bloqueur B1 : NINA-78 ne peut
+**écrire aucun fichier** — `read_file` (CP-45, LIM-048) lit tout en
+mémoire arène, mais il n'existe pas de `write_file`/`append_file`.
+Sans écriture binaire, pas de WAL, pas de snapshot, pas de base
+« one file » : la persistance Glyphes est impossible. C'est le premier
+bloqueur à lever.
+
+### 29.2 Pourquoi c'est simple à poser
+
+- Les `String` NINA-78 sont déjà des **séquences d'octets** (`read_file`
+  retourne le contenu brut) : écrire une String = écrire des octets,
+  binaire-compris, sans nouveau type.
+- `read_file` a déjà le patron : chemin copié dans un tampon de pile
+  (4096), `fopen("rb")`, lecture en arène, diag `SP_ERR_IO`/`SP_ERR_LIMIT`.
+- Les builtins sont communs interprété et bytecode (LIM-047 réduit) :
+  aucun changement de VM ni de codegen.
+
+### 29.3 Sémantique proposée
+
+- `write_file(path, data)` -> entier (octets écrits) : tronque/cree
+  (`"wb"`), `data` doit être une String (`SP_ERR_TYPE` sinon).
+- `append_file(path, data)` -> entier (octets écrits) : ajoute (`"ab"`).
+- Chemin > 4095 octets -> `SP_ERR_LIMIT` ; IO -> `SP_ERR_IO` ;
+  arène saturée n'est pas un cas (pas de tampon intermédiaire).
+- Aucun streaming : on écrit la String entière d'un coup (`fwrite`),
+  comme `read_file` lit d'un coup. Cohérent avec LIM-048.
+
+### 29.4 Ce que ça débloque (et ce que ça ne débloque pas)
+
+- Débloque : persistance texte/binaire MVP, WAL append-only, snapshot
+  par réécriture, cache disque pour REGAL — la moitié de B1.
+- Ne débloque pas : mmap, accès aléatoire, verrouillage de fichiers,
+  et B2/B3/B4 de §28 (ABI, floats, échelle).
+
+### 29.5 Contrat proposé (CP-59)
+
+- `write_file(path, data) -> int`, `append_file(path, data) -> int`.
+- Tests golden : écrire dans `./tmp/`, relire avec `read_file`,
+  comparer ; octets binaires (0x00..0xFF) ; erreurs type/chemin ;
+  rejoué en bytecode. `make check-alloc` doit rester vert.
+
+## 30 — Classe Float IEEE 754 binary64, distincte du décimal COBOL (CP-60)
+
+### 30.1 Le constat
+
+NINA-78 n'a qu'un type numérique à virgule : le **décimal fixe COBOL**
+(CP-48, LIM-050) — mantisse int64 échelle 10⁹, exact à 9 chiffres après
+la virgule, ~9 chiffres entiers, overflow bruyant. C'est le bon choix
+pour l'argent, le mauvais pour la science : pas de `1e300`, pas de
+`0.1 + 0.2 == 0.3` (faux en binaire), troncature au 9ᵉ chiffre.
+§28 (Glyphes) a noté ce manque comme bloqueur B3 : l'index vectoriel
+768-dim a besoin de vrais floats. Nim/Glyphes utilise `float` =
+IEEE 754 binary64.
+
+### 30.2 Différenciation nette (à garder)
+
+| | `Decimal` (COBOL, CP-48) | `Float` (IEEE 754, CP-60) |
+|---|---|---|
+| Stockage | int64 mantissa, échelle 10⁹ | `double` C (binary64) |
+| `0.1 + 0.2` | `== 0.3` (exact) | `!= 0.3` (arrondi binaire) |
+| Plage | ~9 chiffres entiers, overflow -> `SP_ERR_INTEGER_OVERFLOW` | ~1e-308 .. 1e308, `inf`/`nan` possibles |
+| `*` `/` | tronque vers zéro au 9ᵉ chiffre | arrondi IEEE, `1.0/0.0` -> `inf` |
+| Usage | argent, compteurs exacts | vecteurs, cosinus, science |
+
+### 30.3 Syntaxe proposée (rétrocompatible)
+
+- `2.5` reste **décimal COBOL** (inchangé, CP-48).
+- `2.5f`, `2f` (suffixe `f`) -> **Float** binary64.
+- `1e3`, `2.5e-2` (exposant) -> **Float** binary64.
+- `Float(x)` : conversion explicite int/decimal -> Float.
+- Arithmétique mixte int x Float -> Float ; decimal x Float ->
+  Float (conversion par `double`) ; decimal x decimal reste décimal.
+
+### 30.4 Contrat proposé (CP-60)
+
+- Nouveau tag `SP_VAL_FLOAT` (`double`) ; littéraux `f`/exposant ;
+  `+ - * / %`, comparaisons, `to_s` (plus court aller-retour, `%.17g`
+  puis re-parse) ; `Float()` ; deep-copy scalaire triviale ; bytecode
+  `OP_FLOAT_LIT` + arithmétique. `nan`/`inf` : `to_s` les affiche,
+  égalité IEEE (`nan != nan`).
+
+## 31 — Number comme super-type d'Integer / Float / Decimal : .to_f, .to_i, .to_s (CP-61)
+
+### 31.1 Le constat
+
+Après CP-48 (décimal COBOL) et CP-60 (float binary64), NINA-78 a trois
+types numériques scalaires — `SP_VAL_INT`, `SP_VAL_DECIMAL`,
+`SP_VAL_FLOAT` — mais **aucun dispatch de méthode sur ces récepteurs**
+(`src/eval.c` ne dispatche que String/Array/Hash) : `2.to_i`,
+`2.5.to_f`, `0.5.to_i` lèvent `SP_ERR_NAME`. Ruby a `Numeric` ;
+question : peut-on avoir un « Number » super-type en NINA-78 pur ?
+
+### 31.2 Pourquoi un vrai super-type est impossible (et inutile)
+
+- Les scalaires ne sont **pas des objets** : pas de `SpObject`, pas de
+  classe, pas d'héritage (`class Number` ne peut pas englober des
+  littéraux). Aucun mixin/module n'existe dans la grammaire.
+- Introduire une classe `Number` wrapper casserait l'arithmétique
+  (chaque `+` devrait unwrapper) et la deep-copy inter-arènes.
+
+### 31.3 La solution validée : un « Number » virtuel = kind de récepteur
+
+Ajouter `SP_RECV_NUMBER` dans la table des builtins, dispatché quand
+le récepteur est INT **ou** DECIMAL **ou** FLOAT. C'est exactement la
+sémantique « Number » (super-ensemble des trois), sans toucher au
+modèle d'objets :
+
+| Méthode | int | décimal | float |
+|---|---|---|---|
+| `to_i` | soi-même | tronque vers zéro (COBOL) | tronque vers zéro |
+| `to_f` | `(double)` | mantissa/10⁹ | soi-même |
+| `to_s` | décimal | fixe COBOL | plus court aller-retour |
+
+- `to_s` sur récepteur scalaire réutilise la logique de `to_s(x)`
+  (CP-60) — un seul formateur par type.
+- `to_i` sur float : `trunc()` (jamais d'erreur, même sur inf/nan ->
+  0, documenté) ; sur décimal : division entière de la mantissa.
+- Cohérent avec le resolver : `to_i`/`to_f`/`to_s` deviennent des noms
+  de méthodes valides sur Number.
+
+### 31.4 Contrat proposé (CP-61)
+
+- `SP_RECV_NUMBER` ; dispatch eval pour récepteur INT/DECIMAL/FLOAT.
+- `x.to_i`, `x.to_f`, `x.to_s` (0 arg) ; arité contrôlée.
+- Bytecode : builtins communs, aucun opcode nouveau.
+- Tests golden : matrice 3 types x 3 méthodes + erreurs d'arité ;
+  rejoué en bytecode.
+
+## 32 — Graph first-class directement en C (style Glyphes), pas en Nina (CP-62)
+
+### 32.1 Le constat
+
+§28 a conclu qu'un « Glyphes de poche » en Nina pur tenait en Hash de
+listes d'adjacence (CP-49), mais avec les limites de §28.3 : pas de
+persistance (levé par CP-59), pas de floats (levé par CP-60), et
+surtout **pas d'échelle** (LIM-045/060) ni de sémantique graphe
+(pas de labels d'arêtes, pas de poids, pas de parcours dédié).
+Question : et si le graphe était un **type natif C** (`SP_VAL_GRAPH`),
+comme `SpHash` l'est pour CP-49, plutôt qu'un Hash de Hash Nina ?
+
+### 32.2 Pourquoi le C natif change la donne
+
+- **Stockage compact en arène** : nœuds/arêtes en tableaux denses
+  (`SpGraph` = arrays de slots), pas de Hash chaîné par nœud. Un nœud
+  = id (u32) + label (u32 interné) + props (SpHash) ; une arête =
+  src, dst, type, poids (float CP-60). Adjacence en CSR (compressed
+  sparse row) : un parcours BFS est un scan mémoire linéaire, pas une
+  chaîne de hash lookups.
+- **Opérations en C** : `graph_add_node`, `graph_add_edge`,
+  `graph_neighbors`, `graph_bfs` — une boucle C sur 4·10⁶ arêtes
+  bat une boucle Nina interprétée d'un ordre de grandeur.
+- **Persistance** : sérialisation binaire du graphe (header + slots)
+  via `write_file`/`append_file` (CP-59) + `read_file` — WAL
+  append-only de deltas, snapshot par réécriture. C'est le bloqueur
+  B1 de §28, levé.
+- **Vector search** : index vectoriel en C sur des `double` (CP-60),
+  similarité cosinus en boucle C — bloqueur B3 levé.
+
+### 32.3 Contraintes NINA-78 à préserver
+
+- **Arène uniquement** : tout dans `sp_arena_*` (`check-alloc` vert).
+- **Acteurs** : un graphe est un pointeur mutable -> **non copiable
+  entre arènes** (`SP_COPY_UNSUPPORTED`, comme objet/classe). Un acteur
+  qui en a besoin reçoit l'id de graphe + travaille via builtins
+  (le graphe vit dans l'arène du superviseur, read-only pour les
+  acteurs — même discipline que l'AST partagé CP-51).
+- **Bytecode** : `OP_GRAPH_NEW` etc. ; builtins communs.
+- **Déterminisme** : ids de nœuds croissants, parcours en ordre d'id.
+
+### 32.4 Contrat proposé (CP-62)
+
+- `g = Graph.new` ; `g.add_node(label, props_hash)` -> id (int) ;
+  `g.add_edge(src, dst, type, weight_f)` ; `g.node(id)` -> Hash props ;
+  `g.neighbors(id)` -> Array d'ids ; `g.bfs(start, max_depth)` -> Array ;
+  `g.size` -> [nodes, edges] ; `g.save(path)` / `Graph.load(path)`
+  (binaire, CP-59).
+- Erreurs nommées : id inconnu -> `SP_ERR_INDEX`, type d'arête inconnu
+  -> `SP_ERR_NAME`, fichier corrompu -> `SP_ERR_IO`.

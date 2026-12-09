@@ -44,12 +44,30 @@ SpValue sp_value_decimal(int64_t mantissa) /* CP-48 */
     return v;
 }
 
+SpValue sp_value_float(double d) /* CP-60 */
+{
+    SpValue v = sp_value_nil();
+
+    v.tag = SP_VAL_FLOAT;
+    v.as.floating = d;
+    return v;
+}
+
 SpValue sp_value_string(SpString *s)
 {
     SpValue v = sp_value_nil();
 
     v.tag = SP_VAL_STRING;
     v.as.string = s;
+    return v;
+}
+
+SpValue sp_value_graph(SpGraph *g) /* CP-62 */
+{
+    SpValue v = sp_value_nil();
+
+    v.tag = SP_VAL_GRAPH;
+    v.as.graph = g;
     return v;
 }
 
@@ -124,6 +142,31 @@ bool sp_value_equal(SpValue x, SpValue y)
 
         return xm == ym;
     }
+    /* CP-60 : float est comparable numériquement à int et décimal
+     * (1 == 1.0f), par conversion en double. */
+    if (x.tag == SP_VAL_FLOAT || y.tag == SP_VAL_FLOAT) {
+        double xd, yd;
+
+        if (x.tag == SP_VAL_FLOAT) {
+            xd = x.as.floating;
+        } else if (x.tag == SP_VAL_INT) {
+            xd = (double)x.as.integer;
+        } else if (x.tag == SP_VAL_DECIMAL) {
+            xd = (double)x.as.decimal / (double)SP_DEC_SCALE;
+        } else {
+            return false;
+        }
+        if (y.tag == SP_VAL_FLOAT) {
+            yd = y.as.floating;
+        } else if (y.tag == SP_VAL_INT) {
+            yd = (double)y.as.integer;
+        } else if (y.tag == SP_VAL_DECIMAL) {
+            yd = (double)y.as.decimal / (double)SP_DEC_SCALE;
+        } else {
+            return false;
+        }
+        return xd == yd;
+    }
     if (x.tag != y.tag) {
         return false; /* nil != false, int != bool, ... */
     }
@@ -136,6 +179,8 @@ bool sp_value_equal(SpValue x, SpValue y)
         return x.as.integer == y.as.integer;
     case SP_VAL_DECIMAL: /* CP-48 */
         return x.as.decimal == y.as.decimal;
+    case SP_VAL_FLOAT: /* CP-60 : égalité IEEE (nan != nan) */
+        return x.as.floating == y.as.floating;
     case SP_VAL_STRING:
         if (x.as.string == y.as.string) {
             return true;
@@ -146,6 +191,8 @@ bool sp_value_equal(SpValue x, SpValue y)
         return x.as.array == y.as.array;
     case SP_VAL_HASH: /* CP-49 : identité, comme Array */
         return x.as.hash == y.as.hash;
+    case SP_VAL_GRAPH: /* CP-62 : identité */
+        return x.as.graph == y.as.graph;
     case SP_VAL_OBJECT:
         return x.as.object == y.as.object;
     case SP_VAL_CLASS:
@@ -181,6 +228,24 @@ bool sp_value_as_decimal(SpValue v, int64_t *out) /* CP-48 */
         return false;
     }
     *out = v.as.decimal;
+    return true;
+}
+
+bool sp_value_as_float(SpValue v, double *out) /* CP-60 */
+{
+    if (v.tag != SP_VAL_FLOAT || out == NULL) {
+        return false;
+    }
+    *out = v.as.floating;
+    return true;
+}
+
+bool sp_value_as_graph(SpValue v, SpGraph **out) /* CP-62 */
+{
+    if (v.tag != SP_VAL_GRAPH || out == NULL) {
+        return false;
+    }
+    *out = v.as.graph;
     return true;
 }
 
@@ -261,6 +326,9 @@ SpCopyStatus sp_value_deep_copy(SpArena *dst, SpValue src, size_t depth,
     case SP_VAL_DECIMAL: /* CP-48 */
         *out = sp_value_decimal(src.as.decimal);
         return SP_COPY_OK;
+    case SP_VAL_FLOAT: /* CP-60 : scalaire */
+        *out = sp_value_float(src.as.floating);
+        return SP_COPY_OK;
     case SP_VAL_STRING: {
         SpString *copy;
 
@@ -335,6 +403,7 @@ SpCopyStatus sp_value_deep_copy(SpArena *dst, SpValue src, size_t depth,
         *out = sp_value_hash(copy);
         return SP_COPY_OK;
     }
+    case SP_VAL_GRAPH: /* CP-62 : pointeur mutable, jamais partagé */
     case SP_VAL_OBJECT:
     case SP_VAL_CLASS:
     case SP_VAL_BLOCK: /* CP-25 : un bloc ne se copie pas entre arènes */

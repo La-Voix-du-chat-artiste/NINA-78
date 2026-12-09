@@ -157,6 +157,7 @@ const char *sp_node_kind_name(SpNodeKind kind)
     case SP_NODE_EXPR_STMT:   return "expr_stmt";
     case SP_NODE_INT_LIT:     return "int_lit";
     case SP_NODE_DEC_LIT:     return "dec_lit"; /* CP-48 */
+    case SP_NODE_FLOAT_LIT:   return "float_lit"; /* CP-60 */
     case SP_NODE_STR_LIT:     return "str_lit";
     case SP_NODE_NIL_LIT:     return "nil";
     case SP_NODE_TRUE_LIT:    return "true";
@@ -259,6 +260,9 @@ static void dump_node(const SpAst *ast, SpNodeId id, size_t depth,
         break;
     case SP_NODE_DEC_LIT: /* CP-48 */
         fprintf(out, " %lld(dec)", (long long)n->ival);
+        break;
+    case SP_NODE_FLOAT_LIT: /* CP-60 */
+        fprintf(out, " %.17g(f)", n->fval);
         break;
     case SP_NODE_STR_LIT:
         fputs(" ", out);

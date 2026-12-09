@@ -60,6 +60,7 @@ typedef enum {
     SP_NODE_INT_LIT,        /* ival ; flags PEND/FOLDED (§5) */
     SP_NODE_DEC_LIT,        /* CP-48 : ival = mantissa à l'échelle
                              * SP_DEC_SCALE (décimal fixe COBOL) */
+    SP_NODE_FLOAT_LIT,      /* CP-60 : fval = IEEE 754 binary64 */
     SP_NODE_STR_LIT,        /* texte : octets décodés (arène) */
     SP_NODE_NIL_LIT,
     SP_NODE_TRUE_LIT,
@@ -113,6 +114,7 @@ typedef struct SpAstNode {
     uint32_t len;       /* 0 possible (noeud synthétique) */
     uint32_t op;        /* SpTokenKind de l'opérateur ou de la clause */
     int64_t ival;       /* INT_LIT */
+    double fval;        /* FLOAT_LIT (CP-60) */
     const char *text;   /* octets du nom ou de la chaîne ; jamais
                          * terminé par garantie : text_len fait foi */
     uint32_t text_len;

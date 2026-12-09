@@ -5,6 +5,7 @@
  * réutilisent object/builtins/checked. Hors périmètre CP-37 (LIM-047) :
  * opcodes acteurs (OP_ACTOR_*) -> SP_ERR_UNSUPPORTED.
  */
+#include <math.h>
 #include <stdarg.h>
 #include <string.h>
 
@@ -193,6 +194,46 @@ static bool bc_arith(Bc *b, size_t pc, uint32_t op, SpValue a, SpValue c,
         *out = sp_value_string(res);
         return true;
     }
+    /* CP-60 : arithmétique float si un opérande est float (promotion
+     * en double ; division par zéro -> inf/nan, jamais d'erreur). */
+    if (a.tag == SP_VAL_FLOAT || c.tag == SP_VAL_FLOAT) {
+        double fa, fb, fr = 0.0;
+
+        if (a.tag == SP_VAL_FLOAT) {
+            fa = a.as.floating;
+        } else if (a.tag == SP_VAL_INT) {
+            fa = (double)a.as.integer;
+        } else if (a.tag == SP_VAL_DECIMAL) {
+            fa = (double)a.as.decimal / (double)SP_DEC_SCALE;
+        } else {
+            bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                    "nombre attendu pour cette operation");
+            return false;
+        }
+        if (c.tag == SP_VAL_FLOAT) {
+            fb = c.as.floating;
+        } else if (c.tag == SP_VAL_INT) {
+            fb = (double)c.as.integer;
+        } else if (c.tag == SP_VAL_DECIMAL) {
+            fb = (double)c.as.decimal / (double)SP_DEC_SCALE;
+        } else {
+            bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                    "nombre attendu pour cette operation");
+            return false;
+        }
+        switch (op) {
+        case OP_ADD: fr = fa + fb; break;
+        case OP_SUB: fr = fa - fb; break;
+        case OP_MUL: fr = fa * fb; break;
+        case OP_DIV: fr = fa / fb; break;
+        case OP_MOD: fr = fmod(fa, fb); break;
+        default:
+            bc_fail(b, SP_ERR_INTERNAL, 0, 0, "op arithmétique inconnu");
+            return false;
+        }
+        *out = sp_value_float(fr);
+        return true;
+    }
     /* CP-48 : arithmétique décimale fixe si un opérande est décimal. */
     if (a.tag == SP_VAL_DECIMAL || c.tag == SP_VAL_DECIMAL) {
         int64_t da, db;
@@ -285,6 +326,41 @@ static bool bc_cmp(Bc *b, size_t pc, uint32_t op, SpValue a, SpValue c,
         int64_t x = a.as.integer, y = c.as.integer;
         bool r;
 
+        switch (op) {
+        case OP_LT: r = x < y; break;
+        case OP_LE: r = x <= y; break;
+        case OP_GT: r = x > y; break;
+        case OP_GE: r = x >= y; break;
+        default:
+            bc_fail(b, SP_ERR_INTERNAL, 0, 0, "op comparaison inconnu");
+            return false;
+        }
+        *out = sp_value_bool(r);
+        return true;
+    }
+    /* CP-60 : comparaison de floats (promotion en double). */
+    if (a.tag == SP_VAL_FLOAT || c.tag == SP_VAL_FLOAT) {
+        double x, y;
+        bool r;
+
+        if (a.tag == SP_VAL_FLOAT) {
+            x = a.as.floating;
+        } else if (a.tag == SP_VAL_INT) {
+            x = (double)a.as.integer;
+        } else if (a.tag == SP_VAL_DECIMAL) {
+            x = (double)a.as.decimal / (double)SP_DEC_SCALE;
+        } else {
+            goto bc_cmp_unsupported;
+        }
+        if (c.tag == SP_VAL_FLOAT) {
+            y = c.as.floating;
+        } else if (c.tag == SP_VAL_INT) {
+            y = (double)c.as.integer;
+        } else if (c.tag == SP_VAL_DECIMAL) {
+            y = (double)c.as.decimal / (double)SP_DEC_SCALE;
+        } else {
+            goto bc_cmp_unsupported;
+        }
         switch (op) {
         case OP_LT: r = x < y; break;
         case OP_LE: r = x <= y; break;
@@ -477,8 +553,29 @@ static bool bc_send(Bc *b, size_t pc, uint32_t sym, uint32_t argc,
         }
         return bc_push(b, out);
     }
+    if (recv.tag == SP_VAL_NIL) {
+        /* CP-62 : récepteur nil = appel builtin sans récepteur
+         * (Graph.new / Graph.load compilés avec PUSH_NIL). */
+        SpBuiltinStatus st;
+        bool ok = false;
+
+        st = sp_builtin_dispatch(b->arena, b->diag, bc_sym(b, sym),
+                                 strlen(bc_sym(b, sym)), false, recv, args,
+                                 argc, bc_line(b, pc), 0, &out, &ok,
+                                 b->actors, b->current_actor, NULL,
+                                 SP_NODE_INVALID);
+        if (st == SP_BUILTIN_NONE) {
+            bc_fail(b, SP_ERR_NAME, bc_line(b, pc), 0,
+                    "methode '%s' inconnue", bc_sym(b, sym));
+            return false;
+        }
+        if (st == SP_BUILTIN_ARITY) {
+            return false;
+        }
+        return ok && bc_push(b, out);
+    }
     if (recv.tag == SP_VAL_ARRAY || recv.tag == SP_VAL_STRING ||
-        recv.tag == SP_VAL_HASH) { /* CP-49 */
+        recv.tag == SP_VAL_HASH || recv.tag == SP_VAL_GRAPH) { /* CP-49/62 */
         SpBuiltinStatus st;
         bool ok = false;
         /* CP-43 : en bytecode, le bloc attaché est passé comme pc */
@@ -633,6 +730,23 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 pc += 3;
             }
             break;
+        case OP_PUSH_FLOAT: { /* CP-60 */
+            uint64_t bits;
+            double d;
+
+            if (pc + 2 >= b->bc->code_len) {
+                bc_fail(b, SP_ERR_INTERNAL, 0, 0, "PUSH_FLOAT tronqué");
+                return false;
+            }
+            bits = (uint64_t)b->bc->code[pc + 1] |
+                   ((uint64_t)b->bc->code[pc + 2] << 32);
+            memcpy(&d, &bits, sizeof(d));
+            if (!bc_push(b, sp_value_float(d))) {
+                return false;
+            }
+            pc += 3;
+            break;
+        }
         case OP_PUSH_STR:
             a1 = b->bc->code[pc + 1];
             {
@@ -764,6 +878,13 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
 
             if (!bc_pop(b, &x)) {
                 return false;
+            }
+            if (x.tag == SP_VAL_FLOAT) { /* CP-60 */
+                if (!bc_push(b, sp_value_float(-x.as.floating))) {
+                    return false;
+                }
+                pc += 1;
+                break;
             }
             if (x.tag == SP_VAL_DECIMAL) { /* CP-48 */
                 if (sp_dec_neg(x.as.decimal, &r) != SP_DEC_OK) {

@@ -1,0 +1,18 @@
+# CP-60 : Float IEEE 754 binary64 (suffixe f / exposant), distinct du
+# décimal fixe COBOL (CP-48).
+puts(2.5f + 1.5f)
+puts(0.1f + 0.2f == 0.3f)
+puts(0.1 + 0.2 == 0.3)
+puts(1e3)
+puts(2.5e-2)
+puts(1.0f / 0.0f)
+puts(0.0f / 0.0f)
+puts(float(2))
+puts(float(0.5))
+puts(to_s(2.5f))
+puts(1 == 1.0f)
+puts(-2.5f)
+puts(7.5f % 2.0f)
+puts(2.5)
+puts(3f * 2)
+puts(1.5f < 2)

@@ -453,6 +453,7 @@ static bool check_contract_expr(SpResolver *r, SpNodeId e,
     switch (n->kind) {
     case SP_NODE_INT_LIT:
     case SP_NODE_DEC_LIT: /* CP-48 */
+    case SP_NODE_FLOAT_LIT: /* CP-60 */
     case SP_NODE_STR_LIT:
     case SP_NODE_NIL_LIT:
     case SP_NODE_TRUE_LIT:
@@ -674,6 +675,10 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "actor_drain",
                                                /* CP-45 : fichiers statiques */
                                                "read_file",
+                                               /* CP-59 : écriture binaire */
+                                               "write_file", "append_file",
+                                               /* CP-60 : conversion Float */
+                                               "float",
                                                /* CP-46 : poll accept */
                                                "tcp_poll",
                                                /* CP-50 : mémoire acteur */
@@ -791,9 +796,16 @@ static bool walk_expr(SpResolver *r, SpNodeId e, const SpScope *sc,
         if (!intern_name(r, n, &sym)) {
             return false;
         }
+        sym_of(r->prog, sym, nb, sizeof(nb));
+        /* CP-62 : pseudo-classe native "Graph" (sentinelle -2, gérée
+         * dans eval.c : Graph.new / Graph.load). */
+        if (strlen(nb) == 5 && memcmp(nb, "Graph", 5) == 0) {
+            n->op = (uint32_t)SP_RSLT_CLASS;
+            n->ival = -2;
+            return true;
+        }
         ci = sp_resolve_class_by_name(r->prog, sym);
         if (ci < 0) {
-            sym_of(r->prog, sym, nb, sizeof(nb));
             fail_node(r, SP_ERR_NAME, n, "classe '%s' inconnue", nb);
             return false;
         }

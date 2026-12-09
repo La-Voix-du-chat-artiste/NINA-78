@@ -3,12 +3,15 @@
 #include "builtins.h"
 
 #include "decimal.h"
+#include "graph.h"
 #include "hash.h"
 
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -54,7 +57,8 @@ typedef enum {
     SP_RECV_NONE,    /* appel sans récepteur */
     SP_RECV_STRING,
     SP_RECV_ARRAY,
-    SP_RECV_HASH     /* CP-49 */
+    SP_RECV_HASH,    /* CP-49 */
+    SP_RECV_GRAPH    /* CP-62 */
 } SpRecvKind;
 
 typedef bool (*SpBuiltinFn)(SpBuiltinCtx *x);
@@ -117,6 +121,31 @@ static bool write_value(SpDiag *diag, SpValue v, uint32_t line,
         if (n < 0) {
             sp_diag_set(diag, SP_ERR_INTERNAL, 0, 0,
                         "formatage de decimal impossible");
+            return false;
+        }
+        return write_all(diag, buf, (size_t)n);
+    }
+    case SP_VAL_FLOAT: { /* CP-60 : plus court aller-retour */
+        double d = v.as.floating;
+        int prec;
+        int n = 0;
+
+        if (isnan(d)) {
+            n = snprintf(buf, sizeof(buf), "nan");
+        } else if (isinf(d)) {
+            n = snprintf(buf, sizeof(buf), d < 0 ? "-inf" : "inf");
+        } else {
+            for (prec = 1; prec <= 17; prec++) {
+                n = snprintf(buf, sizeof(buf), "%.*g", prec, d);
+                if (n > 0 && (size_t)n < sizeof(buf) &&
+                    strtod(buf, NULL) == d) {
+                    break;
+                }
+            }
+        }
+        if (n < 0 || (size_t)n >= sizeof(buf)) {
+            sp_diag_set(diag, SP_ERR_INTERNAL, 0, 0,
+                        "formatage de float impossible");
             return false;
         }
         return write_all(diag, buf, (size_t)n);
@@ -498,6 +527,71 @@ static bool fn_read_file(SpBuiltinCtx *x)
     return true;
 }
 
+/* CP-59 : write_file(path, data) / append_file(path, data) -> entier
+ * (octets écrits). data doit être une String (séquence d'octets,
+ * binaire-compris) ; écriture directe depuis l'arène, aucun tampon
+ * intermédiaire (check-alloc reste vert). Patron de fn_read_file :
+ * chemin dans un tampon de pile 4096. */
+static bool fn_write_file_mode(SpBuiltinCtx *x, const char *mode)
+{
+    SpString *path = NULL, *data = NULL;
+    FILE *f;
+    char pbuf[4096];
+    size_t total = 0;
+
+    if (!sp_value_as_string(x->args[0], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "attend une chaine (chemin)");
+        return false;
+    }
+    if (!sp_value_as_string(x->args[1], &data) || data == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "attend une chaine (donnees)");
+        return false;
+    }
+    if (path->len >= sizeof(pbuf)) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "chemin trop long");
+        return false;
+    }
+    memcpy(pbuf, path->bytes, path->len);
+    pbuf[path->len] = '\0';
+    f = fopen(pbuf, mode);
+    if (f == NULL) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "fichier inouvrable en ecriture");
+        return false;
+    }
+    while (total < data->len) {
+        size_t n = fwrite(data->bytes + total, 1, data->len - total, f);
+
+        if (n == 0) {
+            (void)fclose(f);
+            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                        "ecriture incomplete");
+            return false;
+        }
+        total += n;
+    }
+    if (fclose(f) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "fermeture echouee");
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)total);
+    return true;
+}
+
+static bool fn_write_file(SpBuiltinCtx *x)
+{
+    return fn_write_file_mode(x, "wb");
+}
+
+static bool fn_append_file(SpBuiltinCtx *x)
+{
+    return fn_write_file_mode(x, "ab");
+}
+
 /* ---------------------------------------------------------------- */
 /* Array#each acteur-par-élément (CP-26, DISCOVERY.md §16.2 point 5) */
 /* ---------------------------------------------------------------- */
@@ -833,6 +927,481 @@ static bool fn_hash_each(SpBuiltinCtx *x)
 
 /* CP-30 — to_s(x) : conversion en chaîne (nil -> "", bool, entier
  * décimal, chaîne inchangée ; autres types refusés). */
+/* CP-60 : float(x) — conversion explicite en IEEE 754 binary64
+ * (nom en minuscules : un identificateur capitalisé est un nom de
+ * classe pour le lexer) :
+ * float -> lui-même, int -> double, décimal -> double (mantissa /
+ * 10^9) ; autre type -> SP_ERR_TYPE. */
+static bool fn_float(SpBuiltinCtx *x)
+{
+    SpValue v = x->args[0];
+
+    switch (v.tag) {
+    case SP_VAL_FLOAT:
+        *x->out = v;
+        return true;
+    case SP_VAL_INT:
+        *x->out = sp_value_float((double)v.as.integer);
+        return true;
+    case SP_VAL_DECIMAL:
+        *x->out = sp_value_float((double)v.as.decimal / (double)SP_DEC_SCALE);
+        return true;
+    default:
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "float attend un nombre (entier, decimal ou float)");
+        return false;
+    }
+}
+
+/* CP-62 — Graph natif (DISCOVERY.md §32, GRAPH_CODING_PLAN.md).
+ * `Graph.new` / `Graph.load(path)` sont des appels sans récepteur
+ * (résolus via le sentinelle classe -2, voir eval.c/resolve.c). */
+static bool fn_graph_new(SpBuiltinCtx *x)
+{
+    SpGraph *g = sp_graph_new(x->arena);
+
+    if (g == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (Graph.new)");
+        return false;
+    }
+    *x->out = sp_value_graph(g);
+    return true;
+}
+
+static bool fn_graph_load(SpBuiltinCtx *x)
+{
+    SpString *path = NULL;
+    FILE *f;
+    char pbuf[4096];
+    char *buf;
+    size_t len = 0, cap = 65536;
+    SpGraph *g;
+    int err = 0;
+
+    if (!sp_value_as_string(x->args[0], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Graph.load attend une chaine (chemin)");
+        return false;
+    }
+    if (path->len >= sizeof(pbuf)) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "chemin trop long (Graph.load)");
+        return false;
+    }
+    memcpy(pbuf, path->bytes, path->len);
+    pbuf[path->len] = '\0';
+    f = fopen(pbuf, "rb");
+    if (f == NULL) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "Graph.load: fichier introuvable");
+        return false;
+    }
+    buf = sp_arena_alloc(x->arena, cap);
+    if (buf == NULL) {
+        (void)fclose(f);
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (Graph.load)");
+        return false;
+    }
+    for (;;) {
+        size_t n;
+
+        if (len + 1 >= cap) {
+            char *nb;
+
+            cap *= 2;
+            nb = sp_arena_alloc(x->arena, cap);
+            if (nb == NULL) {
+                (void)fclose(f);
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line,
+                            x->col, "budget d'arene epuise (Graph.load)");
+                return false;
+            }
+            memcpy(nb, buf, len);
+            buf = nb;
+        }
+        n = fread(buf + len, 1, cap - len - 1, f);
+        len += n;
+        if (n == 0) {
+            break;
+        }
+    }
+    (void)fclose(f);
+    g = sp_graph_deserialize(x->arena, buf, len, &err);
+    if (g == NULL) {
+        sp_diag_set(x->diag, err == 2 ? SP_ERR_UNSUPPORTED : SP_ERR_IO,
+                    x->line, x->col,
+                    err == 2 ? "Graph.load: type de propriete non "
+                               "supporte"
+                             : "Graph.load: fichier corrompu ou tronque");
+        return false;
+    }
+    *x->out = sp_value_graph(g);
+    return true;
+}
+
+static bool graph_recv(SpBuiltinCtx *x, SpGraph **g)
+{
+    if (!sp_value_as_graph(x->recv, g) || *g == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "methode graph appelee sur un non-graphe");
+        return false;
+    }
+    return true;
+}
+
+static bool fn_g_add_node(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    SpString *label = NULL;
+    SpHash *props = NULL;
+    int64_t id;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    if (!sp_value_as_string(x->args[0], &label) || label == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "add_node attend une chaine (label)");
+        return false;
+    }
+    if (x->args[1].tag == SP_VAL_HASH) {
+        props = x->args[1].as.hash;
+    } else if (x->args[1].tag != SP_VAL_NIL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "add_node attend un Hash de proprietes (ou nil)");
+        return false;
+    }
+    {
+        int64_t lid = sp_graph_intern(x->arena, g, label);
+
+        if (lid < 0) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (add_node)");
+            return false;
+        }
+        id = sp_graph_add_node(x->arena, g, (uint32_t)lid, props);
+    }
+    if (id < 0) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (add_node)");
+        return false;
+    }
+    *x->out = sp_value_int(id);
+    return true;
+}
+
+static bool fn_g_add_edge(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    SpString *type = NULL;
+    int64_t src, dst, tid;
+    double w = 1.0;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    if (!sp_value_as_int(x->args[0], &src) ||
+        !sp_value_as_int(x->args[1], &dst)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "add_edge attend deux ids entiers (src, dst)");
+        return false;
+    }
+    if (!sp_value_as_string(x->args[2], &type) || type == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "add_edge attend une chaine (type)");
+        return false;
+    }
+    if (x->args[3].tag == SP_VAL_FLOAT) {
+        w = x->args[3].as.floating;
+    } else if (x->args[3].tag == SP_VAL_INT) {
+        w = (double)x->args[3].as.integer;
+    } else if (x->args[3].tag == SP_VAL_DECIMAL) {
+        w = (double)x->args[3].as.decimal / (double)SP_DEC_SCALE;
+    } else if (x->args[3].tag != SP_VAL_NIL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "add_edge attend un poids nombre (ou nil)");
+        return false;
+    }
+    tid = sp_graph_intern(x->arena, g, type);
+    if (tid < 0 ||
+        !sp_graph_add_edge(x->arena, g, (uint32_t)src, (uint32_t)dst,
+                           (uint32_t)tid, w)) {
+        sp_diag_set(x->diag, SP_ERR_INDEX, x->line, x->col,
+                    "add_edge: id de noeud inconnu ou arene saturee");
+        return false;
+    }
+    *x->out = sp_value_bool(true);
+    return true;
+}
+
+static bool fn_g_node(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    int64_t id;
+    const SpGraphNode *nd;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    if (!sp_value_as_int(x->args[0], &id) || id < 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "node attend un id entier");
+        return false;
+    }
+    nd = sp_graph_node(g, (uint32_t)id);
+    if (nd == NULL) {
+        sp_diag_set(x->diag, SP_ERR_INDEX, x->line, x->col,
+                    "node: id inconnu");
+        return false;
+    }
+    *x->out = sp_value_hash(nd->props);
+    return true;
+}
+
+static bool fn_g_neighbors(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    int64_t id;
+    const SpGraphNode *nd;
+    const SpGraphEdge *e;
+    SpArray *out;
+    size_t n = 0, i;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    if (!sp_value_as_int(x->args[0], &id) || id < 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "neighbors attend un id entier");
+        return false;
+    }
+    nd = sp_graph_node(g, (uint32_t)id);
+    if (nd == NULL) {
+        sp_diag_set(x->diag, SP_ERR_INDEX, x->line, x->col,
+                    "neighbors: id inconnu");
+        return false;
+    }
+    out = sp_array_new(x->arena);
+    if (out == NULL) {
+        goto oom;
+    }
+    for (e = nd->edges; e != NULL; e = e->next) {
+        if (!sp_array_push(x->arena, out, sp_value_int((int64_t)e->dst))) {
+            goto oom;
+        }
+        n++;
+    }
+    /* la liste est en ordre inverse d'insertion : on inverse */
+    for (i = 0; i < n / 2; i++) {
+        SpValue t = out->items[i];
+
+        out->items[i] = out->items[n - 1 - i];
+        out->items[n - 1 - i] = t;
+    }
+    *x->out = sp_value_array(out);
+    return true;
+oom:
+    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                "budget d'arene epuise (neighbors)");
+    return false;
+}
+
+static bool fn_g_edges_from(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    int64_t id;
+    const SpGraphNode *nd;
+    const SpGraphEdge *e;
+    SpArray *out;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    if (!sp_value_as_int(x->args[0], &id) || id < 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "edges_from attend un id entier");
+        return false;
+    }
+    nd = sp_graph_node(g, (uint32_t)id);
+    if (nd == NULL) {
+        sp_diag_set(x->diag, SP_ERR_INDEX, x->line, x->col,
+                    "edges_from: id inconnu");
+        return false;
+    }
+    out = sp_array_new(x->arena);
+    if (out == NULL) {
+        goto oom;
+    }
+    for (e = nd->edges; e != NULL; e = e->next) {
+        SpArray *triple = sp_array_new(x->arena);
+
+        if (triple == NULL ||
+            !sp_array_push(x->arena, triple,
+                           sp_value_int((int64_t)e->dst)) ||
+            !sp_array_push(x->arena, triple,
+                           sp_value_string(g->names[e->type])) ||
+            !sp_array_push(x->arena, triple, sp_value_float(e->weight)) ||
+            !sp_array_push(x->arena, out, sp_value_array(triple))) {
+            goto oom;
+        }
+    }
+    *x->out = sp_value_array(out);
+    return true;
+oom:
+    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                "budget d'arene epuise (edges_from)");
+    return false;
+}
+
+static bool fn_g_bfs(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    int64_t start, max_depth;
+    SpArray *out = NULL;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    if (!sp_value_as_int(x->args[0], &start) || start < 0 ||
+        !sp_value_as_int(x->args[1], &max_depth)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "bfs attend (start, max_depth) entiers");
+        return false;
+    }
+    if (!sp_graph_bfs(x->arena, g, (uint32_t)start, max_depth, &out)) {
+        sp_diag_set(x->diag, SP_ERR_INDEX, x->line, x->col,
+                    "bfs: id de depart inconnu ou arene saturee");
+        return false;
+    }
+    *x->out = sp_value_array(out);
+    return true;
+}
+
+static bool fn_g_size(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    SpArray *out;
+    size_t i, edges = 0;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    for (i = 0; i < g->node_count; i++) {
+        edges += g->nodes[i].edge_count;
+    }
+    out = sp_array_new(x->arena);
+    if (out == NULL ||
+        !sp_array_push(x->arena, out,
+                       sp_value_int((int64_t)g->node_count)) ||
+        !sp_array_push(x->arena, out, sp_value_int((int64_t)edges))) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (size)");
+        return false;
+    }
+    *x->out = sp_value_array(out);
+    return true;
+}
+
+static bool fn_g_save(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    SpString *path = NULL;
+    char pbuf[4096];
+    FILE *f;
+    char *buf;
+    size_t cap, i;
+    int64_t n;
+    SpHashNode *hn;
+    const SpGraphEdge *e;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    if (!sp_value_as_string(x->args[0], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "save attend une chaine (chemin)");
+        return false;
+    }
+    if (path->len >= sizeof(pbuf)) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "chemin trop long (save)");
+        return false;
+    }
+    /* borne supérieure : 12 + noms + par nœud 12 + props + arêtes*16 */
+    cap = 16;
+    for (i = 0; i < g->name_count; i++) {
+        cap += 4 + g->names[i]->len;
+    }
+    cap += 4; /* node_count */
+    for (i = 0; i < g->node_count; i++) {
+        cap += 8; /* label + prop_count */
+        for (hn = g->nodes[i].props->head; hn != NULL;
+             hn = hn->order_next) {
+            size_t vlen = 9; /* scalaire : tag + 8 octets max */
+
+            if (hn->value.tag == SP_VAL_STRING &&
+                hn->value.as.string != NULL) {
+                vlen = 5 + hn->value.as.string->len;
+            }
+            cap += 4 + hn->key->len + vlen;
+        }
+    }
+    cap += 4; /* edge_count global */
+    for (i = 0; i < g->node_count; i++) {
+        for (e = g->nodes[i].edges; e != NULL; e = e->next) {
+            cap += 20;
+        }
+    }
+    buf = sp_arena_alloc(x->arena, cap);
+    if (buf == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (save)");
+        return false;
+    }
+    n = sp_graph_serialize(g, buf, cap);
+    if (n < 0) {
+        sp_diag_set(x->diag,
+                    n == -2 ? SP_ERR_UNSUPPORTED : SP_ERR_INTERNAL,
+                    x->line, x->col,
+                    n == -2 ? "save: propriete non scalaire non "
+                              "serialisable"
+                            : "serialisation impossible (interne)");
+        return false;
+    }
+    memcpy(pbuf, path->bytes, path->len);
+    pbuf[path->len] = '\0';
+    f = fopen(pbuf, "wb");
+    if (f == NULL) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "save: fichier inouvrable en ecriture");
+        return false;
+    }
+    {
+        size_t total = 0;
+
+        while (total < (size_t)n) {
+            size_t w = fwrite(buf + total, 1, (size_t)n - total, f);
+
+            if (w == 0) {
+                (void)fclose(f);
+                sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                            "save: ecriture incomplete");
+                return false;
+            }
+            total += w;
+        }
+    }
+    if (fclose(f) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "save: fermeture echouee");
+        return false;
+    }
+    *x->out = sp_value_int(n);
+    return true;
+}
+
 static bool fn_to_s(SpBuiltinCtx *x)
 {
     char buf[32];
@@ -874,6 +1443,32 @@ static bool fn_to_s(SpBuiltinCtx *x)
         int n = sp_dec_format(x->args[0].as.decimal, buf, sizeof(buf));
 
         if (n < 0 ||
+            !sp_string_from_bytes(x->arena, buf, (size_t)n, &s)) {
+            goto oom;
+        }
+        *x->out = sp_value_string(s);
+        return true;
+    }
+    case SP_VAL_FLOAT: { /* CP-60 : plus court aller-retour (%.17g,
+                          * re-parse, raccourci tant que round-trip) */
+        double d = x->args[0].as.floating;
+        int prec;
+        int n = 0;
+
+        if (isnan(d)) {
+            n = snprintf(buf, sizeof(buf), "nan");
+        } else if (isinf(d)) {
+            n = snprintf(buf, sizeof(buf), d < 0 ? "-inf" : "inf");
+        } else {
+            for (prec = 1; prec <= 17; prec++) {
+                n = snprintf(buf, sizeof(buf), "%.*g", prec, d);
+                if (n > 0 && (size_t)n < sizeof(buf) &&
+                    strtod(buf, NULL) == d) {
+                    break;
+                }
+            }
+        }
+        if (n < 0 || (size_t)n >= sizeof(buf) ||
             !sp_string_from_bytes(x->arena, buf, (size_t)n, &s)) {
             goto oom;
         }
@@ -1777,6 +2372,23 @@ static const SpBuiltinInfo k_builtins[] = {
     { "clock_ms", 8, SP_RECV_NONE, 0, 0, fn_clock_ms, NULL },
     /* CP-45 : read_file(path) -> contenu brut (fichiers statiques www) */
     { "read_file", 9, SP_RECV_NONE, 1, 1, fn_read_file, NULL },
+    /* CP-59 : écriture binaire (persistance, DISCOVERY.md §29) */
+    { "write_file",  10, SP_RECV_NONE, 2, 2, fn_write_file,  NULL },
+    { "append_file", 11, SP_RECV_NONE, 2, 2, fn_append_file, NULL },
+    /* CP-60 : conversion Float (IEEE 754 binary64) */
+    { "float", 5, SP_RECV_NONE, 1, 1, fn_float, NULL },
+    /* CP-62 : Graph natif C (Graph.new / Graph.load via sentinelle -2) */
+    { "Graph", 5, SP_RECV_NONE, 0, 0, fn_graph_new, NULL },
+    { "load", 4, SP_RECV_NONE, 1, 1, fn_graph_load, NULL },
+    /* CP-62 : méthodes de graphe (récepteur SP_VAL_GRAPH) */
+    { "add_node",   8, SP_RECV_GRAPH, 2, 2, fn_g_add_node,   NULL },
+    { "add_edge",   8, SP_RECV_GRAPH, 4, 4, fn_g_add_edge,   NULL },
+    { "node",       4, SP_RECV_GRAPH, 1, 1, fn_g_node,       NULL },
+    { "neighbors",  9, SP_RECV_GRAPH, 1, 1, fn_g_neighbors,  NULL },
+    { "edges_from",10, SP_RECV_GRAPH, 1, 1, fn_g_edges_from, NULL },
+    { "bfs",        3, SP_RECV_GRAPH, 2, 2, fn_g_bfs,        NULL },
+    { "size",       4, SP_RECV_GRAPH, 0, 0, fn_g_size,       NULL },
+    { "save",       4, SP_RECV_GRAPH, 1, 1, fn_g_save,       NULL },
 
     /* CP-30 : to_s (conversion chaîne, ex. Content-Length) */
     { "to_s", 4, SP_RECV_NONE, 1, 1, fn_to_s, NULL },
@@ -1860,6 +2472,8 @@ static const SpBuiltinInfo *lookup(const char *name, size_t name_len,
         want = SP_RECV_ARRAY;
     } else if (recv.tag == SP_VAL_HASH) { /* CP-49 */
         want = SP_RECV_HASH;
+    } else if (recv.tag == SP_VAL_GRAPH) { /* CP-62 */
+        want = SP_RECV_GRAPH;
     } else {
         return NULL; /* entier/bool/objet/classe : pas de builtin */
     }

@@ -201,6 +201,13 @@ static bool cg_expr(Cg *g, SpNodeId id)
         return cg_op(g, OP_PUSH_DEC, n) &&
                cg_emit(g, (uint32_t)((uint64_t)n->ival & 0xFFFFFFFFu)) &&
                cg_emit(g, (uint32_t)(((uint64_t)n->ival >> 32) & 0xFFFFFFFFu));
+    case SP_NODE_FLOAT_LIT: { /* CP-60 */
+        uint64_t bits;
+        memcpy(&bits, &n->fval, sizeof(bits));
+        return cg_op(g, OP_PUSH_FLOAT, n) &&
+               cg_emit(g, (uint32_t)(bits & 0xFFFFFFFFu)) &&
+               cg_emit(g, (uint32_t)(bits >> 32));
+    }
     case SP_NODE_STR_LIT: {
         uint32_t idx;
 
@@ -549,6 +556,39 @@ static bool cg_expr(Cg *g, SpNodeId id)
             return false;
         }
         if (rn->kind == SP_NODE_CLASS_REF) {
+            /* CP-62 : pseudo-classe native "Graph" (sentinelle -2) :
+             * Graph.new / Graph.load compilés comme appels builtin sans
+             * récepteur (récepteur nil + OP_SEND, géré dans bcvm). */
+            if (rn->ival == -2) {
+                uint32_t sym;
+                /* "new" -> builtin "Graph" ; "load" -> builtin "load" */
+                const char *bn = (n->text_len == 3 &&
+                                  memcmp(n->text, "new", 3) == 0)
+                                     ? "Graph"
+                                     : n->text;
+                size_t bl = (n->text_len == 3 &&
+                             memcmp(n->text, "new", 3) == 0)
+                                ? 5
+                                : n->text_len;
+
+                if (!sp_intern(&g->prog->names, g->arena, bn, bl, &sym)) {
+                    cg_fail(g, SP_ERR_OUT_OF_MEMORY, n,
+                            "arene (codegen sym)");
+                    return false;
+                }
+                if (!cg_op(g, OP_PUSH_NIL, n)) {
+                    return false;
+                }
+                for (c = rn->next_sibling; c != SP_NODE_INVALID;
+                     c = sp_ast_get(g->ast, c)->next_sibling) {
+                    if (!cg_expr(g, c)) {
+                        return false;
+                    }
+                    argc++;
+                }
+                return cg_op(g, OP_SEND, n) && cg_u32(g, sym) &&
+                       cg_u32(g, (uint32_t)argc);
+            }
             /* Classe.new(args) */
             if (n->text_len == 3 && memcmp(n->text, "new", 3) == 0 &&
                 rn->op == (uint32_t)SP_RSLT_CLASS) {

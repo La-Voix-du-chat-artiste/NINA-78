@@ -827,3 +827,70 @@ Source : `ACTOR_GC_CODING_PLAN.md` §4 (option 2, DISCOVERY.md §26.3).
   25/12 0:00 — the site goes camping » (NINA-78 edition).
 - `tests/run_camping_home.sh` : vérifie Camping / 25/12 0:00 / REGAL
   + 404 -> TOUT OK.
+
+## CP-59 — write_file / append_file binaires (DISCOVERY §29, BINFILE_CODING_PLAN.md)
+
+- `src/builtins.c` : `fn_write_file`/`fn_append_file` (patron
+  `fn_read_file` : chemin tampon pile 4096, `fopen("wb"/"ab")`,
+  `fwrite` en boucle depuis l'arène — aucun malloc hors arène) +
+  entrées table ; `src/resolve.c` : noms ajoutés à `is_builtin_name`.
+- Sémantique : `write_file(path, data) -> octets écrits`,
+  `append_file(path, data) -> octets écrits` ; `data` String
+  (binaire-compris, `\0` OK) ; `SP_ERR_TYPE` (7) / `SP_ERR_IO` (3) /
+  `SP_ERR_LIMIT` (16, chemin ≥ 4096).
+- Tests : `tests/golden/core_io_write.rb` (write + append + read-back,
+  octet NUL, fichier vide), `tests/errors/io_write_bad_type.rb`,
+  `tests/errors/io_write_bad_path.rb`, 2 `check` dans
+  `tests/run_golden.sh`. `make test`, `make test-asan`,
+  `make check-alloc`, `sh tests/run_golden_bc.sh` : TOUT OK.
+- Docs : `docs/grammar.md` §10.1, LIM-048 révisé.
+- Débloque la persistance MVP (WAL append-only, snapshot) — premier
+  pas vers le bloqueur B1 de DISCOVERY §28 (Glyphes).
+
+## CP-60 — Float IEEE 754 binary64 (DISCOVERY §30, FLOAT_CODING_PLAN.md)
+
+- `src/value.{h,c}` : tag `SP_VAL_FLOAT` (`double`), constructeur,
+  égalité IEEE (+ comparaisons mixtes float/int/décimal en double),
+  deep-copy scalaire. `src/lexer.{h,c}` : suffixe `f`/`F` et exposant
+  `e[+-]?digits` -> `SP_TOK_FLOAT` (rétrocompatible : `2.5` reste
+  décimal COBOL). `src/parser.c` : `SP_NODE_FLOAT_LIT` via `strtod`
+  (tampon 64 o — un tampon de SP_MAX_TOKEN_BYTES inliné dans
+  parse_primary épuisait la pile à -O2, test_depth_limit).
+- `src/eval.c` : arithmétique/comparaison/négation float (promotion
+  double ; `1.0f/0.0f` -> `inf`, `0.0f/0.0f` -> `nan`, jamais
+  d'erreur) ; `src/builtins.c` : `to_s` plus court aller-retour,
+  `puts` float, builtin `float(x)` (minuscule : un nom capitalisé est
+  une classe pour le lexer). Bytecode : `OP_PUSH_FLOAT` +
+  arith/cmp/nég float dans `bcvm.c`.
+- Tests : `tests/golden/core_float.rb` (f/exposant, `0.1f+0.2f !=
+  0.3f` vs `0.1+0.2 == 0.3`, inf/nan, `float()`, `to_s`, mixte),
+  `tests/errors/float_bad_literal.rb`, check dans `run_golden.sh`.
+  `make test` (29 suites), `make test-asan`, `make check-alloc`,
+  `run_golden_bc.sh` : TOUT OK.
+- Docs : `docs/grammar.md` (token FLOAT, `float(x)`), LIM-061.
+- Débloque le bloqueur B3 de DISCOVERY §28 (index vectoriel Glyphes).
+
+## CP-62 — Graph first-class natif C (DISCOVERY §32, GRAPH_CODING_PLAN.md)
+
+- `src/graph.{h,c}` (nouveau) : `SpGraph` 100 % arène — nœuds denses
+  (label interné + props Hash + liste d'adjacence), arêtes
+  (dst, type, poids double CP-60) ; `sp_graph_bfs` en C ; sérialisation
+  binaire `NGB1` (magic + version + noms internés + nœuds + section
+  arêtes séparée) / `sp_graph_deserialize`.
+- `src/value.{h,c}` : tag `SP_VAL_GRAPH`, identité, deep-copy ->
+  `SP_COPY_UNSUPPORTED` (jamais de pointeur mutable partagé entre
+  arènes). `src/builtins.c` : `Graph.new`, `Graph.load`, `add_node`,
+  `add_edge`, `node`, `neighbors`, `edges_from`, `bfs`, `size`, `save`
+  (`SP_RECV_GRAPH`). `src/eval.c` : dispatch récepteur graphe +
+  sentinelle classe -2 pour `Graph` ; `src/resolve.c` : sentinelle ;
+  `src/codegen.c`/`src/bcvm.c` : `Graph.new`/`Graph.load` compilés en
+  appel builtin sans récepteur (PUSH_NIL + OP_SEND).
+- Tests : `tests/golden/core_graph_native.rb` (CRUD + BFS + save/load
+  round-trip), `tests/errors/graph_bad_id.rb` (SP_ERR_INDEX),
+  `graph_load_corrupt.rb` (SP_ERR_IO), checks dans `run_golden.sh`.
+  `make test` (29), `make test-asan` (29), `make check-alloc`,
+  `run_golden_bc.sh` : TOUT OK.
+- Docs : `docs/grammar.md` §11, LIM-063.
+- Bugs attrapés en route : wild write via `put_str(p + 1, ...)` (char**
+  rvalue) dans la sérialisation ; section arêtes écrite avant les nœuds
+  cibles au load.
