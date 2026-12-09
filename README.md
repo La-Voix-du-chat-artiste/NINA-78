@@ -80,6 +80,7 @@ yields. Honest caveats are documented, not hidden: `docs/limitations.md`.
 ## Documentation map
 
 - `docs/grammar.md` — the frozen grammar, diagnostics, exit codes.
+- `docs/ai-first.md` — note to AI coders: why the language is small on purpose.
 - `docs/contracts.md` — Design-by-Contract semantics.
 - `docs/limitations.md` / `docs/issues.md` — deliberate divergences from Ruby, known limits, fixed bugs.
 - `docs/bytecode.md` / `docs/regal_spec.md` — the bytecode VM and the web framework.
