@@ -210,8 +210,11 @@ to a future native backend (LLVM / RISC-V).
 ## Memory model
 
 One monotone arena per VM owns **all** memory (`make check-alloc`
-proves no `malloc` outside `arena.c`): zero free, zero use-after-free,
-hard `--heap-bytes` ceiling with clean `SP_ERR_OUT_OF_MEMORY`. No GC
-yet — long-lived processes need the planned per-actor GC
-(`docs/enhancement.md`); meanwhile `--actor-heap-bytes=N` +
-`actor_memory_used(h)` give per-actor control and clean crashes.
+proves no `malloc` outside `arena.c`): zero use-after-free, hard
+`--heap-bytes` ceiling with clean `SP_ERR_OUT_OF_MEMORY`. On top of it,
+a **per-actor GC** (CP-57): one-shot message transfer, a young arena
+recycled each scheduler turn, and a conservative local mark-sweep of
+each actor's main arena (`--actor-gc-bytes=N`, metrics
+`actor_gc_cycles(h)` / `actor_gc_freed_bytes(h)`) — long-lived actors
+keep a bounded RSS. `--actor-heap-bytes=N` + `actor_memory_used(h)`
+still give per-actor control and clean crashes.
