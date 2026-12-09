@@ -132,8 +132,8 @@ build/NINA-78 compile [--bytecode] app.rb -o out   # standalone binary / .nbc
 
 | Runtime | `while` 100k | 100k actors (`each`) | Peak RSS | Artifact |
 |---|---:|---:|---:|---:|
-| NINA-78 AST | 8 ms | 98 ms | 28.9 MB | — |
-| NINA-78 `--bytecode` | 8 ms | 81 ms | 25.1 MB | — |
+| NINA-78 AST | 10 ms | 65 ms | 19.8 MB | — |
+| NINA-78 `--bytecode` | 5 ms | 65 ms | 19.3 MB | — |
 | NINA-78 `--io=reactor` | 8 ms | 74 ms | 28.9 MB | — |
 | NINA-78 `--threads=8` | 8 ms | 318 ms (mutex-bound on tiny messages) | 29.1 MB | — |
 | NINA-78 `compile` (C) | 7 ms | 69 ms | 28.9 MB | 184 KB |
@@ -143,6 +143,17 @@ build/NINA-78 compile [--bytecode] app.rb -o out   # standalone binary / .nbc
 
 One actor per element costs ~0.7 µs and ~290 B marginal (shared
 read-only AST + literals) — the measured price of actor isolation.
+
+**Actors and GC.** Every actor owns a private arena and a private
+mailbox; messages are deep-copied between arenas, so no mutable pointer
+is ever shared (no data races by construction). Memory is reclaimed per
+actor, never globally: scalar messages are transferred without copy
+(one-shot), container messages live in a per-actor *young* arena
+recycled at each scheduler turn, and each actor's main arena is
+reclaimed by a conservative local mark-sweep (`--actor-gc-bytes=N`,
+metrics `actor_gc_cycles` / `actor_gc_freed_bytes`) — so a long-lived
+actor's RSS stays bounded instead of growing forever. The supervisor's
+read-only arena (shared AST + literals) is never collected.
 
 **HTTP vs puma (ab, :8080, 0 failed requests)**: REGAL compiled serves a
 100 KB page + 16×500 KB images as one set in **216–240 ms vs puma's
