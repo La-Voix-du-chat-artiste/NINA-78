@@ -1622,6 +1622,57 @@ static bool fn_prop_save(SpBuiltinCtx *x)
     return true;
 }
 
+/* CP-64 : Property.update(path) { |file| ... } — exécute le bloc dans
+ * un acteur dédié (message = path) : l'acteur charge le Property,
+ * modifie, sauve, puis meurt — son arène entière est libérée par
+ * sp_actor_destroy (GC après écriture disque, sans attendre le GC
+ * global). Le bloc reçoit le chemin : `p = Property.new(file)`.
+ * AST uniquement (bloc attaché, LIM-047/065). */
+static bool fn_property_update(SpBuiltinCtx *x)
+{
+    SpVm *sup;
+    SpString *path = NULL;
+
+    if (x->actors == NULL || x->actors->supervisor_vm == NULL) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "Property.update exige la feature Actor");
+        return false;
+    }
+    if (x->block == SP_NODE_INVALID) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "Property.update exige un bloc : "
+                    "Property.update(path) { |file| ... }");
+        return false;
+    }
+    if (!sp_value_as_string(x->args[0], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Property.update attend une chaine (chemin)");
+        return false;
+    }
+    sup = x->actors->supervisor_vm;
+    if (!spawn_block_actor(x, sup, x->args[0])) {
+        return false;
+    }
+    {
+        SpSchedStatus s = sp_scheduler_run(x->actors, sp_actor_step);
+
+        if (s == SP_SCHED_CRASH) {
+            if (!x->diag->has_error) {
+                *x->diag = x->actors->first_crash_diag;
+            }
+            return false;
+        }
+        if (s == SP_SCHED_LIMIT) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "acteur bloque ou tours max du scheduler "
+                        "atteints");
+            return false;
+        }
+    }
+    *x->out = sp_value_bool(true);
+    return true;
+}
+
 static bool fn_to_s(SpBuiltinCtx *x)
 {
     char buf[32];
@@ -2616,6 +2667,7 @@ static const SpBuiltinInfo k_builtins[] = {
     /* CP-64 : Property (pseudo-classe sentinelle -4 ; le constructeur
      * sans récepteur sert au mode bytecode) */
     { "Property", 8, SP_RECV_NONE, 1, 1, fn_property_new, NULL },
+    { "update",  6, SP_RECV_NONE, 1, 1, fn_property_update, NULL },
     /* Méthodes d'instance Property */
     { "fetch",     5, SP_RECV_PROPERTY, 1, 1, fn_prop_fetch,  NULL },
     { "has_key",   7, SP_RECV_PROPERTY, 1, 1, fn_prop_key,    NULL },

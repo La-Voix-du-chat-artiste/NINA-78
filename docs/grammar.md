@@ -542,6 +542,7 @@ acteur propriétaire par fichier ; non copiable entre arènes.
 | `p.size` | nombre de paires | — |
 | `p.save` | réécriture atomique (tmp + rename) -> true | `SP_ERR_IO` (3) |
 | `p.transaction { \|t\| ... }` | bloc avec `t = p`, save si succès, aucun save si exception | AST uniquement (LIM-065) |
+| `Property.update(path) { \|file\| ... }` | exécute le bloc dans un **acteur dédié** (message = chemin) : `p = Property.new(file)` dans le bloc, save, puis l'arène de l'acteur est libérée (GC après écriture) | AST uniquement, exige Actor (LIM-065) |
 
 Exemples : `tests/golden/core_property.rb`, `tests/property_transaction.rb`,
 `tests/errors/property_corrupt.rb`.

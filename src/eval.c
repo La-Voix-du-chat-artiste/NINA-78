@@ -1317,9 +1317,34 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
                 *out = sp_value_property(p);
                 return true;
             }
+            if (n->text_len == 6 && memcmp(n->text, "update", 6) == 0) {
+                /* CP-64 : Property.update(path) { |file| ... } ->
+                 * builtin "update" avec le bloc attaché (acteur dédié,
+                 * arène libérée après le save). */
+                SpValue *args = NULL;
+                SpBuiltinStatus st;
+                bool ok = false;
+
+                if (argc > 0 && !eval_args(ev, n, 1, argc, &args)) {
+                    return false;
+                }
+                st = sp_builtin_dispatch(ev->arena, ev->diag, n->text,
+                                         n->text_len, false, sp_value_nil(),
+                                         args, argc, n->line, n->col, out,
+                                         &ok, ev->actors, ev->current_actor,
+                                         ev->ast, n->block);
+                if (st == SP_BUILTIN_NONE) {
+                    fail_node(ev, SP_ERR_NAME, n,
+                              "methode 'Property.%.*s' inconnue",
+                              n->text != NULL ? (int)n->text_len : 0,
+                              n->text != NULL ? n->text : "");
+                    return false;
+                }
+                return st == SP_BUILTIN_ARITY ? false : ok;
+            }
             fail_node(ev, SP_ERR_NAME, n,
-                      "methode de classe 'Property.%.*s' inconnue (new "
-                      "seul)",
+                      "methode de classe 'Property.%.*s' inconnue (new/"
+                      "update seuls)",
                       n->text != NULL ? (int)n->text_len : 0,
                       n->text != NULL ? n->text : "");
             return false;

@@ -85,6 +85,7 @@ yields. Honest caveats are documented, not hidden: `docs/limitations.md`.
 
 - `docs/grammar.md` — the frozen grammar, diagnostics, exit codes.
 - `docs/ai-first.md` — note to AI coders: why the language is small on purpose.
+- `docs/actors-for-llm.md` — note to AI coders: when a feature is better as an Actor (with measured figures).
 - `docs/contracts.md` — Design-by-Contract semantics.
 - `docs/limitations.md` / `docs/issues.md` — deliberate divergences from Ruby, known limits, fixed bugs.
 - `docs/bytecode.md` / `docs/regal_spec.md` — the bytecode VM and the web framework.
@@ -269,6 +270,22 @@ puts(p.has_key("name"))        # => true
 p.transaction { |t| t["tx"] = 99 }  # saved only if the block succeeds
 q = Property.new("data.prp")   # reloads from disk
 puts(q["tx"])                  # => 99
+```
+
+For long-lived processes doing repeated read-modify-write cycles, use
+`Property.update` — each call runs in a **dedicated actor** whose arena
+is freed right after the save (the actor *is* the GC unit), so RSS
+stays flat instead of growing with every load:
+
+```ruby
+100.times do
+  Property.update("data.prp") { |file|
+    p = Property.new(file)
+    p.transaction { |t| t["last"] = clock_ms() }
+  }
+end
+# 100 rounds on a 100k-key store: 1.4 s, peak RSS flat at ~86 MB
+# (vs CRuby PStore 5.6 s; in-process NINA would OOM on the monotone arena)
 ```
 
 ## Compiler & bytecode

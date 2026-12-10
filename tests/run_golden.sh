@@ -92,6 +92,27 @@ fi
     failures=$((failures + 1))
 }
 rm -f "$tx_out" "$tx_err"
+# CP-64 : Property.update — 100 rounds en acteurs dédiés, sortie exacte.
+up_out=$(mktemp "${TMPDIR:-/tmp}/NINA-78-up.XXXXXX")
+up_err=$(mktemp "${TMPDIR:-/tmp}/NINA-78-uperr.XXXXXX")
+"$B" tests/property_update.rb >"$up_out" 2>"$up_err"
+up_status=$?
+[ "$up_status" -eq 0 ] || {
+    echo "ECHEC [property update] : statut $up_status != 0"
+    failures=$((failures + 1))
+}
+if [ "$(cat "$up_out")" != "1
+1
+2" ]; then
+    echo "ECHEC [property update] : stdout attendu '1/1/2' :"
+    cat "$up_out"
+    failures=$((failures + 1))
+fi
+[ ! -s "$up_err" ] || {
+    echo "ECHEC [property update] : stderr non vide : $(head -1 "$up_err")"
+    failures=$((failures + 1))
+}
+rm -f "$up_out" "$up_err"
 # CP-26 : `each` existe mais exige un bloc attaché (acteur-par-élément).
 check "erreur each sans bloc"   5  "" "Array#each exige un bloc" "$B tests/errors/arrays_each.rb"
 check "erreur ordre string msg" 5  "" "comparaison d'ordre" "$B tests/errors/strings_order.rb"

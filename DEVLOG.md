@@ -963,3 +963,27 @@ Benchmark 5 phases (250k ins / 60k upd / 40k del / 100k ins / 100×1k upd,
 final 310 000) : NINA **276 ms / 213 Mo / 5,1 Mo** vs CRuby PStore
 **360 ms / 114 Mo / 5,6 Mo**. Phase 5 (updates pointés de clés
 existantes) à égalité 32 ms des deux côtés. README + DEVLOG à jour.
+
+### CP-64 — addendum 3 : Property.update(path) { |file| ... } — acteur par round
+
+- Nouveau builtin `Property.update(path) { |file| ... }` (sentinelle
+  -4, AST uniquement) : spawn d'un acteur-bloc (message = chemin),
+  drain synchrone ; l'acteur charge le Property, modifie, sauve, meurt
+  — `sp_actor_destroy` libère son arène entière (GC après écriture).
+- Bench : 100 rounds read+1k upd+write sur store 100k entrées =
+  **1 391 ms, RSS plat ~86 Mo** (vs CRuby PStore 5 619 ms ; NINA
+  in-process OOM à ~20 rounds car l'arène monotone accumule chaque
+  decode). Test : `tests/property_update.rb` (100 rounds, sortie 1/1/2).
+- Piège documenté : `[]=` auto-save dans la boucle -> 1 save/écriture
+  (O(n²) d'encodage) ; utiliser `transaction` dans le bloc.
+- `make test`, `run_golden.sh`, `run_golden_bc.sh`, `check-alloc` : OK.
+
+### CP-64 — addendum 4 : memo LLM `docs/actors-for-llm.md`
+
+- `docs/actors-for-llm.md` : pour un LLM qui code, la règle mesurée
+  « read → modify → write répété = un acteur par round » avec les
+  chiffres (CRuby PStore 5 619 ms / 55 Mo ; NINA in-process OOM ~20
+  rounds / 338 Mo ; NINA `Property.update` 1 391 ms / 86 Mo plat),
+  le pattern, et les règles de sûreté (pas de pointeur mutable partagé,
+  un propriétaire par fichier, transaction dans le bloc, blocs AST).
+- README : entrée dans la documentation map.
