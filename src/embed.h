@@ -20,4 +20,11 @@ int sp_run_source_mode(const char *source, const char *name,
                        const SpVmOptions *opts, bool dump_ast,
                        bool bytecode);
 
+/* CP-68 : idem + exécution native aarch64 (DISCOVERY §37 étape 2)
+ * quand `native_arm64` est true ; retombe sur la VM bytecode si le
+ * sous-ensemble traduit est insuffisant. */
+int sp_run_source_native(const char *source, const char *name,
+                         const SpVmOptions *opts, bool dump_ast,
+                         bool bytecode, bool native_arm64);
+
 #endif

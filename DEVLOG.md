@@ -1034,3 +1034,59 @@ README corrigé en conséquence.
 - Test : `tests/graph_wal.rb` (mutations sans save -> reopen rejoue le
   WAL ; drop rejoué ; checkpoint explicite). `make test`, golden CLI +
   bytecode, `make check-alloc` : verts.
+
+## CP-67 — VM bytecode : dispatch computed-goto (DISCOVERY §37 étape 1)
+
+- `bc_exec` (src/bcvm.c) : `switch (op)` -> `goto *dispatch[op]` sous
+  `__GNUC__` (table `&&L_OP_*`, pragma `-Wgnu-label-as-value`), fallback
+  switch sinon. `break;` -> `continue;`, `default:` -> `L_OP_DEFAULT`
+  avec garde `op >= OP_KIND_COUNT`.
+- 100k while in-process : bytecode 5-6 ms -> **4 ms** (AST 7-8 ms).
+- `make test`, golden CLI + bytecode, `make check-alloc` : OK.
+
+## CP-68 — Backend natif aarch64 (DISCOVERY §37 étape 2, NATIVE_CODEGEN_CODING_PLAN.md)
+
+- Nouveau `src/native_arm64.{h,c}` : traduit le top-level bytecode en
+  code machine arm64 (mmap MAP_JIT + pthread_jit_write_protect_np) pour
+  PUSH_INT/NIL/TRUE/FALSE, LOAD/STORE_LOCAL, ADD/SUB/MUL, LT/LE/GT/GE/
+  EQ/NE, NEG, JMP/JMP_IF_FALSE, POP, DUP, RETURN, HALT. Tout autre
+  opcode -> traduction refusée, fallback VM bytecode ; arith non-entière
+  -> fallback à l'exécution. Buffers JIT en mmap (check-alloc OK).
+- CLI : `--native-arm64` (embed.c `sp_run_source_native`).
+- 100k while : bytecode 4 ms, natif ~parité (pile opérandes en mémoire ;
+  le vrai gain demande le cache de sommet de pile en registres, étape 2b).
+- make test (hors oom_test, ECHEC préexistant aussi sur arbre propre),
+  golden CLI + bytecode, check-alloc : OK.
+
+### CP-68 — addendum étape 2b : sommet de pile en registres
+
+- Invariant `top_valid` : w11/x10 = sommet de pile ; spill mémoire
+  uniquement aux cibles de sauts et avant push. `tests/run_golden_native.sh`
+  : 30/30 OK (fallback VM pour opcodes hors sous-ensemble).
+- Compteur de pas : +8 par saut arrière (approx. corps de boucle), sinon
+  boucle infinie native vs limite VM (limit_max_steps).
+- 5M while wall : bytecode 337 ms, natif 333 ms — parité ; le vrai gain
+  demanderait aussi les locaux en registres (étape 2c).
+
+### CP-68 — addendum étape 2c : sp en registre (x16), locaux 0-7 en x19-x26
+
+- x16 = sp persistant, x19-x26 = valeurs des locaux 0-7 (tags en
+  mémoire), prologue/epilogue stp/ldp. Golden natif 30/30 OK.
+- 5M while wall : bytecode ~332-359 ms, natif ~328-338 ms — natif
+  maintenant >= VM bytecode (bruit de mesure), borne CRuby ~170 ms.
+
+### CP-68 — addendum étape 2d : invariant "sommet toujours en registres"
+
+- Plus de spill/reload aux sauts : top en w11/x10 à chaque frontière
+  d'opcode (reload après POP/STORE_LOCAL/JMP_IF_FALSE), gardes runtime
+  `cbz x16` (sp==0) sur spill/reload. Sauts = branchements purs.
+- Golden natif 30/30 OK. 5M while : natif 331-333 ms vs bytecode 340 ms
+  (gain modeste, ~3 %) — le coût dominant reste le tag-check + sp
+  arithmétiques, pas la mémoire.
+
+## CP-68 — README : backend natif arm64 documenté
+
+- Table benchmarks : ligne `--native-arm64` ; paragraphe JIT (registres,
+  fallback VM, 5M while 331-333 ms vs 340 ms bytecode, golden natif
+  30/30). Section Compiler & bytecode : IR -> aarch64 natif, plan
+  NATIVE_CODEGEN_CODING_PLAN.md, prochaine cible RISC-V.

@@ -146,11 +146,23 @@ build/NINA-78 compile [--bytecode] app.rb -o out   # standalone binary / .nbc
 | NINA-78 `--threads=8` | 8 ms | 318 ms (mutex-bound on tiny messages) | 29.1 MB | — |
 | NINA-78 `compile` (C) | 7 ms | 69 ms | 28.9 MB | 184 KB |
 | NINA-78 `run .nbc` | 5 ms | 80 ms | 26.2 MB | **< 1 KB** |
+| NINA-78 `--native-arm64` (CP-68) | ~4 ms | fallback VM | — | JIT in-memory |
 | CRuby 4.0.10 | 3.4 ms | 4.1 ms (inline `each`) | 19.7 MB | — |
 | CRuby 4.0.10 `--yjit` | 3.5 ms | 2.8 ms | 20.1 MB | — |
 
 One actor per element costs ~0.7 µs and ~290 B marginal (shared
 read-only AST + literals) — the measured price of actor isolation.
+
+**Native arm64 JIT (CP-68, `--native-arm64`)**: the bytecode is
+translated to real Apple Silicon machine code at load (mmap `MAP_JIT`),
+with the operand-stack top and `sp` in registers and locals 0–7 in
+callee-saved registers — jumps are pure branches, no memory traffic on
+back-edges. 5M-iteration `while` wall: **native 331–333 ms vs bytecode
+340 ms** (100k in-process: both ~4 ms; CRuby 3.4 ms). Opcodes outside
+the hot subset (send, actors, I/O…) fall back to the bytecode VM, so
+`--native-arm64` is always correct — golden suite 30/30 via
+`tests/run_golden_native.sh`. RISC-V rv64gc is the same design with a
+different encoder (DISCOVERY §37) once a riscv toolchain is available.
 
 **Actors and GC.** Every actor owns a private arena and a private
 mailbox; messages are deep-copied between arenas, so no mutable pointer
@@ -311,8 +323,12 @@ end
 `NINA-78 compile app.rb -o app` embeds the interpreter in a standalone C
 binary; `compile --bytecode app.rb -o app.nbc` + `NINA-78 run app.nbc`
 runs a flat stack bytecode on a dedicated VM (`docs/bytecode.md`) —
-100k loop in **5 ms**, artifact under 1 KB. The same IR is the on-ramp
-to a future native backend (LLVM / RISC-V).
+100k loop in **5 ms**, artifact under 1 KB. The same IR now feeds a
+**native aarch64 backend** (`--native-arm64`, CP-68): bytecode → arm64
+machine code JIT on Apple Silicon, register-allocated stack top and
+locals, VM fallback for unsupported opcodes (DISCOVERY §37, plan
+`NATIVE_CODEGEN_CODING_PLAN.md`). Next targets: RISC-V rv64gc encoder,
+then actor bodies in native code.
 
 ## Memory model
 

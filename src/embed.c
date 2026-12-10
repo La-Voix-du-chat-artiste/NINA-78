@@ -7,11 +7,13 @@
  * l'exécutable compilé.
  */
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "actor.h"
 #include "bcvm.h"
 #include "codegen.h"
 #include "embed.h"
+#include "native_arm64.h"
 #include "scheduler.h"
 
 int sp_run_source(const char *source, const char *name,
@@ -23,6 +25,14 @@ int sp_run_source(const char *source, const char *name,
 int sp_run_source_mode(const char *source, const char *name,
                        const SpVmOptions *opts, bool dump_ast,
                        bool bytecode)
+{
+    return sp_run_source_native(source, name, opts, dump_ast, bytecode,
+                                false);
+}
+
+int sp_run_source_native(const char *source, const char *name,
+                         const SpVmOptions *opts, bool dump_ast,
+                         bool bytecode, bool native_arm64)
 {
     SpVm vm;
     SpProgram prog_table;
@@ -99,8 +109,21 @@ int sp_run_source_mode(const char *source, const char *name,
         lim.max_steps = opts->max_steps;
         lim.max_call_depth = opts->max_call_depth;
         lim.contracts_disabled = opts->contracts == SP_CONTRACTS_OFF;
-        ok = sp_bc_run_ex(&vm.arena, &vm.diag, &bc, &prog_table, &lim,
-                          &actor_sys); /* CP-43 : acteurs en bytecode */
+        if (native_arm64) {
+            /* CP-68 : tentative native aarch64 ; 1 = sous-ensemble
+             * insuffisant, 2 = fallback demandé -> VM bytecode. */
+            int nrc = sp_native_arm64_run(&vm.arena, &vm.diag, &bc,
+                                          &prog_table, lim.max_steps);
+            if (nrc == 0) {
+                ok = true;
+            } else {
+                ok = sp_bc_run_ex(&vm.arena, &vm.diag, &bc, &prog_table,
+                                  &lim, &actor_sys);
+            }
+        } else {
+            ok = sp_bc_run_ex(&vm.arena, &vm.diag, &bc, &prog_table, &lim,
+                              &actor_sys); /* CP-43 : acteurs en bytecode */
+        }
         if (!ok) {
             code = vm.diag.code;
             (void)fflush(stdout);

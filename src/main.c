@@ -61,7 +61,7 @@ static void usage_error(const char *what, const char *arg)
  *   2  -> erreur d'usage, message deja emis : sortie processus 2
  */
 static int parse_args(int argc, char **argv, SpVmOptions *opts,
-                      const char **path, bool *bytecode)
+                      const char **path, bool *bytecode, bool *native_arm64)
 {
     int i;
 
@@ -77,6 +77,7 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
     opts->threads = 1;
     *path = NULL;
     *bytecode = false;
+    *native_arm64 = false;
 
     for (i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -90,6 +91,9 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
             opts->dump_ast = true;
         } else if (strcmp(arg, "--bytecode") == 0) {
             *bytecode = true; /* CP-38 : exécution via la VM bytecode */
+        } else if (strcmp(arg, "--native-arm64") == 0) {
+            *bytecode = true; /* CP-68 : natif aarch64, fallback VM */
+            *native_arm64 = true;
         } else if (strcmp(arg, "--io=reactor") == 0) {
             opts->io_reactor = true; /* CP-53 : reacteur IO (PoC) */
         } else if (strcmp(arg, "--io=blocking") == 0) {
@@ -538,6 +542,7 @@ int main(int argc, char **argv)
     char *source;
     size_t len = 0;
     bool bytecode = false;
+    bool native_arm64 = false;
     int parsed;
     int rc;
 
@@ -569,7 +574,8 @@ int main(int argc, char **argv)
         return cmd_run_bc(argv[2]);
     }
 
-    parsed = parse_args(argc, argv, &opts, &path, &bytecode);
+    parsed = parse_args(argc, argv, &opts, &path, &bytecode,
+                        &native_arm64);
     if (parsed != 0) {
         return parsed == 1 ? 0 : 2;
     }
@@ -582,7 +588,9 @@ int main(int argc, char **argv)
                 g_progname, path);
         return 2;
     }
-    rc = sp_run_source_mode(source, path, &opts, opts.dump_ast, bytecode);
+    rc = sp_run_source_native(source, path, &opts, opts.dump_ast, bytecode,
+                              native_arm64);
+
     free(source);
     return rc;
 }

@@ -677,6 +677,67 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
 {
     size_t pc = start_pc;
 
+#ifdef __GNUC__
+    /* CP-67 : dispatch computed-goto (DISCOVERY §37 étape 1). */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wgnu-label-as-value"
+#pragma clang diagnostic ignored "-Wgnu-statement-expression"
+    static void *const dispatch[OP_KIND_COUNT] = {
+        [OP_PUSH_INT] = &&L_OP_PUSH_INT,
+        [OP_PUSH_STR] = &&L_OP_PUSH_STR,
+        [OP_PUSH_NIL] = &&L_OP_PUSH_NIL,
+        [OP_PUSH_TRUE] = &&L_OP_PUSH_TRUE,
+        [OP_PUSH_FALSE] = &&L_OP_PUSH_FALSE,
+        [OP_PUSH_SELF] = &&L_OP_PUSH_SELF,
+        [OP_LOAD_LOCAL] = &&L_OP_LOAD_LOCAL,
+        [OP_STORE_LOCAL] = &&L_OP_STORE_LOCAL,
+        [OP_LOAD_IVAR] = &&L_OP_LOAD_IVAR,
+        [OP_STORE_IVAR] = &&L_OP_STORE_IVAR,
+        [OP_ADD] = &&L_OP_ADD,
+        [OP_SUB] = &&L_OP_SUB,
+        [OP_MUL] = &&L_OP_MUL,
+        [OP_DIV] = &&L_OP_DIV,
+        [OP_MOD] = &&L_OP_MOD,
+        [OP_LT] = &&L_OP_LT,
+        [OP_LE] = &&L_OP_LE,
+        [OP_GT] = &&L_OP_GT,
+        [OP_GE] = &&L_OP_GE,
+        [OP_EQ] = &&L_OP_EQ,
+        [OP_NE] = &&L_OP_NE,
+        [OP_NEG] = &&L_OP_NEG,
+        [OP_NOT] = &&L_OP_NOT,
+        [OP_JMP] = &&L_OP_JMP,
+        [OP_JMP_IF_FALSE] = &&L_OP_JMP_IF_FALSE,
+        [OP_JMP_IF_TRUE] = &&L_OP_JMP_IF_TRUE,
+        [OP_RETURN] = &&L_OP_RETURN,
+        [OP_BREAK] = &&L_OP_BREAK,
+        [OP_NEXT] = &&L_OP_NEXT,
+        [OP_POP] = &&L_OP_POP,
+        [OP_DUP] = &&L_OP_DUP,
+        [OP_DUP2] = &&L_OP_DUP2,
+        [OP_INDEX_SET] = &&L_OP_INDEX_SET,
+        [OP_NEW] = &&L_OP_NEW,
+        [OP_SEND] = &&L_OP_SEND,
+        [OP_SEND_BLOCK] = &&L_OP_SEND_BLOCK,
+        [OP_INDEX] = &&L_OP_INDEX,
+        [OP_ARRAY_LIT] = &&L_OP_ARRAY_LIT,
+        [OP_BLOCK_LIT] = &&L_OP_BLOCK_LIT,
+        [OP_DEF_CLASS] = &&L_OP_DEF_CLASS,
+        [OP_DEF_METHOD] = &&L_OP_DEF_METHOD,
+        [OP_ACTOR_SPAWN] = &&L_OP_ACTOR_SPAWN,
+        [OP_ACTOR_SEND] = &&L_OP_ACTOR_SEND,
+        [OP_ACTOR_RECEIVE] = &&L_OP_ACTOR_RECEIVE,
+        [OP_ACTOR_DRAIN] = &&L_OP_ACTOR_DRAIN,
+        [OP_HALT] = &&L_OP_HALT,
+        [OP_PUSH_DEC] = &&L_OP_PUSH_DEC,
+        [OP_HASH_LIT] = &&L_OP_HASH_LIT,
+        [OP_PUSH_FLOAT] = &&L_OP_PUSH_FLOAT,
+    };
+#pragma clang diagnostic pop
+#define OP_CASE(x) L_##x:
+#else
+#define OP_CASE(x) case x:
+#endif
     for (;;) {
         uint32_t op;
         uint32_t a1, a2;
@@ -689,20 +750,28 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
             return false;
         }
         op = b->bc->code[pc];
+#ifdef __GNUC__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wgnu-label-as-value"
+        if (op >= OP_KIND_COUNT) goto L_OP_DEFAULT;
+        goto *dispatch[op];
+#pragma clang diagnostic pop
+#else
         switch (op) {
-        case OP_HALT:
+#endif
+        OP_CASE(OP_HALT)
             if (stop_at_return) {
                 bc_fail(b, SP_ERR_INTERNAL, 0, 0,
                         "HALT dans un corps de méthode");
                 return false;
             }
             return true;
-        case OP_RETURN:
+        OP_CASE(OP_RETURN)
             if (!stop_at_return) {
                 return true;
             }
             return bc_pop(b, ret);
-        case OP_PUSH_INT:
+        OP_CASE(OP_PUSH_INT)
             if (pc + 2 >= b->bc->code_len) {
                 bc_fail(b, SP_ERR_INTERNAL, 0, 0, "PUSH_INT tronqué");
                 return false;
@@ -716,8 +785,8 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 }
                 pc += 3;
             }
-            break;
-        case OP_PUSH_DEC: /* CP-48 */
+            continue;
+        OP_CASE(OP_PUSH_DEC) /* CP-48 */
             if (pc + 2 >= b->bc->code_len) {
                 bc_fail(b, SP_ERR_INTERNAL, 0, 0, "PUSH_DEC tronqué");
                 return false;
@@ -731,8 +800,8 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 }
                 pc += 3;
             }
-            break;
-        case OP_PUSH_FLOAT: { /* CP-60 */
+            continue;
+        OP_CASE(OP_PUSH_FLOAT) { /* CP-60 */
             uint64_t bits;
             double d;
 
@@ -747,9 +816,9 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 return false;
             }
             pc += 3;
-            break;
+            continue;
         }
-        case OP_PUSH_STR:
+        OP_CASE(OP_PUSH_STR)
             a1 = b->bc->code[pc + 1];
             {
                 uint32_t sym = b->bc->str_const[a1];
@@ -767,20 +836,20 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 }
                 pc += 2;
             }
-            break;
-        case OP_PUSH_NIL:
+            continue;
+        OP_CASE(OP_PUSH_NIL)
             if (!bc_push(b, sp_value_nil())) return false;
             pc += 1;
-            break;
-        case OP_PUSH_TRUE:
+            continue;
+        OP_CASE(OP_PUSH_TRUE)
             if (!bc_push(b, sp_value_bool(true))) return false;
             pc += 1;
-            break;
-        case OP_PUSH_FALSE:
+            continue;
+        OP_CASE(OP_PUSH_FALSE)
             if (!bc_push(b, sp_value_bool(false))) return false;
             pc += 1;
-            break;
-        case OP_PUSH_SELF: {
+            continue;
+        OP_CASE(OP_PUSH_SELF) {
             SpValue self = sp_value_nil();
 
             if (b->frame != NULL) {
@@ -790,9 +859,9 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
             }
             if (!bc_push(b, self)) return false;
             pc += 1;
-            break;
+            continue;
         }
-        case OP_LOAD_LOCAL:
+        OP_CASE(OP_LOAD_LOCAL)
             a1 = b->bc->code[pc + 1];
             {
                 SpValue v;
@@ -805,8 +874,8 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 if (!bc_push(b, v)) return false;
                 pc += 2;
             }
-            break;
-        case OP_STORE_LOCAL:
+            continue;
+        OP_CASE(OP_STORE_LOCAL)
             a1 = b->bc->code[pc + 1];
             {
                 SpValue v;
@@ -819,8 +888,8 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 }
                 pc += 2;
             }
-            break;
-        case OP_LOAD_IVAR:
+            continue;
+        OP_CASE(OP_LOAD_IVAR)
             a1 = b->bc->code[pc + 1];
             {
                 SpObject *self = b->frame != NULL ? b->frame->self
@@ -836,8 +905,8 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 if (!bc_push(b, v)) return false;
                 pc += 2;
             }
-            break;
-        case OP_STORE_IVAR:
+            continue;
+        OP_CASE(OP_STORE_IVAR)
             a1 = b->bc->code[pc + 1];
             {
                 SpObject *self = b->frame != NULL ? b->frame->self
@@ -852,8 +921,8 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 }
                 pc += 2;
             }
-            break;
-        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: {
+            continue;
+        OP_CASE(OP_ADD) OP_CASE(OP_SUB) OP_CASE(OP_MUL) OP_CASE(OP_DIV) OP_CASE(OP_MOD) {
             SpValue x, y, r;
 
             if (!bc_pop(b, &y) || !bc_pop(b, &x) ||
@@ -861,10 +930,10 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 return false;
             }
             pc += 1;
-            break;
+            continue;
         }
-        case OP_LT: case OP_LE: case OP_GT: case OP_GE:
-        case OP_EQ: case OP_NE: {
+        OP_CASE(OP_LT) OP_CASE(OP_LE) OP_CASE(OP_GT) OP_CASE(OP_GE)
+        OP_CASE(OP_EQ) OP_CASE(OP_NE) {
             SpValue x, y, r;
 
             if (!bc_pop(b, &y) || !bc_pop(b, &x) ||
@@ -872,9 +941,9 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 return false;
             }
             pc += 1;
-            break;
+            continue;
         }
-        case OP_NEG: {
+        OP_CASE(OP_NEG) {
             SpValue x;
             int64_t v, r = 0;
 
@@ -886,7 +955,7 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                     return false;
                 }
                 pc += 1;
-                break;
+                continue;
             }
             if (x.tag == SP_VAL_DECIMAL) { /* CP-48 */
                 if (sp_dec_neg(x.as.decimal, &r) != SP_DEC_OK) {
@@ -898,7 +967,7 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                     return false;
                 }
                 pc += 1;
-                break;
+                continue;
             }
             if (!sp_value_as_int(x, &v)) {
                 bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
@@ -914,9 +983,9 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 return false;
             }
             pc += 1;
-            break;
+            continue;
         }
-        case OP_NOT: {
+        OP_CASE(OP_NOT) {
             SpValue x;
 
             if (!bc_pop(b, &x) ||
@@ -924,15 +993,15 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 return false;
             }
             pc += 1;
-            break;
+            continue;
         }
-        case OP_JMP: {
+        OP_CASE(OP_JMP) {
             int64_t d = (int32_t)b->bc->code[pc + 1];
 
             pc = (size_t)((int64_t)pc + 2 + d);
-            break;
+            continue;
         }
-        case OP_JMP_IF_FALSE:
+        OP_CASE(OP_JMP_IF_FALSE)
             a1 = b->bc->code[pc + 1];
             {
                 SpValue v;
@@ -944,8 +1013,8 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                     pc += 2;
                 }
             }
-            break;
-        case OP_JMP_IF_TRUE:
+            continue;
+        OP_CASE(OP_JMP_IF_TRUE)
             a1 = b->bc->code[pc + 1];
             {
                 SpValue v;
@@ -957,15 +1026,15 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                     pc += 2;
                 }
             }
-            break;
-        case OP_POP: {
+            continue;
+        OP_CASE(OP_POP) {
             SpValue v;
 
             if (!bc_pop(b, &v)) return false;
             pc += 1;
-            break;
+            continue;
         }
-        case OP_DUP: {
+        OP_CASE(OP_DUP) {
             if (b->sp == 0) {
                 bc_fail(b, SP_ERR_INTERNAL, 0, 0, "DUP sur pile vide");
                 return false;
@@ -974,9 +1043,9 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 return false;
             }
             pc += 1;
-            break;
+            continue;
         }
-        case OP_DUP2: {
+        OP_CASE(OP_DUP2) {
             if (b->sp < 2) {
                 bc_fail(b, SP_ERR_INTERNAL, 0, 0, "DUP2 sur pile insuffisante");
                 return false;
@@ -986,16 +1055,16 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 return false;
             }
             pc += 1;
-            break;
+            continue;
         }
-        case OP_BREAK:
-        case OP_NEXT: {
+        OP_CASE(OP_BREAK)
+        OP_CASE(OP_NEXT) {
             int64_t d = (int32_t)b->bc->code[pc + 1];
 
             pc = (size_t)((int64_t)pc + 2 + d);
-            break;
+            continue;
         }
-        case OP_INDEX: {
+        OP_CASE(OP_INDEX) {
             SpValue idx, recv, r;
             size_t norm;
 
@@ -1041,9 +1110,9 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
             }
             if (!bc_push(b, r)) return false;
             pc += 1;
-            break;
+            continue;
         }
-        case OP_INDEX_SET: {
+        OP_CASE(OP_INDEX_SET) {
             SpValue val, idx, recv;
 
             if (!bc_pop(b, &val) || !bc_pop(b, &idx) || !bc_pop(b, &recv)) {
@@ -1107,9 +1176,9 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
             }
             if (!bc_push(b, val)) return false;
             pc += 1;
-            break;
+            continue;
         }
-        case OP_ARRAY_LIT:
+        OP_CASE(OP_ARRAY_LIT)
             a1 = b->bc->code[pc + 1];
             {
                 SpArray *arr = sp_array_new(b->arena);
@@ -1135,8 +1204,8 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 if (!bc_push(b, sp_value_array(arr))) return false;
                 pc += 2;
             }
-            break;
-        case OP_HASH_LIT: /* CP-49 : a1 paires (2*a1 valeurs sur la pile) */
+            continue;
+        OP_CASE(OP_HASH_LIT) /* CP-49 : a1 paires (2*a1 valeurs sur la pile) */
             a1 = b->bc->code[pc + 1];
             {
                 SpHash *h = sp_hash_new(b->arena);
@@ -1171,8 +1240,8 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 if (!bc_push(b, sp_value_hash(h))) return false;
                 pc += 2;
             }
-            break;
-        case OP_BLOCK_LIT:
+            continue;
+        OP_CASE(OP_BLOCK_LIT)
             a1 = b->bc->code[pc + 1];
             {
                 SpBlock *blk = sp_arena_alloc(b->arena, sizeof(SpBlock));
@@ -1185,8 +1254,8 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 if (!bc_push(b, sp_value_block(blk))) return false;
                 pc += 2;
             }
-            break;
-        case OP_NEW:
+            continue;
+        OP_CASE(OP_NEW)
             a1 = b->bc->code[pc + 1];
             a2 = b->bc->code[pc + 2];
             {
@@ -1245,20 +1314,20 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 if (!bc_push(b, sp_value_object(obj))) return false;
                 pc += 3;
             }
-            break;
-        case OP_SEND:
+            continue;
+        OP_CASE(OP_SEND)
             a1 = b->bc->code[pc + 1];
             a2 = b->bc->code[pc + 2];
             if (!bc_send(b, pc, a1, a2, false)) return false;
             pc += 3;
-            break;
-        case OP_SEND_BLOCK:
+            continue;
+        OP_CASE(OP_SEND_BLOCK)
             a1 = b->bc->code[pc + 1];
             a2 = b->bc->code[pc + 2];
             if (!bc_send(b, pc, a1, a2, true)) return false;
             pc += 3;
-            break;
-        case OP_DEF_CLASS:
+            continue;
+        OP_CASE(OP_DEF_CLASS)
             a1 = b->bc->code[pc + 1];
             a2 = b->bc->code[pc + 2];
             {
@@ -1275,13 +1344,13 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 }
                 pc += 3;
             }
-            break;
-        case OP_DEF_METHOD:
+            continue;
+        OP_CASE(OP_DEF_METHOD)
             /* enregistré statiquement via method_pc : rien à faire */
             pc += 6;
-            break;
-        case OP_ACTOR_SPAWN: case OP_ACTOR_SEND:
-        case OP_ACTOR_RECEIVE: case OP_ACTOR_DRAIN: {
+            continue;
+        OP_CASE(OP_ACTOR_SPAWN) OP_CASE(OP_ACTOR_SEND)
+        OP_CASE(OP_ACTOR_RECEIVE) OP_CASE(OP_ACTOR_DRAIN) {
             /* CP-43 : délègue aux builtins acteur (comme l'AST) */
             static const char *names[] = { "actor_spawn", "actor_send",
                                            "actor_receive", "actor_drain" };
@@ -1337,13 +1406,19 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                     return false;
                 }
             }
-            break;
+            continue;
         }
+#ifdef __GNUC__
+        L_OP_DEFAULT:
+#else
         default:
+#endif
             bc_fail(b, SP_ERR_INTERNAL, bc_line(b, pc), 0,
                     "opcode inconnu %u", op);
             return false;
+#ifndef __GNUC__
         }
+#endif
     }
 }
 

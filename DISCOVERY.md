@@ -1665,3 +1665,119 @@ append-only de deltas entre les snapshots**.
 - Acteurs : le graphe persistant vit dans l'arène superviseur ; les
   acteurs ne font que des builtins (SP_COPY_UNSUPPORTED inchangé).
 - Déterminisme : replay du WAL dans l'ordre d'append.
+
+## 37 — Faisabilité : traduire le bytecode NINA-78 en natif Apple Silicon (aarch64/M1) ou RISC-V
+
+### 37.1 Point de départ : ce qu'est le bytecode aujourd'hui
+
+- 39 opcodes (`SpOp`, src/codegen.h) sur une stack-machine à pile de
+  `SpValue` (union taguée 16 octets, src/value.h) : pushes de
+  constantes, arithmétique/comparaisons, sauts relatifs, appels
+  `OP_SEND`/`OP_SEND_BLOCK` par symbole, `OP_NEW`, littéraux
+  Array/Hash, définitions class/méthode, opcodes acteurs
+  (`OP_ACTOR_SPAWN/SEND/RECEIVE/DRAIN`), `OP_PUSH_DEC` (mantisse
+  int64 échelle 10^9), `OP_PUSH_FLOAT` (bits du double).
+- Le `.nbc` (CP-40) est ce flux + les pools (ints, strings, names,
+  debug lines) sérialisé — un format de fichier stable et portable.
+- La VM (`src/bcvm.c`, ~1550 lignes) est un switch C sur les opcodes ;
+  tout l'état sémantique (objets, strings, classes, acteurs) vit dans
+  l'arène monotone, tous les appels passent par `sp_builtin_dispatch`
+  ou `bc_dispatch_object`.
+
+### 37.2 Ce qui rend la traduction native *facile*
+
+- **Pas de GC** : arène monotone, aucun free, aucun write barrier, aucun
+  pointeur qui bouge. Le code natif n'a aucune barrière à émettre —
+  c'est plus simple que de compiler Ruby/YARV ou BEAM.
+- **Valeurs auto-descriptives** : `SpValue` est une struct C fixe ; le
+  tag-check est un cmp natif. Les opcodes arithmétiques entiers se
+  traduisent 1:1 en instructions machine (add/sub/mul, cmp+branch).
+- **Sauts relatifs u32** : mapping direct vers des branchements natifs,
+  aucun fixup de relocation complexe (le bytecode est plat, pas de
+  pointeurs dans le code).
+- **Runtime C réutilisable tel quel** : `OP_SEND`, acteurs, builtins,
+  arène, MasgPack, Graph, Property sont déjà du C portable. Le natif
+  n'a à traduire que la *colonne vertébrale* (push/load/store/arith/
+  sauts/appels de blocs), et appelle le runtime pour le reste.
+- **Cible double identique** : aarch64 (Apple clang) et RISC-V
+  (rv64gc, clang/gcc) sont tous deux des cibles de premier rang de
+  LLVM — émettre du C ou du LLVM IR couvre les deux sans effort
+  spécifique.
+
+### 37.3 Ce qui est *coûteux*
+
+- **Dispatch dynamique** : `OP_SEND` = lookup symbolique + dispatch
+  builtin/method. En natif, on garde l'appel runtime (indirect call
+  C) — l'inlining de méthodes est un chantier séparé (profil-guided ou
+  devirtualisation sur classes scellées), pas un prérequis.
+- **Opcodes acteurs** : `OP_ACTOR_*` doit appeler le scheduler C
+  (`sp_scheduler_*`) — inchangé, ce sont des appels de fonction
+  ordinaires vers le runtime.
+- **Deux backends à maintenir** : chaque nouvel opcode doit être
+  ajouté au switch C *et* au backend natif. Mitigation : un seul
+  générateur qui produit du C embarqué (voir 37.4 option B) plutôt
+  qu'un assembleur maison.
+
+### 37.4 Options évaluées
+
+| Option | Principe | aarch64 M1 | RISC-V rv64 | Verdict |
+|---|---|---|---|---|
+| A. Threaded code / computed goto | `goto *table[op]` — déjà faisable en C portable | oui | oui | **gratuit, prendre maintenant** (x1.1–1.3 sur la boucle de dispatch) |
+| B. Émettre du C embarqué | `compile` génère un .c avec un switch traduit + runtime linké, `cc` compile | oui (clang) | oui (gcc/clang) | **recommandé** — réutilise CP-32, portable, debuggable, zéro nouvel assembleur |
+| C. Émission binaire directe aarch64 | mini-assembleur maison, opcodes chauds en registres | oui | non (ISA différent) | faisable (~39 opcodes, la plupart triviales) mais 2 backends à maintenir ; garder pour plus tard |
+| D. LLVM IR -> natif | émettre du bitcode/IR, laisser clang faire aarch64/riscv | oui | oui | bon compromis si on veut du vrai JIT/AOT optimisé ; dépendance LLVM lourde |
+| E. WASM | bytecode -> wasm, exécution wasmtime | via wasm | via wasm | portable mais pas "natif" ; utile pour le web, pas pour M1/RISC-V bare-metal |
+
+### 37.5 Faisabilité chiffrée
+
+- **aarch64 (M1)** : très faisable. L'ISA couvre tout (arith int64,
+  float64 via FP registers, branchements relatifs larges). Le runtime C
+  compile déjà avec clang arm64. Option B aujourd'hui, option C/D
+  ensuite. Attendu : le 100k while passe de ~8 ms à ~2–4 ms (borne
+  CRuby 3.4 ms), le 100k actors reste dominé par le scheduler C.
+- **RISC-V rv64gc** : equally faisable, ISA encore plus régulier
+  (moins de modes d'adressage spéciaux que aarch64). Mêmes options ;
+  cible privilégiée pour du bare-metal/embarqué (QEMU rv64 pour les
+  tests CI). Aucun obstacle spécifique identifié.
+- **Blocs/acteurs en natif pur** : pas prioritaire — le coût mesuré
+  (0.7 µs/acteur) est dans la mailbox, pas dans l'interprétation.
+
+### 37.6 Recommandation
+
+1. **Court terme** : option A (computed goto dans bcvm.c) + option B
+   (`compile --native` = C embarqué + `cc -O2 -arch arm64` / `--target=riscv64`).
+   Couvre M1 et RISC-V avec un seul chemin de code.
+2. **Moyen terme** : option C pour les ~15 opcodes chauds (push/load/
+   arith/sauts) en registres aarch64, fallback runtime pour le reste —
+   seulement si les benchmarks le justifient.
+3. **Ne pas faire** : réécrire le runtime (arène, acteurs, builtins) en
+   assembleur — aucun gain, perte de portabilité.
+
+### 37.7 Risques
+
+- Divergence sémantique entre VM switch et backend natif -> mitiger par
+  les mêmes suites golden (`tests/run_golden_bc.sh`) exécutées contre
+  le binaire natif.
+- `SpValue` 16 octets : sur aarch64/riscv, passer par registres (x0–x7)
+  pour les appels runtime, pile machine pour la stack VM — pas de piège
+  d'alignement (SpValue contient un double, alignement 8 respecté).
+- Floats/decimals : aarch64 et rv64gc ont tous deux du FP double
+  hardware ; `OP_PUSH_FLOAT`/`OP_PUSH_DEC` restent des pushes de
+  constantes, aucun calcul flottant natif à traduire.
+
+### 37.8 Addendum — test réel sur M1 (arm64) et état RISC-V
+
+- **arm64 (Apple clang 21, macOS arm64)** : vérifié de bout en bout.
+  `make test`, golden CLI + golden bytecode : TOUT OK.
+  `NINA-78 compile bench.rb -o bench` produit un exécutable
+  **Mach-O 64-bit arm64** (224 Ko) qui tourne nativement.
+  100k while en `clock_ms()` in-process : AST 12 ms, **--bytecode
+  6 ms**, binaire compilé 12 ms (le `compile` CP-32 embarque la source
+  et tourne en AST — le mode bytecode reste le plus rapide).
+- **RISC-V** : le clang Apple n'a pas de backend RISC-V
+  (`No available targets are compatible with triple riscv64...`),
+  aucun cross-compiler riscv installé, et seul `qemu-system-riscv64`
+  est présent (émulation système, pas user-mode). Aucun obstacle de
+  code : le runtime est du C17 standard, un `riscv64-unknown-elf-gcc`
+  (brew) ou un LLVM avec cible riscv suffira. À faire sur une machine
+  équipée de la chaîne riscv.
