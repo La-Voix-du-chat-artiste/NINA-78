@@ -1436,3 +1436,47 @@ comme `SpHash` l'est pour CP-49, plutôt qu'un Hash de Hash Nina ?
   (binaire, CP-59).
 - Erreurs nommées : id inconnu -> `SP_ERR_INDEX`, type d'arête inconnu
   -> `SP_ERR_NAME`, fichier corrompu -> `SP_ERR_IO`.
+
+## 33 — MasgPack : sérialisation binaire façon MessagePack, types NINA-78 uniquement (CP-63)
+
+### 33.1 Le constat
+
+CP-62 a posé une sérialisation binaire *interne* au graphe (`NGB1`).
+Il manque un format **générique** pour toutes les valeurs NINA-78 —
+l'équivalent de MessagePack — pour persister n'importe quelle valeur
+(props, résultats, snapshots) via `write_file`/`read_file` (CP-59).
+
+### 33.2 Portée : uniquement les types NINA-78
+
+| Type NINA-78 | Encodage MasgPack |
+|---|---|
+| nil | `0xc0` |
+| bool | `0xc2` / `0xc3` |
+| int64 | fixint / int64 `0xd3` (signé, comme msgpack) |
+| float (CP-60) | float64 `0xcb` |
+| décimal COBOL (CP-48) | **ext type** `0xd8` (ext8, type 0x01) : mantissa int64 — exact, pas de perte |
+| string | fixstr / str8 `0xd9` / str16 `0xda` (octets bruts, binaire-compris) |
+| array | fixarray / array16 `0xdc` / array32 `0xdd`, éléments récursifs |
+| hash | fixmap / map16 `0xde` / map32 `0xdf`, clés String uniquement (LIM-051) |
+| graph / objet / classe / bloc | **`SP_ERR_UNSUPPORTED`** — jamais sérialisé (LIM-063, CP-25) |
+
+### 33.3 API proposée
+
+- `MasgPack.pack(v) -> String` (octets binaires) ; `SP_ERR_UNSUPPORTED`
+  pour graph/objet/classe/bloc, `SP_ERR_LIMIT` si > 4 GiB (u32).
+- `MasgPack.unpack(str) -> valeur` ; octet de tête inconnu ou buffer
+  tronqué -> `SP_ERR_IO` (fichier corrompu, même code que Graph.load).
+- Persistance : `write_file("x.mp", MasgPack.pack(v))` /
+  `MasgPack.unpack(read_file("x.mp"))`.
+- Déterministe, little-endian (spec msgpack), profondeur bornée
+  `SP_COPY_DEPTH_MAX`-style -> `SP_ERR_LIMIT`.
+
+### 33.4 Contrat proposé (CP-63)
+
+- `src/masgpack.{h,c}` (encode/decode en arène, 100 % check-alloc) ;
+  builtins `MasgPack.pack`/`MasgPack.unpack` (pseudo-classe sentinelle,
+  comme `Graph` CP-62) ; deep-copy inter-arènes OK (résultat scalaire/
+  conteneur copiable).
+- Tests golden : round-trip de chaque type + structures imbriquées +
+  fichier sur disque ; erreurs (type interdit, buffer tronqué) ;
+  rejoué en bytecode.

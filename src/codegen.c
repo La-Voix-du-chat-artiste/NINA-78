@@ -559,6 +559,26 @@ static bool cg_expr(Cg *g, SpNodeId id)
             /* CP-62 : pseudo-classe native "Graph" (sentinelle -2) :
              * Graph.new / Graph.load compilés comme appels builtin sans
              * récepteur (récepteur nil + OP_SEND, géré dans bcvm). */
+            if (rn->ival == -3) {
+                /* CP-63 : MasgPack.pack/unpack -> builtin de même nom */
+                uint32_t sym;
+
+                if (!cg_sym(g, n, &sym)) {
+                    return false;
+                }
+                if (!cg_op(g, OP_PUSH_NIL, n)) {
+                    return false;
+                }
+                for (c = rn->next_sibling; c != SP_NODE_INVALID;
+                     c = sp_ast_get(g->ast, c)->next_sibling) {
+                    if (!cg_expr(g, c)) {
+                        return false;
+                    }
+                    argc++;
+                }
+                return cg_op(g, OP_SEND, n) && cg_u32(g, sym) &&
+                       cg_u32(g, (uint32_t)argc);
+            }
             if (rn->ival == -2) {
                 uint32_t sym;
                 /* "new" -> builtin "Graph" ; "load" -> builtin "load" */

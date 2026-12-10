@@ -228,6 +228,21 @@ h = Graph.load("social.ngb")
   arena and actors access it through builtins (same discipline as the
   shared read-only AST).
 
+## MasgPack: binary serialization for any value (CP-63)
+
+`MasgPack` serializes any NINA-78 value to MessagePack-format bytes
+(little-endian), including exact COBOL decimals (ext8 type `0x01`) and
+IEEE 754 floats:
+
+```ruby
+s = MasgPack.pack({"name" => "Ana", "score" => 9.5f, "balance" => 0.1})
+write_file("doc.mp", s)                 # persist (CP-59)
+v = MasgPack.unpack(read_file("doc.mp")) # => identical value
+```
+
+Graphs/objects/classes/blocks are refused (`SP_ERR_UNSUPPORTED`) —
+never serialized, same rule as actor message passing.
+
 ## Compiler & bytecode
 
 `NINA-78 compile app.rb -o app` embeds the interpreter in a standalone C

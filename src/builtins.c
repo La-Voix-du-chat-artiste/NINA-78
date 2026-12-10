@@ -5,6 +5,7 @@
 #include "decimal.h"
 #include "graph.h"
 #include "hash.h"
+#include "masgpack.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -1402,6 +1403,56 @@ static bool fn_g_save(SpBuiltinCtx *x)
     return true;
 }
 
+/* CP-63 : MasgPack.pack(v) -> String binaire ; MasgPack.unpack(s) -> v.
+ * Appelés via la pseudo-classe sentinelle -3 (comme Graph -2). */
+static bool fn_mp_pack(SpBuiltinCtx *x)
+{
+    SpString *out = NULL;
+    SpMpStatus st = sp_mp_encode(x->arena, x->args[0], &out);
+
+    if (st != SP_MP_OK) {
+        sp_diag_set(x->diag,
+                    st == SP_MP_UNSUPPORTED ? SP_ERR_UNSUPPORTED
+                    : st == SP_MP_LIMIT      ? SP_ERR_LIMIT
+                                             : SP_ERR_OUT_OF_MEMORY,
+                    x->line, x->col,
+                    st == SP_MP_UNSUPPORTED
+                        ? "MasgPack.pack: type non serialisable (graph/"
+                          "objet/classe/bloc)"
+                        : st == SP_MP_LIMIT
+                              ? "MasgPack.pack: profondeur ou taille max"
+                              : "budget d'arene epuise (MasgPack.pack)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+static bool fn_mp_unpack(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpValue out;
+    SpMpStatus st;
+
+    if (!sp_value_as_string(x->args[0], &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "MasgPack.unpack attend une chaine (octets)");
+        return false;
+    }
+    st = sp_mp_decode(x->arena, s->bytes, s->len, &out);
+    if (st != SP_MP_OK) {
+        sp_diag_set(x->diag,
+                    st == SP_MP_IO ? SP_ERR_IO : SP_ERR_OUT_OF_MEMORY,
+                    x->line, x->col,
+                    st == SP_MP_IO
+                        ? "MasgPack.unpack: buffer tronque ou tag inconnu"
+                        : "budget d'arene epuise (MasgPack.unpack)");
+        return false;
+    }
+    *x->out = out;
+    return true;
+}
+
 static bool fn_to_s(SpBuiltinCtx *x)
 {
     char buf[32];
@@ -2389,6 +2440,9 @@ static const SpBuiltinInfo k_builtins[] = {
     { "bfs",        3, SP_RECV_GRAPH, 2, 2, fn_g_bfs,        NULL },
     { "size",       4, SP_RECV_GRAPH, 0, 0, fn_g_size,       NULL },
     { "save",       4, SP_RECV_GRAPH, 1, 1, fn_g_save,       NULL },
+    /* CP-63 : MasgPack (pseudo-classe sentinelle -3) */
+    { "pack",   4, SP_RECV_NONE, 1, 1, fn_mp_pack,   NULL },
+    { "unpack", 6, SP_RECV_NONE, 1, 1, fn_mp_unpack, NULL },
 
     /* CP-30 : to_s (conversion chaîne, ex. Content-Length) */
     { "to_s", 4, SP_RECV_NONE, 1, 1, fn_to_s, NULL },

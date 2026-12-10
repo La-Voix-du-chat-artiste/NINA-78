@@ -894,3 +894,19 @@ Source : `ACTOR_GC_CODING_PLAN.md` §4 (option 2, DISCOVERY.md §26.3).
 - Bugs attrapés en route : wild write via `put_str(p + 1, ...)` (char**
   rvalue) dans la sérialisation ; section arêtes écrite avant les nœuds
   cibles au load.
+
+## CP-63 — MasgPack : sérialisation binaire façon MessagePack (DISCOVERY §33, MASGPACK_CODING_PLAN.md)
+
+- `src/masgpack.{h,c}` (nouveau) : encodeur/décodeur récursifs 100 %
+  arène, little-endian ; nil/bool/int64 (fixint ou 0xd3)/float64 0xcb/
+  décimal ext8 0x01 (mantissa int64 exacte)/fixstr-str8-16-32/
+  fixarray-array16-32/fixmap-map16-32 (clés String). Profondeur bornée
+  SP_COPY_DEPTH_MAX. Graph/objet/classe/bloc -> SP_MP_UNSUPPORTED.
+- Builtins `MasgPack.pack`/`MasgPack.unpack` via pseudo-classe
+  sentinelle -3 (resolve/eval/codegen/bcvm, comme Graph -2).
+- Tests : `tests/golden/core_masgpack.rb` (round-trip tous types +
+  imbrication + fichier disque via CP-59), `tests/errors/
+  masgpack_truncated.rb` (SP_ERR_IO), `masgpack_unsupported.rb`
+  (SP_ERR_UNSUPPORTED). `make test` (29), `test-asan` (29),
+  `check-alloc`, `run_golden_bc.sh` : TOUT OK.
+- Docs : `docs/grammar.md` §12, LIM-064.

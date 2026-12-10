@@ -67,6 +67,9 @@ check "erreur float invalide"  4  "" "SP_ERR_SYNTAX"     "$B tests/errors/float_
 # CP-62 : Graph natif — id inconnu et fichier corrompu.
 check "erreur graph id inconnu" 10 "" "SP_ERR_INDEX"     "$B tests/errors/graph_bad_id.rb"
 check "erreur graph load corrompu" 3 "" "SP_ERR_IO"      "$B tests/errors/graph_load_corrupt.rb"
+# CP-63 : MasgPack — buffer tronqué et type non sérialisable.
+check "erreur masgpack tronque"  3 "" "SP_ERR_IO"         "$B tests/errors/masgpack_truncated.rb"
+check "erreur masgpack type"     5 "" "SP_ERR_UNSUPPORTED" "$B tests/errors/masgpack_unsupported.rb"
 # CP-26 : `each` existe mais exige un bloc attaché (acteur-par-élément).
 check "erreur each sans bloc"   5  "" "Array#each exige un bloc" "$B tests/errors/arrays_each.rb"
 check "erreur ordre string msg" 5  "" "comparaison d'ordre" "$B tests/errors/strings_order.rb"

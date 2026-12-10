@@ -1200,6 +1200,31 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
         return false;
     }
     if (recv->kind == SP_NODE_CLASS_REF) {
+        /* CP-63 : sentinelle -3 = pseudo-classe "MasgPack" : pack /
+         * unpack sont des builtins sans récepteur. */
+        if (recv->ival == -3) {
+            SpValue *args = NULL;
+            SpBuiltinStatus st;
+            bool ok = false;
+
+            if (argc > 0 && !eval_args(ev, n, 1, argc, &args)) {
+                return false;
+            }
+            st = sp_builtin_dispatch(ev->arena, ev->diag, n->text,
+                                     n->text_len, false, sp_value_nil(),
+                                     args, argc, n->line, n->col, out,
+                                     &ok, ev->actors, ev->current_actor,
+                                     ev->ast, n->block);
+            if (st == SP_BUILTIN_NONE) {
+                fail_node(ev, SP_ERR_NAME, n,
+                          "methode 'MasgPack.%.*s' inconnue (pack/unpack "
+                          "seuls)",
+                          n->text != NULL ? (int)n->text_len : 0,
+                          n->text != NULL ? n->text : "");
+                return false;
+            }
+            return st == SP_BUILTIN_ARITY ? false : ok;
+        }
         /* CP-62 : sentinelle -2 = pseudo-classe "Graph" (natif C). */
         if (recv->ival == -2) {
             if (n->text_len == 3 && memcmp(n->text, "new", 3) == 0) {

@@ -804,6 +804,12 @@ static bool walk_expr(SpResolver *r, SpNodeId e, const SpScope *sc,
             n->ival = -2;
             return true;
         }
+        /* CP-63 : pseudo-classe native "MasgPack" (sentinelle -3). */
+        if (strlen(nb) == 8 && memcmp(nb, "MasgPack", 8) == 0) {
+            n->op = (uint32_t)SP_RSLT_CLASS;
+            n->ival = -3;
+            return true;
+        }
         ci = sp_resolve_class_by_name(r->prog, sym);
         if (ci < 0) {
             fail_node(r, SP_ERR_NAME, n, "classe '%s' inconnue", nb);

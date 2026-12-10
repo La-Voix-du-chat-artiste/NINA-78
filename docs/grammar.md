@@ -508,3 +508,18 @@ builtins. Pas de suppression au MVP.
 | `Graph.load(path)` | charge un graphe sérialisé | `SP_ERR_IO` (3) si corrompu/tronqué |
 
 Exemple : `tests/golden/core_graph_native.rb` (CRUD + BFS + save/load).
+
+## 12. MasgPack : sérialisation binaire (CP-63)
+
+Format MessagePack (little-endian) limité aux types NINA-78
+(DISCOVERY.md §33). Le décimal COBOL est encodé en ext8 type `0x01`
+(mantissa int64, exact). Graph/objet/classe/bloc : refusés.
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `MasgPack.pack(v)` | valeur -> String d'octets binaires | `SP_ERR_UNSUPPORTED` (5) type interdit, `SP_ERR_LIMIT` (16) profondeur/taille, `SP_ERR_OUT_OF_MEMORY` (17) |
+| `MasgPack.unpack(s)` | octets -> valeur | `SP_ERR_IO` (3) buffer tronqué/tag inconnu, `SP_ERR_TYPE` (7) |
+
+Persistance : `write_file("x.mp", MasgPack.pack(v))` +
+`MasgPack.unpack(read_file("x.mp"))`. Exemple :
+`tests/golden/core_masgpack.rb`.
