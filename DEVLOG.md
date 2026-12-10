@@ -987,3 +987,11 @@ existantes) à égalité 32 ms des deux côtés. README + DEVLOG à jour.
   le pattern, et les règles de sûreté (pas de pointeur mutable partagé,
   un propriétaire par fichier, transaction dans le bloc, blocs AST).
 - README : entrée dans la documentation map.
+
+### CP-64 — addendum 5 : README, phase 5 = read+change+write+re-read disque
+
+La phase 5 du benchmark force le disque à chaque round (read →
+1k upd → write → re-read) : MasgPack 14,9 ms/round vs Marshal
+54,8 ms/round (10 rounds : 149 ms vs 548 ms ; 100 rounds via
+Property.update : 1 391 ms, RSS plat 86 Mo vs CRuby 5 619 ms).
+README corrigé en conséquence.

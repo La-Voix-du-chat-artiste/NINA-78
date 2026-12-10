@@ -180,6 +180,13 @@ amortized thanks to dynamic rehashing (buckets double at load factor 4);
 the commit is MasgPack encode+write (~22 ms for 310k entries) vs
 Marshal dump (~86–228 ms).
 
+**Phase 5 with disk forced (read → change → write → re-read each
+round, 100k-key store)**: MasgPack round-trip **14.9 ms/round** vs
+Marshal **54.8 ms/round** (10 rounds: 149 ms vs 548 ms; 100 rounds via
+`Property.update` actors: **1 391 ms, RSS flat 86 MB** vs CRuby
+5 619 ms) — the serialization format, not the in-memory hash, is what
+separates the two.
+
 ## Web: REGAL (Rack-like, MVC à la Camping)
 
 ```ruby
