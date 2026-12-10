@@ -956,3 +956,10 @@ Source : `ACTOR_GC_CODING_PLAN.md` §4 (option 2, DISCOVERY.md §26.3).
   **~295 ms / 182 Mo / 5,1 Mo** vs CRuby **337 ms / 114 Mo / 5,6 Mo**.
 - `make test` (29), `run_golden.sh`, `run_golden_bc.sh`, `check-alloc` :
   TOUT OK.
+
+### CP-64 — addendum 2 : phase 5 du benchmark (100 × 1k updates)
+
+Benchmark 5 phases (250k ins / 60k upd / 40k del / 100k ins / 100×1k upd,
+final 310 000) : NINA **276 ms / 213 Mo / 5,1 Mo** vs CRuby PStore
+**360 ms / 114 Mo / 5,6 Mo**. Phase 5 (updates pointés de clés
+existantes) à égalité 32 ms des deux côtés. README + DEVLOG à jour.

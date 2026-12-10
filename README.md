@@ -170,11 +170,14 @@ puma's 3 895 / 4 948. Scripts: `tests/run_www_bench.sh`,
 
 **Property vs CRuby PStore (one transaction, peak RSS via
 `/usr/bin/time -l`)**: 250k insert → 60k update → 40k delete → 100k
-insert, final size 310 000 on both — NINA-78 Property **~295 ms /
-182 MB / 5.1 MB file** vs CRuby 4.0.10 PStore **337 ms / 114 MB /
-5.6 MB**. Per phase (ms): insert 250k 139 vs 144, update 60k 46 vs 20,
-delete 40k 26 vs 17, insert 100k 68 vs 70. Hash inserts are O(1)
-amortized thanks to dynamic rehashing (buckets double at load factor 4).
+insert → 100×1k point updates, final size 310 000 on both — NINA-78
+Property **276 ms / 213 MB / 5.1 MB file** vs CRuby 4.0.10 PStore
+**360 ms / 114 MB / 5.6 MB**. Per phase (ms): insert 250k **121** vs
+137, update 60k 33 vs **19**, delete 40k 22 vs **16**, insert 100k
+**55** vs 74, 100×1k updates 32 vs **32**. Hash inserts are O(1)
+amortized thanks to dynamic rehashing (buckets double at load factor 4);
+the commit is MasgPack encode+write (~22 ms for 310k entries) vs
+Marshal dump (~86–228 ms).
 
 ## Web: REGAL (Rack-like, MVC à la Camping)
 
