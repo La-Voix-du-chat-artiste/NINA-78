@@ -910,3 +910,49 @@ Source : `ACTOR_GC_CODING_PLAN.md` §4 (option 2, DISCOVERY.md §26.3).
   (SP_ERR_UNSUPPORTED). `make test` (29), `test-asan` (29),
   `check-alloc`, `run_golden_bc.sh` : TOUT OK.
 - Docs : `docs/grammar.md` §12, LIM-064.
+
+## CP-64 — Property : persistance clé-valeur façon PStore, adossée à MasgPack (DISCOVERY §34, PROPERTY_CODING_PLAN.md)
+
+- `src/property.{h,c}` (nouveau) : `SpProperty { path, SpHash *data }`,
+  100 % arène ; fichier = `PRP1` + MasgPack.pack(hash) (CP-63, aucun
+  codec maison) ; `sp_property_load` (fichier absent = store vide,
+  en-tête invalide/tronqué = SP_PROP_IO), `sp_property_save` (écriture
+  `path.tmp` + `rename`, atomique). `SP_VAL_PROPERTY` : identité,
+  `SP_COPY_UNSUPPORTED` entre arènes (comme Graph CP-62).
+- `src/hash.{h,c}` : `sp_hash_delete` (déliage seau + ordre d'insertion),
+  `sp_hash_keys` (Array des clés, ordre d'insertion).
+- Pseudo-classe sentinelle -4 (resolve/eval/codegen/bcvm) :
+  `Property.new(path)` ; méthodes d'instance `fetch`, `has_key`
+  (`?` non lexable), `delete`, `keys`, `size`, `save` ;
+  `p["k"]`/`p["k"] = v` (index read/write AST + OP_INDEX/OP_INDEX_SET
+  bytecode, save auto façon PStore hors transaction) ;
+  `p.transaction { |t| ... }` en AST (bloc exécuté avec le store, save
+  si succès, aucun save si exception — LIM-065 en bytecode).
+- Tests : `tests/golden/core_property.rb` (rejoué en bytecode),
+  `tests/property_transaction.rb` (AST seul), `tests/errors/
+  property_corrupt.rb` (SP_ERR_IO). `make test` (29), `test-asan` (29),
+  `check-alloc`, `run_golden.sh`, `run_golden_bc.sh` : TOUT OK.
+- Docs : `docs/grammar.md` §13, LIM-065.
+
+### CP-64 — addendum : rehash dynamique du Hash, arène à croissance auto, benchmarks
+
+- **Hash (CP-49) : rehash dynamique** — `SP_HASH_BUCKETS` 256 fixe
+  rendait l'insertion O(n²) au-delà de ~1k entrées (chaînes de ~390
+  nœuds à 100k). Les seaux doublent maintenant au facteur de charge 4
+  (plafond 2²⁰), relink via la liste d'insertion ; 100k insertions de
+  clés neuves : 717 ms -> **45 ms**.
+- **Arène à croissance automatique (CP-64)** — `SpArena.max_budget` +
+  `sp_arena_set_max()` : budget 64 Mo -> croissance ×2 jusqu'à 256 Mo
+  par défaut (`--heap-max-bytes=N`) ; `--heap-bytes=N` fige le plafond
+  (max = N, comportement strict antérieur) ; arènes d'acteurs toujours
+  plafonnées (`--actor-heap-bytes` = plafond strict, test golden
+  "acteur hors arene" toujours 17).
+- **Property#transaction corrigé** — `in_tx` : les `[]=`/`delete` dans
+  un bloc de transaction n'auto-savent plus (O(n²) + OOM à 100k) ;
+  save unique au commit, façon PStore.
+- **Benchmarks Property vs CRuby 4.0.10 PStore** (1 transaction, macOS
+  arm64, `/usr/bin/time -l`) : 100k writes 51 ms vs 74.8 ms ; workload
+  250k ins / 60k upd / 40k del / 100k ins (final 310 000) : NINA
+  **~295 ms / 182 Mo / 5,1 Mo** vs CRuby **337 ms / 114 Mo / 5,6 Mo**.
+- `make test` (29), `run_golden.sh`, `run_golden_bc.sh`, `check-alloc` :
+  TOUT OK.

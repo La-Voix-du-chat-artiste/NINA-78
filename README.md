@@ -168,6 +168,14 @@ read-only arena (shared AST + literals) is never collected.
 puma's 3 895 / 4 948. Scripts: `tests/run_www_bench.sh`,
 `tests/run_reqsec_bench.sh`.
 
+**Property vs CRuby PStore (one transaction, peak RSS via
+`/usr/bin/time -l`)**: 250k insert → 60k update → 40k delete → 100k
+insert, final size 310 000 on both — NINA-78 Property **~295 ms /
+182 MB / 5.1 MB file** vs CRuby 4.0.10 PStore **337 ms / 114 MB /
+5.6 MB**. Per phase (ms): insert 250k 139 vs 144, update 60k 46 vs 20,
+delete 40k 26 vs 17, insert 100k 68 vs 70. Hash inserts are O(1)
+amortized thanks to dynamic rehashing (buckets double at load factor 4).
+
 ## Web: REGAL (Rack-like, MVC à la Camping)
 
 ```ruby
@@ -243,6 +251,23 @@ v = MasgPack.unpack(read_file("doc.mp")) # => identical value
 Graphs/objects/classes/blocks are refused (`SP_ERR_UNSUPPORTED`) —
 never serialized, same rule as actor message passing.
 
+## Property: PStore-style persistent key-value store (CP-64)
+
+`Property` is a Hash persisted to a single file (`PRP1` + MasgPack
+bytes), Ruby-PStore-style — atomic save via temp file + rename, one
+owning actor per file:
+
+```ruby
+p = Property.new("data.prp")   # missing file = empty store
+p["name"] = "nina"             # []= saves automatically
+p["n"] = 42
+puts(p.fetch("n"))             # => 42
+puts(p.has_key("name"))        # => true
+p.transaction { |t| t["tx"] = 99 }  # saved only if the block succeeds
+q = Property.new("data.prp")   # reloads from disk
+puts(q["tx"])                  # => 99
+```
+
 ## Compiler & bytecode
 
 `NINA-78 compile app.rb -o app` embeds the interpreter in a standalone C
@@ -254,8 +279,10 @@ to a future native backend (LLVM / RISC-V).
 ## Memory model
 
 One monotone arena per VM owns **all** memory (`make check-alloc`
-proves no `malloc` outside `arena.c`): zero use-after-free, hard
-`--heap-bytes` ceiling with clean `SP_ERR_OUT_OF_MEMORY`. On top of it,
+proves no `malloc` outside `arena.c`): zero use-after-free, clean
+`SP_ERR_OUT_OF_MEMORY` at the ceiling. The arena starts at 64 MB and
+**auto-grows up to 256 MB** by default (`--heap-max-bytes=N` tunes the
+cap; `--heap-bytes=N` keeps a hard fixed ceiling). On top of it,
 a **per-actor GC** (CP-57): one-shot message transfer, a young arena
 recycled each scheduler turn, and a conservative local mark-sweep of
 each actor's main arena (`--actor-gc-bytes=N`, metrics

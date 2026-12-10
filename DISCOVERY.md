@@ -1480,3 +1480,68 @@ l'équivalent de MessagePack — pour persister n'importe quelle valeur
 - Tests golden : round-trip de chaque type + structures imbriquées +
   fichier sur disque ; erreurs (type interdit, buffer tronqué) ;
   rejoué en bytecode.
+
+## 34 — Property : persistance clé-valeur transactionnelle façon PStore, adossée à MasgPack (CP-64)
+
+### 34.1 Le constat
+
+CP-59 (write_file/read_file binaires) + CP-63 (MasgPack) donnent les
+briques brutes de la persistance : lire/écrire des octets, sérialiser
+n'importe quelle valeur. Il manque la **couche sémantique** : un
+stock clé-valeur durable, transactionnel, inspiré du `PStore` de Ruby —
+sans shared memory, sans lock externe, 100 % arène.
+
+### 34.2 Ce que PStore apporte (et ce qu'on retient)
+
+- Fichier unique, mis à jour **transactionnellement** : lecture,
+  modification en mémoire, réécriture atomique (fichier temporaire +
+  renommage) — un crash ne laisse jamais un fichier à moitié écrit.
+- Clés = String, valeurs = n'importe quel objet sérialisable.
+- `transaction { |p| p["k"] = v ; p.fetch("k") }` avec `abort` pour
+  annuler ; mode « ultra_safe » (fsync) optionnel.
+- En NINA-78, pas de multi-thread : la « transaction » protège surtout
+  contre les crashs mid-write et contre deux acteurs qui voudraient
+  écrire le même fichier — d'où la règle : **un seul acteur propriétaire
+  du fichier Property**, les autres passent par messages (CP-50..52).
+
+### 34.3 Sérialisation : MasgPack, pas un format maison
+
+Le fichier Property n'est PAS un nouveau format binaire : c'est une
+**table de hachage sérialisée en MasgPack** (CP-63) — un Hash
+`String -> valeur` packé via `MasgPack.pack`, précédé d'un petit
+en-tête magique + version (`PRP1`) pour détecter un fichier corrompu
+ou étranger (`SP_ERR_IO`, même code que `MasgPack.unpack` tronqué).
+Avantage : zéro nouveau codec, les valeurs (y compris décimales COBOL
+exactes, floats, tableaux, hashes imbriqués) gardent leur sémantique ;
+graph/objet/classe/bloc restent interdits (`SP_ERR_UNSUPPORTED`).
+
+### 34.4 Contrat proposé (CP-64)
+
+- `p = Property.new("path.prp")` — ouvre (ou crée) le fichier ;
+  fichier absent -> store vide ; en-tête invalide -> `SP_ERR_IO`.
+- `p["key"] = value` — écrit en mémoire (Hash interne), sérialisable
+  seulement (`SP_ERR_UNSUPPORTED` sinon).
+- `p["key"]`, `p.fetch("key")`, `p.has_key("key")` (`?` n'est pas
+  lexable), `p.delete("key")`,
+  `p.keys` -> Array de String, `p.size` -> int.
+- `p.save` — réécriture atomique : `write_file("path.prp.tmp", ...)`
+  puis renommage ; `SP_ERR_IO` si l'écriture échoue. (Le renommage
+  atomique pourra arriver avec CP-59 étendu ; en attendant, save
+  direct + test d'intégrité à la réouverture.)
+- `p.transaction { |t| ... }` — bloc exécuté sur le store ; `abort`
+  possible via levée d'erreur interne -> le fichier n'est PAS touché.
+  Sans bloc : chaque `[]=` save automatiquement (mode PStore par
+  défaut hors transaction).
+- Acteurs : Property est un objet comme un autre — un acteur
+  propriétaire, passage de messages pour le reste ; `SP_COPY_UNSUPPORTED`
+  si on tente de copier un Property entre arènes (comme Graph CP-62).
+- Bytecode : builtins rejouables, persistance identique.
+
+### 34.5 Limites admises
+
+- Pas de concurrence multi-acteurs sur le même fichier (un propriétaire,
+  LIM-049/CP-50) — la « transaction » est crash-safe, pas lock-free.
+- Pas d'index secondaire, pas de requête : lookup O(n) sur les clés ou
+  Hash interne en mémoire (arena) — un Property est un Hash persisté,
+  pas une base de données.
+- Fichier relu entièrement à l'ouverture (pas de mmap partiel).

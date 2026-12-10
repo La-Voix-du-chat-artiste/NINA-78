@@ -41,6 +41,8 @@ typedef struct SpArena {
     SpArenaBlock *tail;
     SpArenaChunk *free_list; /* CP-57 phase 3 : chunks libérés réutilisables */
     size_t budget;
+    size_t max_budget;   /* CP-64 : plafond de croissance automatique
+                          * (== budget par défaut : plafond strict) */
     size_t used_total;   /* somme des 'used' de tous les blocs */
     size_t alloc_count;
     bool initialized;
@@ -57,6 +59,11 @@ void sp_arena_test_arm(size_t nth);
  * Ré-initialiser une arène vivante sans l'avoir détruite fuit ses blocs ;
  * sp_vm_init memset la VM avant, donc son chemin est sûr. */
 bool sp_arena_init(SpArena *a, size_t budget);
+
+/* CP-64 : autorise la croissance automatique du budget jusqu'à
+ * max_budget (max_budget < budget -> ramené à budget). Par défaut
+ * max == budget : plafond strict, aucun dépassement possible. */
+void sp_arena_set_max(SpArena *a, size_t max_budget);
 
 /* Libère tous les blocs et remet l'arène à zéro. Idempotente et sûre
  * sur arène jamais allouée ou déjà détruite. */

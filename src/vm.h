@@ -26,6 +26,9 @@ typedef enum {
 typedef struct SpVmOptions {
     SpContractsMode contracts;
     size_t heap_bytes;      /* >= 1 */
+    size_t heap_max_bytes;  /* CP-64 : plafond de croissance auto de
+                             * l'arène (>= heap_bytes ; --heap-bytes=N
+                             * fige heap_max_bytes = N : plafond strict) */
     size_t actor_heap_bytes; /* CP-50 : 0 = hérite de heap_bytes ; sinon
                               * arène privée de chaque acteur limitée à
                               * N octets (DISCOVERY.md §24.6) */

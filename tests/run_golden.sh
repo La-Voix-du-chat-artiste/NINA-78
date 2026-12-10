@@ -70,6 +70,28 @@ check "erreur graph load corrompu" 3 "" "SP_ERR_IO"      "$B tests/errors/graph_
 # CP-63 : MasgPack — buffer tronqué et type non sérialisable.
 check "erreur masgpack tronque"  3 "" "SP_ERR_IO"         "$B tests/errors/masgpack_truncated.rb"
 check "erreur masgpack type"     5 "" "SP_ERR_UNSUPPORTED" "$B tests/errors/masgpack_unsupported.rb"
+# CP-64 : Property — fichier corrompu (en-tête invalide).
+check "erreur property corrompu" 3 "" "SP_ERR_IO"         "$B tests/errors/property_corrupt.rb"
+# CP-64 : Property#transaction — AST uniquement (LIM-065), sortie exacte.
+tx_out=$(mktemp "${TMPDIR:-/tmp}/NINA-78-tx.XXXXXX")
+tx_err=$(mktemp "${TMPDIR:-/tmp}/NINA-78-txerr.XXXXXX")
+"$B" tests/property_transaction.rb >"$tx_out" 2>"$tx_err"
+tx_status=$?
+[ "$tx_status" -eq 0 ] || {
+    echo "ECHEC [property transaction] : statut $tx_status != 0"
+    failures=$((failures + 1))
+}
+if [ "$(cat "$tx_out")" != "99
+1" ]; then
+    echo "ECHEC [property transaction] : stdout attendu '99/1' :"
+    cat "$tx_out"
+    failures=$((failures + 1))
+fi
+[ ! -s "$tx_err" ] || {
+    echo "ECHEC [property transaction] : stderr non vide : $(head -1 "$tx_err")"
+    failures=$((failures + 1))
+}
+rm -f "$tx_out" "$tx_err"
 # CP-26 : `each` existe mais exige un bloc attaché (acteur-par-élément).
 check "erreur each sans bloc"   5  "" "Array#each exige un bloc" "$B tests/errors/arrays_each.rb"
 check "erreur ordre string msg" 5  "" "comparaison d'ordre" "$B tests/errors/strings_order.rb"

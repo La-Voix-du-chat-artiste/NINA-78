@@ -11,8 +11,10 @@
 
 #define SP_VERSION "0.1.0"
 
-/* Budget d'arène par défaut : 64 MiB. */
+/* Budget d'arène par défaut : 64 MiB, croissance auto jusqu'à 256 MiB
+ * (CP-64 : sp_arena_set_max ; --heap-bytes=N fige les deux à N). */
 #define SP_DEFAULT_HEAP_BYTES ((size_t)64 * 1024 * 1024)
+#define SP_DEFAULT_HEAP_MAX_BYTES ((size_t)256 * 1024 * 1024)
 
 /* Profondeur d'appel/bloc par défaut. */
 #define SP_DEFAULT_MAX_CALL_DEPTH ((size_t)2048)

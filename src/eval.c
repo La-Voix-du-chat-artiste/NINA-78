@@ -21,6 +21,7 @@
 #include "env.h"
 #include "lexer.h"
 #include "object.h"
+#include "property.h"
 #include "resolve.h"
 
 /* ---------------------------------------------------------------- */
@@ -574,6 +575,24 @@ static bool eval_index_read(SpEval *ev, const SpAstNode *n,
             return true;
         }
     }
+    /* CP-64 : p["cle"] -> valeur ou nil si absente */
+    {
+        SpProperty *p;
+
+        if (sp_value_as_property(recv, &p)) {
+            SpString *ks;
+
+            if (!sp_value_as_string(idx, &ks)) {
+                fail_node(ev, SP_ERR_TYPE, n,
+                          "cle de Property : String attendue");
+                return false;
+            }
+            if (!sp_hash_get(p->data, ks, out)) {
+                *out = sp_value_nil();
+            }
+            return true;
+        }
+    }
     if (recv.tag == SP_VAL_STRING) {
         fail_node(ev, SP_ERR_UNSUPPORTED, n,
                   "String#[] non supporte (MVP)");
@@ -606,6 +625,40 @@ static bool eval_index_write(SpEval *ev, const SpAstNode *n,
             if (!sp_hash_set(ev->arena, h, ks, v)) {
                 fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
                           "budget d'arene epuise (hash)");
+                return false;
+            }
+            return true;
+        }
+    }
+    /* CP-64 : p["cle"] = v -> insertion/écrasement + save automatique
+     * (mode PStore hors transaction). */
+    {
+        SpProperty *p;
+
+        if (sp_value_as_property(recv, &p)) {
+            SpString *ks;
+            SpPropStatus ps;
+
+            if (!sp_value_as_string(idx, &ks)) {
+                fail_node(ev, SP_ERR_TYPE, n,
+                          "cle de Property : String attendue");
+                return false;
+            }
+            if (!sp_hash_set(ev->arena, p->data, ks, v)) {
+                fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                          "budget d'arene epuise (Property)");
+                return false;
+            }
+            if (p->in_tx) {
+                return true; /* transaction : save unique au commit */
+            }
+            ps = sp_property_save(ev->arena, p);
+            if (ps != SP_PROP_OK) {
+                fail_node(ev, ps == SP_PROP_IO ? SP_ERR_IO
+                              : ps == SP_PROP_UNSUPPORTED ? SP_ERR_UNSUPPORTED
+                              : ps == SP_PROP_LIMIT ? SP_ERR_LIMIT
+                                                    : SP_ERR_OUT_OF_MEMORY,
+                          n, "Property: echec du save automatique");
                 return false;
             }
             return true;
@@ -1225,6 +1278,52 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
             }
             return st == SP_BUILTIN_ARITY ? false : ok;
         }
+        /* CP-64 : sentinelle -4 = pseudo-classe "Property" :
+         * Property.new(path) charge (ou crée) le store. */
+        if (recv->ival == -4) {
+            if (n->text_len == 3 && memcmp(n->text, "new", 3) == 0) {
+                SpValue *args = NULL;
+                SpString *path = NULL;
+                SpProperty *p = NULL;
+                SpPropStatus st;
+
+                if (argc > 0 && !eval_args(ev, n, 1, argc, &args)) {
+                    return false;
+                }
+                if (argc != 1 ||
+                    !sp_value_as_string(args[0], &path) || path == NULL) {
+                    fail_node(ev, SP_ERR_TYPE, n,
+                              "Property.new attend une chaine (chemin)");
+                    return false;
+                }
+                st = sp_property_load(ev->arena, path, &p);
+                if (st != SP_PROP_OK) {
+                    fail_node(ev, st == SP_PROP_IO ? SP_ERR_IO
+                              : st == SP_PROP_UNSUPPORTED ? SP_ERR_UNSUPPORTED
+                              : st == SP_PROP_LIMIT ? SP_ERR_LIMIT
+                                                    : SP_ERR_OUT_OF_MEMORY,
+                              n,
+                              st == SP_PROP_IO
+                                  ? "Property.new: fichier corrompu ou "
+                                    "inouvrable"
+                              : st == SP_PROP_UNSUPPORTED
+                                  ? "Property.new: valeur non serialisable "
+                                    "dans le fichier"
+                              : st == SP_PROP_LIMIT
+                                  ? "Property.new: profondeur ou taille max"
+                                  : "budget d'arene epuise (Property.new)");
+                    return false;
+                }
+                *out = sp_value_property(p);
+                return true;
+            }
+            fail_node(ev, SP_ERR_NAME, n,
+                      "methode de classe 'Property.%.*s' inconnue (new "
+                      "seul)",
+                      n->text != NULL ? (int)n->text_len : 0,
+                      n->text != NULL ? n->text : "");
+            return false;
+        }
         /* CP-62 : sentinelle -2 = pseudo-classe "Graph" (natif C). */
         if (recv->ival == -2) {
             if (n->text_len == 3 && memcmp(n->text, "new", 3) == 0) {
@@ -1326,11 +1425,15 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
                             recv_val.tag == SP_VAL_HASH) &&
                            n->text_len == 4 &&
                            memcmp(n->text, "each", 4) == 0;
+            /* CP-64 : Property#transaction accepte aussi un bloc. */
+            bool is_tx = recv_val.tag == SP_VAL_PROPERTY &&
+                         n->text_len == 11 &&
+                         memcmp(n->text, "transaction", 11) == 0;
 
-            if (!is_each) {
+            if (!is_each && !is_tx) {
                 fail_node(ev, SP_ERR_UNSUPPORTED, n,
                           "bloc attache supporte uniquement sur "
-                          "Array#each");
+                          "Array#each ou Property#transaction");
                 return false;
             }
         }
@@ -1345,13 +1448,55 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
         if (sp_value_as_array(recv_val, &arr) ||
             sp_value_as_string(recv_val, &str) ||
             recv_val.tag == SP_VAL_HASH ||
-            recv_val.tag == SP_VAL_GRAPH) { /* CP-62 */
+            recv_val.tag == SP_VAL_GRAPH || /* CP-62 */
+            recv_val.tag == SP_VAL_PROPERTY) { /* CP-64 */
             /* méthodes natives String/Array (CP-10) : table unique,
              * arité vérifiée avant tout appel de fn */
             SpValue *args = NULL;
             SpBuiltinStatus st;
             bool ok = false;
 
+            /* CP-64 : Property#transaction { |t| ... } — bloc exécuté
+             * avec le store en argument, puis save si le bloc réussit
+             * (abort PStore = exception -> pas de save). */
+            if (recv_val.tag == SP_VAL_PROPERTY &&
+                n->text_len == 11 && memcmp(n->text, "transaction", 11) == 0) {
+                SpProperty *p = NULL;
+                SpBlock blk;
+                SpValue tx_args[1];
+                SpPropStatus ps;
+
+                if (!sp_value_as_property(recv_val, &p) || p == NULL) {
+                    fail_node(ev, SP_ERR_INTERNAL, n,
+                              "recepteur Property illisible");
+                    return false;
+                }
+                if (n->block == SP_NODE_INVALID) {
+                    fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                              "Property#transaction exige un bloc : "
+                              "p.transaction { |t| ... }");
+                    return false;
+                }
+                blk.node = n->block;
+                tx_args[0] = recv_val;
+                p->in_tx = true; /* []= en mémoire seule pendant le bloc */
+                if (!eval_block_call(ev, n, &blk, tx_args, 1, out)) {
+                    p->in_tx = false;
+                    return false; /* abort : le fichier n'est pas touche */
+                }
+                p->in_tx = false;
+                ps = sp_property_save(ev->arena, p);
+                if (ps != SP_PROP_OK) {
+                    fail_node(ev, ps == SP_PROP_IO ? SP_ERR_IO
+                                  : ps == SP_PROP_UNSUPPORTED
+                                      ? SP_ERR_UNSUPPORTED
+                                  : ps == SP_PROP_LIMIT ? SP_ERR_LIMIT
+                                                        : SP_ERR_OUT_OF_MEMORY,
+                              n, "Property#transaction: echec du save");
+                    return false;
+                }
+                return true;
+            }
             if (argc > 0 && !eval_args(ev, n, 1, argc, &args)) {
                 return false;
             }

@@ -71,6 +71,15 @@ SpValue sp_value_graph(SpGraph *g) /* CP-62 */
     return v;
 }
 
+SpValue sp_value_property(SpProperty *p) /* CP-64 */
+{
+    SpValue v = sp_value_nil();
+
+    v.tag = SP_VAL_PROPERTY;
+    v.as.property = p;
+    return v;
+}
+
 SpValue sp_value_array(SpArray *a)
 {
     SpValue v = sp_value_nil();
@@ -193,6 +202,8 @@ bool sp_value_equal(SpValue x, SpValue y)
         return x.as.hash == y.as.hash;
     case SP_VAL_GRAPH: /* CP-62 : identité */
         return x.as.graph == y.as.graph;
+    case SP_VAL_PROPERTY: /* CP-64 : identité */
+        return x.as.property == y.as.property;
     case SP_VAL_OBJECT:
         return x.as.object == y.as.object;
     case SP_VAL_CLASS:
@@ -246,6 +257,15 @@ bool sp_value_as_graph(SpValue v, SpGraph **out) /* CP-62 */
         return false;
     }
     *out = v.as.graph;
+    return true;
+}
+
+bool sp_value_as_property(SpValue v, SpProperty **out) /* CP-64 */
+{
+    if (v.tag != SP_VAL_PROPERTY || out == NULL) {
+        return false;
+    }
+    *out = v.as.property;
     return true;
 }
 
@@ -404,6 +424,7 @@ SpCopyStatus sp_value_deep_copy(SpArena *dst, SpValue src, size_t depth,
         return SP_COPY_OK;
     }
     case SP_VAL_GRAPH: /* CP-62 : pointeur mutable, jamais partagé */
+    case SP_VAL_PROPERTY: /* CP-64 : idem (un propriétaire par fichier) */
     case SP_VAL_OBJECT:
     case SP_VAL_CLASS:
     case SP_VAL_BLOCK: /* CP-25 : un bloc ne se copie pas entre arènes */

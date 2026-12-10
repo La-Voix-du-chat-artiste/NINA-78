@@ -63,7 +63,8 @@ static SpActor *spawn_common(SpActorSystem *sys, const SpVmOptions *opts,
 
             if (eff == NULL) {
                 static const SpVmOptions k_defaults = {
-                    SP_CONTRACTS_ALL, SP_DEFAULT_HEAP_BYTES, 0, 0,
+                    SP_CONTRACTS_ALL, SP_DEFAULT_HEAP_BYTES,
+                    SP_DEFAULT_HEAP_MAX_BYTES, 0, 0,
                     SP_DEFAULT_MAX_CALL_DEPTH, SP_DEFAULT_MAX_STEPS, false,
                     false, 1
                 };
@@ -73,6 +74,9 @@ static SpActor *spawn_common(SpActorSystem *sys, const SpVmOptions *opts,
             aopts = *eff;
             if (aopts.actor_heap_bytes > 0) {
                 aopts.heap_bytes = aopts.actor_heap_bytes;
+                /* CP-64 : plafond strict par acteur (pas de croissance
+                 * auto au-delà de --actor-heap-bytes). */
+                aopts.heap_max_bytes = aopts.actor_heap_bytes;
             }
             /* CP-57 phase 2 : arène jeune de l'acteur (seuil GC). */
             a->gc_threshold = aopts.actor_gc_bytes > 0

@@ -26,7 +26,10 @@ static void usage(FILE *out)
         "       %s compile <script.rb> -o <executable>   (CP-32)\n"
         "options :\n"
         "  --contracts=all|off    verification des contrats (defaut : all)\n"
-        "  --heap-bytes=N         budget d'arene en octets (defaut : %zu)\n"
+        "  --heap-bytes=N         budget d'arene en octets, plafond fige a N\n"
+        "                         (defaut : %zu, croissance auto jusqu'a\n"
+        "                          --heap-max-bytes, defaut 256 MiB, CP-64)\n"
+        "  --heap-max-bytes=N     plafond de croissance auto de l'arene\n"
         "  --actor-heap-bytes=N   budget d'arene PAR ACTEUR, 0 = herite (CP-50)\n"
         "  --actor-gc-bytes=N     seuil de l'arene jeune par acteur, cycle GC\n"
         "                         au tour scheduler (defaut 1 MiB, CP-57)\n"
@@ -64,6 +67,7 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
 
     opts->contracts = SP_CONTRACTS_ALL;
     opts->heap_bytes = SP_DEFAULT_HEAP_BYTES;
+    opts->heap_max_bytes = SP_DEFAULT_HEAP_MAX_BYTES;
     opts->actor_heap_bytes = 0;
     opts->actor_gc_bytes = 0; /* CP-57 phase 2 */
     opts->max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
@@ -116,6 +120,15 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
                 return 2;
             }
             opts->heap_bytes = v;
+            opts->heap_max_bytes = v; /* --heap-bytes fige le plafond */
+        } else if (strncmp(arg, "--heap-max-bytes=", 17) == 0) {
+            size_t v;
+            if (!sp_parse_size(arg + 17, &v) || v == 0) {
+                usage_error("--heap-max-bytes doit etre un entier >= 1",
+                            arg + 17);
+                return 2;
+            }
+            opts->heap_max_bytes = v;
         } else if (strncmp(arg, "--actor-heap-bytes=", 19) == 0) {
             size_t v;
             if (!sp_parse_size(arg + 19, &v)) {
@@ -283,6 +296,7 @@ static int cmd_compile(const char *src_path, const char *out_path)
                 "       --contracts=all les reactive. */\n"
                 "    opts.contracts = SP_CONTRACTS_OFF;\n"
                 "    opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;\n"
+                "    opts.heap_max_bytes = SP_DEFAULT_HEAP_MAX_BYTES;\n"
                 "    opts.actor_heap_bytes = 0;\n"
                 "    opts.actor_gc_bytes = 0;\n"
                 "    opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;\n"
@@ -386,6 +400,7 @@ static int cmd_run_bc(const char *path)
 
     opts.contracts = SP_CONTRACTS_OFF;
     opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;
+    opts.heap_max_bytes = SP_DEFAULT_HEAP_MAX_BYTES;
     opts.actor_heap_bytes = 0;
     opts.actor_gc_bytes = 0; /* CP-57 phase 2 */
     opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
@@ -468,6 +483,7 @@ static int cmd_compile_bc(const char *src_path, const char *out_path)
 
     opts.contracts = SP_CONTRACTS_ALL;
     opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;
+    opts.heap_max_bytes = SP_DEFAULT_HEAP_MAX_BYTES;
     opts.actor_heap_bytes = 0;
     opts.actor_gc_bytes = 0; /* CP-57 phase 2 */
     opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;

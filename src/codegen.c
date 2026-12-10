@@ -579,6 +579,35 @@ static bool cg_expr(Cg *g, SpNodeId id)
                 return cg_op(g, OP_SEND, n) && cg_u32(g, sym) &&
                        cg_u32(g, (uint32_t)argc);
             }
+            if (rn->ival == -4) {
+                /* CP-64 : Property.new(path) -> builtin "Property" */
+                uint32_t sym;
+
+                if (n->text_len != 3 || memcmp(n->text, "new", 3) != 0) {
+                    cg_fail(g, SP_ERR_NAME, n,
+                            "methode de classe 'Property' inconnue (new "
+                            "seul)");
+                    return false;
+                }
+                if (!sp_intern(&g->prog->names, g->arena, "Property", 8,
+                               &sym)) {
+                    cg_fail(g, SP_ERR_OUT_OF_MEMORY, n,
+                            "arene (codegen sym)");
+                    return false;
+                }
+                if (!cg_op(g, OP_PUSH_NIL, n)) {
+                    return false;
+                }
+                for (c = rn->next_sibling; c != SP_NODE_INVALID;
+                     c = sp_ast_get(g->ast, c)->next_sibling) {
+                    if (!cg_expr(g, c)) {
+                        return false;
+                    }
+                    argc++;
+                }
+                return cg_op(g, OP_SEND, n) && cg_u32(g, sym) &&
+                       cg_u32(g, (uint32_t)argc);
+            }
             if (rn->ival == -2) {
                 uint32_t sym;
                 /* "new" -> builtin "Graph" ; "load" -> builtin "load" */

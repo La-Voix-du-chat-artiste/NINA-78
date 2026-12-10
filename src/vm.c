@@ -28,6 +28,7 @@ bool sp_vm_init(SpVm *vm, const SpVmOptions *opts, const char *source_path)
     } else {
         vm->opts.contracts = SP_CONTRACTS_ALL;
         vm->opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;
+        vm->opts.heap_max_bytes = SP_DEFAULT_HEAP_MAX_BYTES;
         vm->opts.actor_heap_bytes = 0;
         vm->opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
         vm->opts.max_steps = SP_DEFAULT_MAX_STEPS;
@@ -41,6 +42,12 @@ bool sp_vm_init(SpVm *vm, const SpVmOptions *opts, const char *source_path)
     if (!sp_arena_init(&vm->arena, vm->opts.heap_bytes)) {
         return false;
     }
+    /* CP-64 : croissance automatique 64 Mo -> heap_max_bytes (256 Mo
+     * par défaut) ; --heap-bytes=N fige le plafond (max == budget). */
+    sp_arena_set_max(&vm->arena,
+                     vm->opts.heap_max_bytes < vm->opts.heap_bytes
+                         ? vm->opts.heap_bytes
+                         : vm->opts.heap_max_bytes);
     vm->source_path = source_path;
     return true;
 }

@@ -48,8 +48,17 @@ bool sp_arena_init(SpArena *a, size_t budget)
      * détruite avant ré-initialisation, sinon ses blocs fuient. */
     memset(a, 0, sizeof(*a));
     a->budget = budget;
+    a->max_budget = budget; /* par défaut : plafond strict */
     a->initialized = true;
     return true;
+}
+
+void sp_arena_set_max(SpArena *a, size_t max_budget)
+{
+    if (a == NULL || !a->initialized) {
+        return;
+    }
+    a->max_budget = max_budget < a->budget ? a->budget : max_budget;
 }
 
 void sp_arena_destroy(SpArena *a)
@@ -155,7 +164,28 @@ void *sp_arena_alloc(SpArena *a, size_t n)
 
         if (a->used_total > a->budget ||
             need > a->budget - a->used_total) {
-            return NULL; /* plafond atteint : SP_ERR_OUT_OF_MEMORY côté VM */
+            /* CP-64 : croissance automatique du budget jusqu'à
+             * max_budget (64 Mo -> 256 Mo par défaut côté VM) ; au-delà,
+             * plafond atteint : SP_ERR_OUT_OF_MEMORY côté VM. */
+            size_t target;
+
+            if (a->budget >= a->max_budget) {
+                return NULL;
+            }
+            if (sp_checked_mul_size(a->budget, 2, &target) != SP_ARITH_OK ||
+                target < a->used_total + need) {
+                if (sp_checked_add_size(a->used_total, need, &target) !=
+                    SP_ARITH_OK) {
+                    return NULL;
+                }
+            }
+            if (target > a->max_budget) {
+                target = a->max_budget;
+            }
+            if (target <= a->budget) {
+                return NULL;
+            }
+            a->budget = target;
         }
         remaining = a->budget - a->used_total;
         /* Le budget compte la charge utile (used_total) ; l'en-tête de

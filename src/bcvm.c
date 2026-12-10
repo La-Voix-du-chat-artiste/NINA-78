@@ -18,6 +18,7 @@
 #include "hash.h"
 #include "env.h"
 #include "object.h"
+#include "property.h"
 #include "value.h"
 
 typedef struct {
@@ -575,7 +576,8 @@ static bool bc_send(Bc *b, size_t pc, uint32_t sym, uint32_t argc,
         return ok && bc_push(b, out);
     }
     if (recv.tag == SP_VAL_ARRAY || recv.tag == SP_VAL_STRING ||
-        recv.tag == SP_VAL_HASH || recv.tag == SP_VAL_GRAPH) { /* CP-49/62 */
+        recv.tag == SP_VAL_HASH || recv.tag == SP_VAL_GRAPH || /* CP-49/62 */
+        recv.tag == SP_VAL_PROPERTY) { /* CP-64 */
         SpBuiltinStatus st;
         bool ok = false;
         /* CP-43 : en bytecode, le bloc attaché est passé comme pc */
@@ -1020,6 +1022,18 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 if (!sp_hash_get(recv.as.hash, ks, &r)) {
                     r = sp_value_nil();
                 }
+            } else if (recv.tag == SP_VAL_PROPERTY) { /* CP-64 */
+                SpString *ks = NULL;
+
+                if (idx.tag != SP_VAL_STRING ||
+                    !sp_value_as_string(idx, &ks)) {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "cle de Property : String attendue");
+                    return false;
+                }
+                if (!sp_hash_get(recv.as.property->data, ks, &r)) {
+                    r = sp_value_nil();
+                }
             } else {
                 bc_fail(b, SP_ERR_UNSUPPORTED, bc_line(b, pc), 0,
                         "index non supporté pour ce type");
@@ -1047,6 +1061,33 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 if (!sp_hash_set(b->arena, recv.as.hash, ks, val)) {
                     bc_fail(b, SP_ERR_OUT_OF_MEMORY, bc_line(b, pc), 0,
                             "arene saturee (hash)");
+                    return false;
+                }
+            } else if (recv.tag == SP_VAL_PROPERTY) { /* CP-64 : set + save auto */
+                SpString *ks = NULL;
+                SpPropStatus ps;
+
+                if (idx.tag != SP_VAL_STRING ||
+                    !sp_value_as_string(idx, &ks)) {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "cle de Property : String attendue");
+                    return false;
+                }
+                if (!sp_hash_set(b->arena, recv.as.property->data, ks,
+                                 val)) {
+                    bc_fail(b, SP_ERR_OUT_OF_MEMORY, bc_line(b, pc), 0,
+                            "arene saturee (Property)");
+                    return false;
+                }
+                ps = sp_property_save(b->arena, recv.as.property);
+                if (ps != SP_PROP_OK) {
+                    bc_fail(b, ps == SP_PROP_IO ? SP_ERR_IO
+                                : ps == SP_PROP_UNSUPPORTED
+                                    ? SP_ERR_UNSUPPORTED
+                                : ps == SP_PROP_LIMIT ? SP_ERR_LIMIT
+                                                      : SP_ERR_OUT_OF_MEMORY,
+                            bc_line(b, pc), 0,
+                            "Property: echec du save automatique");
                     return false;
                 }
             } else if (recv.tag != SP_VAL_ARRAY || idx.tag != SP_VAL_INT) {

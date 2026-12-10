@@ -4,6 +4,7 @@
 
 #include "decimal.h"
 #include "graph.h"
+#include "property.h"
 #include "hash.h"
 #include "masgpack.h"
 
@@ -59,7 +60,8 @@ typedef enum {
     SP_RECV_STRING,
     SP_RECV_ARRAY,
     SP_RECV_HASH,    /* CP-49 */
-    SP_RECV_GRAPH    /* CP-62 */
+    SP_RECV_GRAPH,   /* CP-62 */
+    SP_RECV_PROPERTY /* CP-64 */
 } SpRecvKind;
 
 typedef bool (*SpBuiltinFn)(SpBuiltinCtx *x);
@@ -1453,6 +1455,173 @@ static bool fn_mp_unpack(SpBuiltinCtx *x)
     return true;
 }
 
+/* ---------------------------------------------------------------- */
+/* CP-64 : Property — persistance clé-valeur façon PStore (DISCOVERY  */
+/* §34). Récepteur SpProperty ; le constructeur sans récepteur        */
+/* "Property" sert au mode bytecode (codegen : sentinelle -4).        */
+/* ---------------------------------------------------------------- */
+
+static bool prop_recv(SpBuiltinCtx *x, SpProperty **p)
+{
+    if (!sp_value_as_property(x->recv, p) || *p == NULL) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "methode Property appelee sur un non-Property");
+        return false;
+    }
+    return true;
+}
+
+static SpErrorCode prop_status_err(SpPropStatus st)
+{
+    return st == SP_PROP_IO ? SP_ERR_IO
+         : st == SP_PROP_UNSUPPORTED ? SP_ERR_UNSUPPORTED
+         : st == SP_PROP_LIMIT ? SP_ERR_LIMIT
+                               : SP_ERR_OUT_OF_MEMORY;
+}
+
+/* Property.new(path) — utilisé en mode bytecode (en AST, géré dans
+ * eval.c sentinelle -4). */
+static bool fn_property_new(SpBuiltinCtx *x)
+{
+    SpString *path = NULL;
+    SpProperty *p = NULL;
+    SpPropStatus st;
+
+    if (!sp_value_as_string(x->args[0], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Property.new attend une chaine (chemin)");
+        return false;
+    }
+    st = sp_property_load(x->arena, path, &p);
+    if (st != SP_PROP_OK) {
+        sp_diag_set(x->diag, prop_status_err(st), x->line, x->col,
+                    st == SP_PROP_IO
+                        ? "Property.new: fichier corrompu ou inouvrable"
+                        : "Property.new: echec du chargement");
+        return false;
+    }
+    *x->out = sp_value_property(p);
+    return true;
+}
+
+static bool fn_prop_fetch(SpBuiltinCtx *x)
+{
+    SpProperty *p;
+    SpString *ks = NULL;
+
+    if (!prop_recv(x, &p)) {
+        return false;
+    }
+    if (!sp_value_as_string(x->args[0], &ks) || ks == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Property#fetch attend une cle String");
+        return false;
+    }
+    if (!sp_hash_get(p->data, ks, x->out)) {
+        sp_diag_set(x->diag, SP_ERR_NAME, x->line, x->col,
+                    "Property#fetch: cle absente");
+        return false;
+    }
+    return true;
+}
+
+static bool fn_prop_key(SpBuiltinCtx *x)
+{
+    SpProperty *p;
+    SpString *ks = NULL;
+
+    if (!prop_recv(x, &p)) {
+        return false;
+    }
+    if (!sp_value_as_string(x->args[0], &ks) || ks == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Property#has_key attend une cle String");
+        return false;
+    }
+    *x->out = sp_value_bool(sp_hash_has_key(p->data, ks));
+    return true;
+}
+
+static bool fn_prop_delete(SpBuiltinCtx *x)
+{
+    SpProperty *p;
+    SpString *ks = NULL;
+    SpPropStatus st;
+
+    if (!prop_recv(x, &p)) {
+        return false;
+    }
+    if (!sp_value_as_string(x->args[0], &ks) || ks == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Property#delete attend une cle String");
+        return false;
+    }
+    if (!sp_hash_delete(x->arena, p->data, ks, x->out)) {
+        sp_diag_set(x->diag, SP_ERR_NAME, x->line, x->col,
+                    "Property#delete: cle absente");
+        return false;
+    }
+    if (p->in_tx) {
+        return true; /* transaction : save unique au commit */
+    }
+    st = sp_property_save(x->arena, p);
+    if (st != SP_PROP_OK) {
+        sp_diag_set(x->diag, prop_status_err(st), x->line, x->col,
+                    "Property#delete: echec du save automatique");
+        return false;
+    }
+    return true;
+}
+
+static bool fn_prop_keys(SpBuiltinCtx *x)
+{
+    SpProperty *p;
+
+    if (!prop_recv(x, &p)) {
+        return false;
+    }
+    {
+        SpArray *keys = NULL;
+
+        if (!sp_hash_keys(x->arena, p->data, &keys)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (Property#keys)");
+            return false;
+        }
+        *x->out = sp_value_array(keys);
+    }
+    return true;
+}
+
+static bool fn_prop_size(SpBuiltinCtx *x)
+{
+    SpProperty *p;
+
+    if (!prop_recv(x, &p)) {
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)sp_hash_length(p->data));
+    return true;
+}
+
+static bool fn_prop_save(SpBuiltinCtx *x)
+{
+    SpProperty *p;
+    SpPropStatus st;
+
+    if (!prop_recv(x, &p)) {
+        return false;
+    }
+    st = sp_property_save(x->arena, p);
+    if (st != SP_PROP_OK) {
+        sp_diag_set(x->diag, prop_status_err(st), x->line, x->col,
+                    "Property#save: echec de l'ecriture");
+        return false;
+    }
+    *x->out = sp_value_bool(true);
+    return true;
+}
+
 static bool fn_to_s(SpBuiltinCtx *x)
 {
     char buf[32];
@@ -2444,6 +2613,17 @@ static const SpBuiltinInfo k_builtins[] = {
     { "pack",   4, SP_RECV_NONE, 1, 1, fn_mp_pack,   NULL },
     { "unpack", 6, SP_RECV_NONE, 1, 1, fn_mp_unpack, NULL },
 
+    /* CP-64 : Property (pseudo-classe sentinelle -4 ; le constructeur
+     * sans récepteur sert au mode bytecode) */
+    { "Property", 8, SP_RECV_NONE, 1, 1, fn_property_new, NULL },
+    /* Méthodes d'instance Property */
+    { "fetch",     5, SP_RECV_PROPERTY, 1, 1, fn_prop_fetch,  NULL },
+    { "has_key",   7, SP_RECV_PROPERTY, 1, 1, fn_prop_key,    NULL },
+    { "delete",    6, SP_RECV_PROPERTY, 1, 1, fn_prop_delete, NULL },
+    { "keys",      4, SP_RECV_PROPERTY, 0, 0, fn_prop_keys,   NULL },
+    { "size",      4, SP_RECV_PROPERTY, 0, 0, fn_prop_size,   NULL },
+    { "save",      4, SP_RECV_PROPERTY, 0, 0, fn_prop_save,   NULL },
+
     /* CP-30 : to_s (conversion chaîne, ex. Content-Length) */
     { "to_s", 4, SP_RECV_NONE, 1, 1, fn_to_s, NULL },
 
@@ -2528,6 +2708,8 @@ static const SpBuiltinInfo *lookup(const char *name, size_t name_len,
         want = SP_RECV_HASH;
     } else if (recv.tag == SP_VAL_GRAPH) { /* CP-62 */
         want = SP_RECV_GRAPH;
+    } else if (recv.tag == SP_VAL_PROPERTY) { /* CP-64 */
+        want = SP_RECV_PROPERTY;
     } else {
         return NULL; /* entier/bool/objet/classe : pas de builtin */
     }

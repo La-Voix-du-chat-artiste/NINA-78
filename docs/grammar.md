@@ -523,3 +523,25 @@ Format MessagePack (little-endian) limité aux types NINA-78
 Persistance : `write_file("x.mp", MasgPack.pack(v))` +
 `MasgPack.unpack(read_file("x.mp"))`. Exemple :
 `tests/golden/core_masgpack.rb`.
+
+## 13. Property : persistance clé-valeur façon PStore (CP-64)
+
+Store clé-valeur (clés String) persisté dans un fichier `PRP1` +
+MasgPack (CP-63) — façon `PStore` de Ruby (DISCOVERY.md §34). Un seul
+acteur propriétaire par fichier ; non copiable entre arènes.
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `Property.new(path)` | ouvre ou crée le store (fichier absent = vide) | `SP_ERR_IO` (3) fichier corrompu |
+| `p["k"]` | valeur ou nil si absent | `SP_ERR_TYPE` (7) clé non String |
+| `p["k"] = v` | écrit + **save automatique** | `SP_ERR_UNSUPPORTED` (5) valeur non sérialisable |
+| `p.fetch("k")` | valeur | `SP_ERR_NAME` (8) clé absente |
+| `p.has_key("k")` | bool | `SP_ERR_TYPE` (7) |
+| `p.delete("k")` | valeur supprimée + save auto | `SP_ERR_NAME` (8) clé absente |
+| `p.keys` | Array des clés (ordre d'insertion) | — |
+| `p.size` | nombre de paires | — |
+| `p.save` | réécriture atomique (tmp + rename) -> true | `SP_ERR_IO` (3) |
+| `p.transaction { \|t\| ... }` | bloc avec `t = p`, save si succès, aucun save si exception | AST uniquement (LIM-065) |
+
+Exemples : `tests/golden/core_property.rb`, `tests/property_transaction.rb`,
+`tests/errors/property_corrupt.rb`.

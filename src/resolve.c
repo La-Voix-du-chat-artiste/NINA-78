@@ -810,6 +810,13 @@ static bool walk_expr(SpResolver *r, SpNodeId e, const SpScope *sc,
             n->ival = -3;
             return true;
         }
+        /* CP-64 : pseudo-classe native "Property" (sentinelle -4,
+         * gérée dans eval.c : Property.new(path)). */
+        if (strlen(nb) == 8 && memcmp(nb, "Property", 8) == 0) {
+            n->op = (uint32_t)SP_RSLT_CLASS;
+            n->ival = -4;
+            return true;
+        }
         ci = sp_resolve_class_by_name(r->prog, sym);
         if (ci < 0) {
             fail_node(r, SP_ERR_NAME, n, "classe '%s' inconnue", nb);
