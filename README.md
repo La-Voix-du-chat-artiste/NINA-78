@@ -220,28 +220,39 @@ One actor per TCP connection, keep-alive HTTP/1.1, static files from
 `sh tests/run_camping_home.sh` (rubycamping.org-style launch page,
 25/12 0:00).
 
-## Graphs: a native graph database type (CP-62)
+## Graphs: a native graph database type (CP-62, GQ vocabulary CP-65, WAL CP-66)
 
 `Graph` is a first-class type implemented **in C** (`src/graph.c`), not
-as a Hash of adjacency lists — Glyphes-style, one process, no daemon:
+as a Hash of adjacency lists — Glyphes-style, one process, no daemon.
+It speaks the full GLYPH QUERY vocabulary as native methods:
 
 ```ruby
 g = Graph.new
 a = g.add_node("Person", {"name" => "Ana"})
 b = g.add_node("Person", {"name" => "Bob"})
-g.add_edge(a, b, "KNOWS", 1.0f)
-g.neighbors(a)        # => [1]
-g.bfs(a, 0)           # breadth-first ids, in C
-g.save("social.ngb")  # binary snapshot (magic NGB1)
-h = Graph.load("social.ngb")
+g.link(a, "KNOWS", b)          # alias of add_edge(a, b, "KNOWS", 1.0)
+g.find("Person")               # => [0, 1] (label index, ascending ids)
+g.count("Person")              # => 2 ; unknown label => 0, never an error
+g.labels                       # => ["Person"] ; g.edge_types => ["KNOWS"]
+g.go(a, "KNOWS")               # => [1]  (typed outgoing, like `go KNOWS from $a`)
+g.go_back(b, "KNOWS")          # => [0]  (typed incoming, like `go back KNOWS`)
+g.set(a, "age", 34)            # like `set $n age = 34`
+g.drop(b)                      # tombstone: invisible to find/go/bfs/count
+g.neighbors(a)                 # => [1]
+g.bfs(a, 0)                    # breadth-first ids, in C
+g.save("social.ngb")           # binary snapshot (magic NGB1, v2)
+h = Graph.load("social.ngb")   # snapshot only, read-only style
 ```
 
 - Dense arena-allocated nodes (interned labels + property hashes) and
-  edges with float weights; BFS/traversal are C loops, not interpreted
-  hash lookups.
-- Persistence via `save`/`Graph.load` (binary format on top of
-  `write_file`/`read_file`), WAL-style append possible with
-  `append_file`.
+  edges with float weights; label index, in/out adjacency, BFS and
+  traversals are C loops, not interpreted hash lookups.
+- **Durable graphs (CP-66)**: `g = Graph.open("social.ngb")` loads the
+  snapshot *and replays `social.ngb.wal`* — every mutation appends an
+  O(1) MasgPack delta to the WAL, and a checkpoint (explicit
+  `g.checkpoint`, `g.save`, or automatically when the last actor dies)
+  folds the WAL back into a fresh snapshot. Crash-safe: reopen replays
+  exactly up to the last delta.
 - Actor-safe by construction: a graph is a mutable arena pointer, so it
   is never deep-copied between actors — it lives in the supervisor's
   arena and actors access it through builtins (same discipline as the

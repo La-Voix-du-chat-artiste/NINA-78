@@ -995,3 +995,42 @@ La phase 5 du benchmark force le disque à chaque round (read →
 54,8 ms/round (10 rounds : 149 ms vs 548 ms ; 100 rounds via
 Property.update : 1 391 ms, RSS plat 86 Mo vs CRuby 5 619 ms).
 README corrigé en conséquence.
+
+## CP-65 — Graph : vocabulaire GQ complet (DISCOVERY §35)
+
+- `src/graph.{h,c}` : index label (par label, ids croissants), index
+  d'adjacence entrante (`in_edges`/`next_in`) pour `go_back`,
+  tombstones (`alive`, `drop` — jamais de free, arène monotone),
+  sérialisation version 2 (octet alive par nœud, arêtes vers nœuds
+  morts non écrites). `sp_graph_node` retourne NULL pour un tombstone.
+- Builtins : `find(label)` (label inconnu -> `[]`, règle C2),
+  `count` / `count(label)`, `labels`, `edge_types`, `go(id, type)`,
+  `go_back(id, type)` (ids triés croissant), `set(id, key, val)`,
+  `drop(id)`, `link(a, type, b)` (alias `add_edge`, poids 1.0).
+  `neighbors`/`edges_from`/`bfs`/`size` ignorent les tombstones.
+- Test : `tests/golden/core_graph_gq.{rb,expect}` (find/count/go/
+  go_back/set/drop/link + save/load avec tombstone). `make test`,
+  golden CLI + bytecode, `make check-alloc` : verts.
+- Hors scope (note) : la forme `find(label) { |props| … }` du §35.3
+  demandrait un appel de bloc synchrone depuis un builtin (seul
+  `each`/`transaction` consomment un bloc aujourd'hui) ; le filtre
+  where se fait en Nina via `find(...).each { |id| … g.node(id) … }`.
+
+## CP-66 — Graph persistant : snapshot + WAL de deltas + checkpoint (DISCOVERY §36, GRAPH_WAL_CODING_PLAN.md)
+
+- `src/graph.{h,c}` : `SpGraph` gagne `arena/path/persist/dirty/replaying`.
+  `Graph.open(path)` charge le snapshot + rejoue `path.wal` (records =
+  u32 LE len + MasgPack `["op", args…]`, ops add_node/add_edge/set/drop)
+  et marque le graphe persistant. `sp_graph_wal_append` (O(1), append
+  binaire), `sp_graph_checkpoint` (snapshot + tronque le WAL),
+  `sp_graph_wal_truncate`, registry statique + `sp_graph_checkpoint_all`.
+- Builtins : `Graph.open(path)` (sentinelle -2, eval.c + codegen),
+  `g.checkpoint` ; `add_node`/`add_edge`/`set`/`drop`/`link` appendent
+  leur delta WAL si persistant ; `save` sur le path d'origine tronque
+  le WAL. `Graph.new`/`Graph.load` inchangés (rétrocompatible).
+- `src/scheduler.c` : `sp_graph_checkpoint_all()` en fin de
+  `sp_scheduler_run` (chemins coopératif et parallèle) — checkpoint auto
+  quand le dernier acteur meurt.
+- Test : `tests/graph_wal.rb` (mutations sans save -> reopen rejoue le
+  WAL ; drop rejoué ; checkpoint explicite). `make test`, golden CLI +
+  bytecode, `make check-alloc` : verts.

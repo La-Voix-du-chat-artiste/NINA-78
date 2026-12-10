@@ -4,3 +4,5 @@ build-asan/
 *.a
 .DS_Store
 /tmp/*
+tests/golden/tmp_*.ngb
+tests/tmp_*.ngb*

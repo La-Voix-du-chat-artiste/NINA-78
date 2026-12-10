@@ -1545,3 +1545,123 @@ graph/objet/classe/bloc restent interdits (`SP_ERR_UNSUPPORTED`).
   Hash interne en mémoire (arena) — un Property est un Hash persisté,
   pas une base de données.
 - Fichier relu entièrement à l'ouverture (pas de mmap partiel).
+
+## 35 — Intégrer toutes les features de GLYPH QUERY (GQ) dans le Graph NINA-78 (CP-65)
+
+### 35.1 Le constat
+
+CP-62 a livré le Graph natif C, mais en surface « méthodes Ruby » :
+`add_node`, `add_edge`, `node`, `neighbors`, `edges_from`, `bfs`,
+`size`, `save`/`Graph.load`. En relisant `gq.nim` (Glyphes), on
+s'aperçoit que **la moitié du vocabulaire GQ manque** :
+
+| GQ | NINA-78 actuel |
+|---|---|
+| `find <label> [where …]` | ❌ aucun (pas d'index label, pas de filtre) |
+| `count [<label>] [where …]` | ❌ |
+| `labels` (porte schéma) | ❌ |
+| `go [back] <type> [from $p] [where …]` | ⚠️ `edges_from`/`neighbors` sans filtre de type ni `back` |
+| `add <label> {props}` | ✅ `add_node(label, props)` |
+| `link $a <type> $b` | ✅ `add_edge(src, dst, type, w)` |
+| `set $n <prop> = <v>` | ❌ |
+| `drop $n` | ❌ |
+
+### 35.2 Deux philosophies possibles
+
+- **(A) Surface GQ textuelle** : parser des lignes `find Person where
+  age > 30` en Nina et compiler vers… rien (le Graph C n'a pas de
+  moteur Cypher). Coûteux, inutile : NINA a déjà un langage.
+- **(B) Méthodes Nina qui rendent chaque feature GQ** (choix retenu) :
+  le « where » devient un bloc Nina (`select { |n| … }`), les valeurs
+  restent des valeurs (règle GQ4 « paramètre, jamais texte » trivially
+  vraie since tout est objet), et le C ne fait que l'indexation.
+
+### 35.3 Contrat proposé (CP-65)
+
+- `g.find(label)` -> Array d'ids (index label u32 -> liste d'ids en C,
+  construit à `add_node`) ; label inconnu -> `[]` (règle C2 Glyphes :
+  jamais une erreur).
+- `g.find(label) { |props| … }` -> filtre prédicat Nina sur les props
+  (équivalent `where`, évalué en Nina, pas en C).
+- `g.count(label)` / `g.count` -> int (taille de l'index / du graphe).
+- `g.labels` -> Array de strings (porte schéma, comme `labels` GQ).
+- `g.edge_types` -> Array de strings (pour `go` : types connus).
+- `g.go(id, type)` -> Array d'ids dst filtrés par type (équivalent
+  `go <type> from $p`) ; `g.go_back(id, type)` -> src (équivalent
+  `go back`) — index d'adjacence entrante en CSR aussi.
+- `g.set(id, prop, value)` -> bool (équivalent `set $n p = v`).
+- `g.drop(id)` -> bool (équivalent `drop $n`) : nœud marqué mort
+  (tomestone) + arêtes supprimées des listes d'adjacence — **pas de
+  free** (arène monotone, LIM-060), juste invalidation.
+- `g.link(a, type, b)` -> alias de `add_edge` (parité vocabulaire GQ).
+
+### 35.4 Contraintes à préserver
+
+- Arène uniquement (`check-alloc` vert) ; index label en tableaux
+  denses C dans l'arène.
+- Graphe toujours non copiable entre arènes (SP_COPY_UNSUPPORTED) ;
+  acteurs accèdent par id + builtins (discipline CP-51/62).
+- Bytecode : builtins communs, pas d'OP dédiés sauf si hot path.
+- Déterminisme : `find`/`go` renvoient les ids en ordre croissant.
+- Labels exacts et case-sensitive (règle C2) ; label inconnu = `[]`,
+  jamais erreur — le client peut proposer `g.labels`.
+
+### 35.5 Hors scope (volontairement)
+
+Pas de compilation vers Cypher (NINA n'a pas de moteur Cypher), pas de
+requête textuelle parsée, pas de `where` textuel — le bloc Nina est
+le `where`. Le GQ de Glyphes reste une *surface* ; ici on rend les
+mêmes *opérations* natives.
+
+## 36 — Persistance Graph façon Glyphes : snapshot + WAL de deltas + checkpoint (CP-66)
+
+### 36.1 Le constat
+
+CP-62 a rendu le Graph persistant mais **explicite** : `g.save(path)`
+reserialize le graphe entier, `Graph.load(path)` le relit. Rien entre
+les deux. Property (CP-64) a choisi l'inverse : write-through à chaque
+mutation. Entre les deux, il y a la troisième voie de Glyphes
+(`wal/wal.nim`, `wal/snapshot.nim`) : **snapshot périodique + WAL
+append-only de deltas entre les snapshots**.
+
+### 36.2 Pourquoi ni l'un ni l'autre extrême
+
+- **Write-through façon Property** : `sp_graph_serialize` réécrit tout
+  le graphe -> chaque `add_edge` O(1) devient une écriture disque
+  O(graph). Catastrophique à 10⁶ arêtes.
+- **Snapshot manuel seul** : un crash perd tout depuis le dernier
+  `save`. Inacceptable pour un graphe long-vivant (acteur superviseur).
+- **WAL de deltas** : chaque mutation append un record binaire
+  (op + args, MasgPack CP-63) -> O(1) par mutation, rejouable au
+  chargement. Le snapshot reste le mécanisme de compaction.
+
+### 36.3 Contrat proposé (CP-66)
+
+- `g = Graph.open(path)` : charge `path` (snapshot) + rejoue
+  `path.wal` s'il existe ; graphe neuf sinon. Le graphe est marqué
+  **persistant** (champ `path` + `dirty` dans `SpGraph`).
+- Mutations (`add_node`, `add_edge`, `set`, `drop` — CP-65) sur un
+  graphe persistant : append du delta sur `path.wal` (O(1), arène +
+  `append_file` CP-59) + `dirty = true`. Pas de reserialize.
+- `g.save(path)` : snapshot complet (inchangé) + **tronque le WAL**
+  associé si `path` == `g.path`.
+- **Checkpoint auto** : quand le dernier acteur meurt (scheduler
+  vide, comme le pattern `Property.update` CP-64) ou sur `g.checkpoint`,
+  si `dirty` : snapshot + truncate WAL.
+- `Graph.load(path)` : inchangé (snapshot seul, sans WAL — pour les
+  graphes read-only).
+- Crash : au prochain `Graph.open`, snapshot + replay WAL -> état
+  exact au dernier delta.
+
+### 36.4 Contraintes
+
+- Arène uniquement pour les structures ; le WAL est un fichier
+  (append_file), pas de l'arène.
+- Deltas en MasgPack (CP-63) : `["add_node", label, props]`,
+  `["add_edge", src, dst, type, w]`, `["set", id, k, v]`,
+  `["drop", id]` — rejoués via les mêmes builtins internes.
+- Graphe non persistant (`Graph.new`) : aucun effet disque, `dirty`
+  ignoré (rétrocompatible CP-62).
+- Acteurs : le graphe persistant vit dans l'arène superviseur ; les
+  acteurs ne font que des builtins (SP_COPY_UNSUPPORTED inchangé).
+- Déterminisme : replay du WAL dans l'ordre d'append.

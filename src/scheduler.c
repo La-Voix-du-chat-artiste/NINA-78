@@ -1,6 +1,7 @@
 /* scheduler.c — ordonnancement coopératif déterministe (CP-19). */
 #include "scheduler.h"
 
+#include "graph.h" /* CP-66 : checkpoint des graphes persistants */
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -163,6 +164,7 @@ static SpSchedStatus scheduler_run_parallel(SpActorSystem *sys,
     for (i = 0; i < n; i++) {
         (void)pthread_join(tids[i], NULL);
     }
+    sp_graph_checkpoint_all(); /* CP-66 */
     if (sys->has_crash) {
         rc = SP_SCHED_CRASH;
     } else {
@@ -268,6 +270,10 @@ SpSchedStatus sp_scheduler_run(SpActorSystem *sys, SpActorStepFn step)
             }
         }
     }
+
+    /* CP-66 : dernier acteur terminé -> checkpoint des graphes
+     * persistants dirty (snapshot + WAL tronqué). */
+    sp_graph_checkpoint_all();
 
     if (sys->has_crash) {
         return SP_SCHED_CRASH;

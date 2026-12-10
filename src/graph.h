@@ -20,17 +20,21 @@
 #include "value.h"
 
 typedef struct SpGraphEdge {
+    uint32_t src;               /* CP-65 : renseigné pour la liste entrante */
     uint32_t dst;
     uint32_t type;              /* id interné dans g->names */
     double weight;              /* CP-60 */
-    struct SpGraphEdge *next;   /* liste d'adjacence du nœud source */
+    struct SpGraphEdge *next;   /* liste d'adjacence sortante de src */
+    struct SpGraphEdge *next_in; /* CP-65 : liste entrante de dst */
 } SpGraphEdge;
 
 typedef struct SpGraphNode {
     uint32_t label;             /* id interné dans g->names */
     SpHash *props;              /* clés String, arène */
-    SpGraphEdge *edges;         /* tête de liste */
+    SpGraphEdge *edges;         /* tête de liste sortante */
+    SpGraphEdge *in_edges;      /* CP-65 : tête de liste entrante (go_back) */
     uint32_t edge_count;
+    uint8_t alive;              /* CP-65 : 0 = tombstone (drop) */
 } SpGraphNode;
 
 typedef struct SpGraph {
@@ -40,6 +44,15 @@ typedef struct SpGraph {
     SpString **names;           /* labels/types internés, arène */
     size_t name_count;
     size_t name_cap;
+    uint8_t *name_kind;         /* CP-65 : bit0 = label, bit1 = type d'arête */
+    uint32_t **lab_ids;         /* CP-65 : par label, ids de nœuds (croissants) */
+    uint32_t *lab_len;
+    uint32_t *lab_cap;
+    SpArena *arena;             /* CP-66 : arène de création (checkpoint) */
+    char *path;                 /* CP-66 : snapshot associé, NULL si non persistant */
+    uint8_t persist;            /* CP-66 : Graph.open -> WAL actif */
+    uint8_t dirty;              /* CP-66 : mutations depuis le dernier checkpoint */
+    uint8_t replaying;          /* CP-66 : replay WAL en cours (pas de ré-append) */
 } SpGraph;
 
 SpGraph *sp_graph_new(SpArena *a);
@@ -57,7 +70,40 @@ int64_t sp_graph_add_node(SpArena *a, SpGraph *g, uint32_t label,
 bool sp_graph_add_edge(SpArena *a, SpGraph *g, uint32_t src, uint32_t dst,
                        uint32_t type, double weight);
 
+/* CP-65 : nœud vivant uniquement (tombstone -> NULL, comme id inconnu). */
 const SpGraphNode *sp_graph_node(const SpGraph *g, uint32_t id);
+
+/* CP-65 — vocabulaire GQ (DISCOVERY.md §35) :
+ * find : ids vivants du label (croissants) ; label inconnu -> liste vide.
+ * count_label : nombre de nœuds vivants du label.
+ * labels / edge_types : noms internés utilisés comme label / type.
+ * go / go_back : voisins par type d'arête (ids vivants, triés croissant).
+ * set_prop : pose une propriété (false si nœud mort ou OOM).
+ * drop : tombstone (false si déjà mort). */
+bool sp_graph_find(SpArena *a, const SpGraph *g, uint32_t label,
+                   SpArray **out);
+size_t sp_graph_count_label(const SpGraph *g, uint32_t label);
+bool sp_graph_labels(SpArena *a, const SpGraph *g, SpArray **out);
+bool sp_graph_edge_types(SpArena *a, const SpGraph *g, SpArray **out);
+bool sp_graph_go(SpArena *a, const SpGraph *g, uint32_t id, uint32_t type,
+                 SpArray **out);
+bool sp_graph_go_back(SpArena *a, const SpGraph *g, uint32_t id,
+                      uint32_t type, SpArray **out);
+bool sp_graph_set_prop(SpArena *a, SpGraph *g, uint32_t id, SpString *key,
+                       SpValue v);
+bool sp_graph_drop(SpGraph *g, uint32_t id);
+
+/* CP-66 — persistance snapshot + WAL (DISCOVERY.md §36,
+ * GRAPH_WAL_CODING_PLAN.md). Un record WAL = u32 LE len + payload
+ * MasgPack `["op", args…]`. */
+void sp_graph_mark_persist(SpArena *a, SpGraph *g, const char *path);
+bool sp_graph_wal_append(SpGraph *g, const SpString *record);
+bool sp_graph_wal_replay(SpArena *a, SpGraph *g, const char *buf,
+                         size_t len);
+size_t sp_graph_serialize_cap(const SpGraph *g);
+bool sp_graph_checkpoint(SpGraph *g); /* snapshot + tronque le WAL si dirty */
+void sp_graph_wal_truncate(SpGraph *g); /* tronque path.wal, dirty = 0 */
+void sp_graph_checkpoint_all(void);   /* tous les graphes persistants dirty */
 
 /* BFS depuis start, profondeur max max_depth (0 = illimité) ; pousse les
  * ids visités (ordre de visite, ex-aequo par id) dans out (créé).

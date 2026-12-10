@@ -6,10 +6,11 @@
 #include <string.h>
 
 #include "decimal.h"
+#include "masgpack.h"
 #include "object.h" /* sp_string_equal, sp_array_new, sp_array_push */
 
 #define SP_GRAPH_MAGIC "NGB1"
-#define SP_GRAPH_VERSION 1u
+#define SP_GRAPH_VERSION 2u /* CP-65 : octet alive par nœud */
 
 SpGraph *sp_graph_new(SpArena *a)
 {
@@ -19,6 +20,7 @@ SpGraph *sp_graph_new(SpArena *a)
         return NULL;
     }
     memset(g, 0, sizeof(*g));
+    g->arena = a; /* CP-66 */
     return g;
 }
 
@@ -35,17 +37,34 @@ int64_t sp_graph_intern(SpArena *a, SpGraph *g, SpString *s)
         size_t ncap = g->name_cap == 0 ? 8 : g->name_cap * 2;
         SpString **nn =
             sp_arena_alloc_array(a, ncap, sizeof(SpString *));
+        uint8_t *nk = sp_arena_alloc_array(a, ncap, sizeof(uint8_t));
+        uint32_t **li = sp_arena_alloc_array(a, ncap, sizeof(uint32_t *));
+        uint32_t *ll = sp_arena_alloc_array(a, ncap, sizeof(uint32_t));
+        uint32_t *lc = sp_arena_alloc_array(a, ncap, sizeof(uint32_t));
 
-        if (nn == NULL) {
+        if (nn == NULL || nk == NULL || li == NULL || ll == NULL ||
+            lc == NULL) {
             return -1;
         }
         if (g->names != NULL) {
             memcpy(nn, g->names, g->name_count * sizeof(SpString *));
+            memcpy(nk, g->name_kind, g->name_count * sizeof(uint8_t));
+            memcpy(li, g->lab_ids, g->name_count * sizeof(uint32_t *));
+            memcpy(ll, g->lab_len, g->name_count * sizeof(uint32_t));
+            memcpy(lc, g->lab_cap, g->name_count * sizeof(uint32_t));
         }
         g->names = nn;
+        g->name_kind = nk;
+        g->lab_ids = li;
+        g->lab_len = ll;
+        g->lab_cap = lc;
         g->name_cap = ncap;
     }
     g->names[g->name_count] = s;
+    g->name_kind[g->name_count] = 0;
+    g->lab_ids[g->name_count] = NULL;
+    g->lab_len[g->name_count] = 0;
+    g->lab_cap[g->name_count] = 0;
     return (int64_t)g->name_count++;
 }
 
@@ -75,7 +94,26 @@ int64_t sp_graph_add_node(SpArena *a, SpGraph *g, uint32_t label,
     g->nodes[g->node_count].label = label;
     g->nodes[g->node_count].props = props;
     g->nodes[g->node_count].edges = NULL;
+    g->nodes[g->node_count].in_edges = NULL;
     g->nodes[g->node_count].edge_count = 0;
+    g->nodes[g->node_count].alive = 1;
+    /* CP-65 : index label (ids croissants par construction) */
+    g->name_kind[label] |= 1u;
+    if (g->lab_len[label] == g->lab_cap[label]) {
+        uint32_t ncap = g->lab_cap[label] == 0 ? 4 : g->lab_cap[label] * 2;
+        uint32_t *ni = sp_arena_alloc_array(a, ncap, sizeof(uint32_t));
+
+        if (ni == NULL) {
+            return -1;
+        }
+        if (g->lab_ids[label] != NULL) {
+            memcpy(ni, g->lab_ids[label],
+                   g->lab_len[label] * sizeof(uint32_t));
+        }
+        g->lab_ids[label] = ni;
+        g->lab_cap[label] = ncap;
+    }
+    g->lab_ids[label][g->lab_len[label]++] = (uint32_t)g->node_count;
     return (int64_t)g->node_count++;
 }
 
@@ -84,25 +122,31 @@ bool sp_graph_add_edge(SpArena *a, SpGraph *g, uint32_t src, uint32_t dst,
 {
     SpGraphEdge *e;
 
-    if (src >= g->node_count || dst >= g->node_count) {
+    if (src >= g->node_count || dst >= g->node_count ||
+        !g->nodes[src].alive || !g->nodes[dst].alive) {
         return false;
     }
     e = sp_arena_alloc(a, sizeof(SpGraphEdge));
     if (e == NULL) {
         return false;
     }
+    e->src = src;
     e->dst = dst;
     e->type = type;
     e->weight = weight;
     e->next = g->nodes[src].edges;
     g->nodes[src].edges = e;
     g->nodes[src].edge_count++;
+    /* CP-65 : index entrant pour go_back */
+    g->name_kind[type] |= 2u;
+    e->next_in = g->nodes[dst].in_edges;
+    g->nodes[dst].in_edges = e;
     return true;
 }
 
 const SpGraphNode *sp_graph_node(const SpGraph *g, uint32_t id)
 {
-    if (id >= g->node_count) {
+    if (id >= g->node_count || !g->nodes[id].alive) {
         return NULL;
     }
     return &g->nodes[id];
@@ -117,7 +161,7 @@ bool sp_graph_bfs(SpArena *a, const SpGraph *g, uint32_t start,
     int64_t *depth;
     size_t qh = 0;
 
-    if (start >= g->node_count) {
+    if (start >= g->node_count || !g->nodes[start].alive) {
         return false;
     }
     queue = sp_array_new(a);
@@ -146,7 +190,7 @@ bool sp_graph_bfs(SpArena *a, const SpGraph *g, uint32_t start,
             continue; /* on visite mais on n'étend pas */
         }
         for (e = g->nodes[cur].edges; e != NULL; e = e->next) {
-            if (!seen[e->dst]) {
+            if (!seen[e->dst] && g->nodes[e->dst].alive) {
                 seen[e->dst] = true;
                 depth[e->dst] = depth[cur] + 1;
                 if (!sp_array_push(a, queue,
@@ -159,6 +203,401 @@ bool sp_graph_bfs(SpArena *a, const SpGraph *g, uint32_t start,
     }
     *out = visited;
     return true;
+}
+
+/* ---- CP-65 : vocabulaire GQ (DISCOVERY.md §35) --------------------- */
+
+static void sort_u32(uint32_t *v, size_t n)
+{
+    size_t i, j;
+
+    for (i = 1; i < n; i++) {
+        uint32_t k = v[i];
+
+        for (j = i; j > 0 && v[j - 1] > k; j--) {
+            v[j] = v[j - 1];
+        }
+        v[j] = k;
+    }
+}
+
+bool sp_graph_find(SpArena *a, const SpGraph *g, uint32_t label,
+                   SpArray **out)
+{
+    SpArray *r = sp_array_new(a);
+    uint32_t i;
+
+    if (r == NULL) {
+        return false;
+    }
+    if (label < g->name_count) {
+        for (i = 0; i < g->lab_len[label]; i++) {
+            uint32_t id = g->lab_ids[label][i];
+
+            if (g->nodes[id].alive &&
+                !sp_array_push(a, r, sp_value_int((int64_t)id))) {
+                return false;
+            }
+        }
+    }
+    *out = r;
+    return true;
+}
+
+size_t sp_graph_count_label(const SpGraph *g, uint32_t label)
+{
+    size_t n = 0;
+    uint32_t i;
+
+    if (label < g->name_count) {
+        for (i = 0; i < g->lab_len[label]; i++) {
+            if (g->nodes[g->lab_ids[label][i]].alive) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+static bool collect_names(SpArena *a, const SpGraph *g, uint8_t bit,
+                          SpArray **out)
+{
+    SpArray *r = sp_array_new(a);
+    size_t i;
+
+    if (r == NULL) {
+        return false;
+    }
+    for (i = 0; i < g->name_count; i++) {
+        if ((g->name_kind[i] & bit) &&
+            !sp_array_push(a, r, sp_value_string(g->names[i]))) {
+            return false;
+        }
+    }
+    *out = r;
+    return true;
+}
+
+bool sp_graph_labels(SpArena *a, const SpGraph *g, SpArray **out)
+{
+    return collect_names(a, g, 1u, out);
+}
+
+bool sp_graph_edge_types(SpArena *a, const SpGraph *g, SpArray **out)
+{
+    return collect_names(a, g, 2u, out);
+}
+
+static bool collect_side(SpArena *a, const SpGraph *g, uint32_t id,
+                         uint32_t type, bool backward, SpArray **out)
+{
+    const SpGraphNode *nd;
+    const SpGraphEdge *e;
+    SpArray *r;
+    uint32_t *tmp;
+    size_t n = 0, i;
+
+    nd = sp_graph_node(g, id);
+    if (nd == NULL) {
+        return false;
+    }
+    r = sp_array_new(a);
+    tmp = sp_arena_alloc_array(a, g->node_count > 0 ? g->node_count : 1,
+                               sizeof(uint32_t));
+    if (r == NULL || tmp == NULL) {
+        return false;
+    }
+    for (e = backward ? nd->in_edges : nd->edges; e != NULL;
+         e = backward ? e->next_in : e->next) {
+        uint32_t other = backward ? e->src : e->dst;
+
+        if (e->type == type && g->nodes[other].alive) {
+            tmp[n++] = other;
+        }
+    }
+    sort_u32(tmp, n);
+    for (i = 0; i < n; i++) {
+        if (!sp_array_push(a, r, sp_value_int((int64_t)tmp[i]))) {
+            return false;
+        }
+    }
+    *out = r;
+    return true;
+}
+
+bool sp_graph_go(SpArena *a, const SpGraph *g, uint32_t id, uint32_t type,
+                 SpArray **out)
+{
+    return collect_side(a, g, id, type, false, out);
+}
+
+bool sp_graph_go_back(SpArena *a, const SpGraph *g, uint32_t id,
+                      uint32_t type, SpArray **out)
+{
+    return collect_side(a, g, id, type, true, out);
+}
+
+bool sp_graph_set_prop(SpArena *a, SpGraph *g, uint32_t id, SpString *key,
+                       SpValue v)
+{
+    if (id >= g->node_count || !g->nodes[id].alive) {
+        return false;
+    }
+    return sp_hash_set(a, g->nodes[id].props, key, v);
+}
+
+bool sp_graph_drop(SpGraph *g, uint32_t id)
+{
+    if (id >= g->node_count || !g->nodes[id].alive) {
+        return false;
+    }
+    g->nodes[id].alive = 0;
+    return true;
+}
+
+/* ---- CP-66 : persistance snapshot + WAL (DISCOVERY.md §36) --------- */
+
+#define SP_GRAPH_REG_MAX 64
+static SpGraph *g_reg[SP_GRAPH_REG_MAX];
+static size_t g_reg_n;
+
+static void wal_path(const SpGraph *g, char *buf, size_t cap)
+{
+    size_t n = strlen(g->path);
+
+    if (n + 5 > cap) {
+        n = cap - 5;
+    }
+    memcpy(buf, g->path, n);
+    memcpy(buf + n, ".wal", 5);
+}
+
+void sp_graph_mark_persist(SpArena *a, SpGraph *g, const char *path)
+{
+    size_t n = strlen(path);
+
+    g->path = sp_arena_alloc(a, n + 1);
+    if (g->path == NULL) {
+        return;
+    }
+    memcpy(g->path, path, n + 1);
+    g->persist = 1;
+    g->dirty = 0;
+    if (g_reg_n < SP_GRAPH_REG_MAX) {
+        g_reg[g_reg_n++] = g;
+    }
+}
+
+bool sp_graph_wal_append(SpGraph *g, const SpString *record)
+{
+    char wpath[4104];
+    FILE *f;
+
+    if (!g->persist || g->replaying || g->path == NULL) {
+        return true; /* graphe non persistant : rien à faire */
+    }
+    wal_path(g, wpath, sizeof(wpath));
+    f = fopen(wpath, "ab");
+    if (f == NULL) {
+        return false;
+    }
+    if (fwrite(record->bytes, 1, record->len, f) != record->len) {
+        (void)fclose(f);
+        return false;
+    }
+    if (fclose(f) != 0) {
+        return false;
+    }
+    g->dirty = 1;
+    return true;
+}
+
+bool sp_graph_wal_replay(SpArena *a, SpGraph *g, const char *buf,
+                         size_t len)
+{
+    const char *p = buf;
+    size_t left = len;
+
+    g->replaying = 1;
+    while (left >= 4) {
+        uint32_t rlen = (uint32_t)(unsigned char)p[0] |
+                        ((uint32_t)(unsigned char)p[1] << 8) |
+                        ((uint32_t)(unsigned char)p[2] << 16) |
+                        ((uint32_t)(unsigned char)p[3] << 24);
+        SpValue rec;
+        SpArray *arr;
+        const char *op;
+
+        p += 4;
+        left -= 4;
+        if (rlen > left) {
+            g->replaying = 0;
+            return false; /* WAL tronqué : on refuse plutôt que deviner */
+        }
+        if (sp_mp_decode(a, p, rlen, &rec) != SP_MP_OK ||
+            rec.tag != SP_VAL_ARRAY ||
+            !sp_value_as_array(rec, &arr) || arr->len < 1 ||
+            arr->items[0].tag != SP_VAL_STRING) {
+            g->replaying = 0;
+            return false;
+        }
+        op = arr->items[0].as.string->bytes;
+        if (arr->len == 3 && memcmp(op, "add_node", 8) == 0 &&
+            arr->items[1].tag == SP_VAL_STRING) {
+            int64_t lid = sp_graph_intern(a, g, arr->items[1].as.string);
+            SpHash *props = NULL;
+
+            if (lid < 0) {
+                g->replaying = 0;
+                return false;
+            }
+            if (arr->items[2].tag == SP_VAL_HASH) {
+                props = arr->items[2].as.hash;
+            }
+            if (sp_graph_add_node(a, g, (uint32_t)lid, props) < 0) {
+                g->replaying = 0;
+                return false;
+            }
+        } else if (arr->len == 5 && memcmp(op, "add_edge", 8) == 0 &&
+                   arr->items[1].tag == SP_VAL_INT &&
+                   arr->items[2].tag == SP_VAL_INT &&
+                   arr->items[3].tag == SP_VAL_STRING) {
+            int64_t tid = sp_graph_intern(a, g, arr->items[3].as.string);
+            double w = 1.0;
+
+            if (tid < 0) {
+                g->replaying = 0;
+                return false;
+            }
+            if (arr->items[4].tag == SP_VAL_FLOAT) {
+                w = arr->items[4].as.floating;
+            } else if (arr->items[4].tag == SP_VAL_INT) {
+                w = (double)arr->items[4].as.integer;
+            }
+            if (!sp_graph_add_edge(a, g, (uint32_t)arr->items[1].as.integer,
+                                   (uint32_t)arr->items[2].as.integer,
+                                   (uint32_t)tid, w)) {
+                g->replaying = 0;
+                return false;
+            }
+        } else if (arr->len == 4 && memcmp(op, "set", 3) == 0 &&
+                   arr->items[1].tag == SP_VAL_INT &&
+                   arr->items[2].tag == SP_VAL_STRING) {
+            if (!sp_graph_set_prop(a, g, (uint32_t)arr->items[1].as.integer,
+                                   arr->items[2].as.string, arr->items[3])) {
+                g->replaying = 0;
+                return false;
+            }
+        } else if (arr->len == 2 && memcmp(op, "drop", 4) == 0 &&
+                   arr->items[1].tag == SP_VAL_INT) {
+            (void)sp_graph_drop(g, (uint32_t)arr->items[1].as.integer);
+        } else {
+            g->replaying = 0;
+            return false; /* op inconnu : WAL d'une autre version */
+        }
+        p += rlen;
+        left -= rlen;
+    }
+    g->replaying = 0;
+    g->dirty = 0;
+    return true;
+}
+
+size_t sp_graph_serialize_cap(const SpGraph *g)
+{
+    size_t cap = 16, i;
+    SpHashNode *hn;
+    const SpGraphEdge *e;
+
+    for (i = 0; i < g->name_count; i++) {
+        cap += 4 + g->names[i]->len;
+    }
+    cap += 4;
+    for (i = 0; i < g->node_count; i++) {
+        cap += 9; /* label + prop_count + alive */
+        for (hn = g->nodes[i].props->head; hn != NULL;
+             hn = hn->order_next) {
+            size_t vlen = 9;
+
+            if (hn->value.tag == SP_VAL_STRING &&
+                hn->value.as.string != NULL) {
+                vlen = 5 + hn->value.as.string->len;
+            }
+            cap += 4 + hn->key->len + vlen;
+        }
+    }
+    cap += 4;
+    for (i = 0; i < g->node_count; i++) {
+        for (e = g->nodes[i].edges; e != NULL; e = e->next) {
+            cap += 20;
+        }
+    }
+    return cap;
+}
+
+bool sp_graph_checkpoint(SpGraph *g)
+{
+    char wpath[4104];
+    char *buf;
+    size_t cap;
+    int64_t n;
+    FILE *f;
+
+    if (!g->persist || !g->dirty || g->path == NULL) {
+        return true;
+    }
+    cap = sp_graph_serialize_cap(g);
+    buf = sp_arena_alloc(g->arena, cap);
+    if (buf == NULL) {
+        return false;
+    }
+    n = sp_graph_serialize(g, buf, cap);
+    if (n < 0) {
+        return false;
+    }
+    f = fopen(g->path, "wb");
+    if (f == NULL) {
+        return false;
+    }
+    if (fwrite(buf, 1, (size_t)n, f) != (size_t)n || fclose(f) != 0) {
+        return false;
+    }
+    /* tronque le WAL : le snapshot contient tout */
+    wal_path(g, wpath, sizeof(wpath));
+    f = fopen(wpath, "wb");
+    if (f == NULL) {
+        return false;
+    }
+    if (fclose(f) != 0) {
+        return false;
+    }
+    g->dirty = 0;
+    return true;
+}
+
+void sp_graph_wal_truncate(SpGraph *g)
+{
+    char wpath[4104];
+    FILE *f;
+
+    if (!g->persist || g->path == NULL) {
+        return;
+    }
+    wal_path(g, wpath, sizeof(wpath));
+    f = fopen(wpath, "wb");
+    if (f != NULL) {
+        (void)fclose(f);
+    }
+    g->dirty = 0;
+}
+
+void sp_graph_checkpoint_all(void)
+{
+    size_t i;
+
+    for (i = 0; i < g_reg_n; i++) {
+        (void)sp_graph_checkpoint(g_reg[i]);
+    }
 }
 
 /* ---- sérialisation binaire (little-endian explicite) -------------- */
@@ -304,13 +743,16 @@ int64_t sp_graph_serialize(const SpGraph *g, char *buf, size_t cap)
         const SpGraphNode *nd = &g->nodes[i];
         SpHashNode *hn;
 
-        if (left < 4 + 4) {
+        if (left < 4 + 4 + 1) {
             return -1;
         }
         put_u32(&p, nd->label);
         left -= 4;
         put_u32(&p, (uint32_t)sp_hash_length(nd->props));
         left -= 4;
+        p[0] = (char)nd->alive; /* CP-65, version 2 */
+        p += 1;
+        left -= 1;
         for (hn = nd->props->head; hn != NULL; hn = hn->order_next) {
             int64_t r;
 
@@ -331,7 +773,16 @@ int64_t sp_graph_serialize(const SpGraph *g, char *buf, size_t cap)
         const SpGraphEdge *e;
 
         for (i = 0; i < g->node_count; i++) {
-            total_edges += g->nodes[i].edge_count;
+            const SpGraphEdge *e2;
+
+            if (!g->nodes[i].alive) {
+                continue;
+            }
+            for (e2 = g->nodes[i].edges; e2 != NULL; e2 = e2->next) {
+                if (g->nodes[e2->dst].alive) {
+                    total_edges++;
+                }
+            }
         }
         if (left < 4) {
             return -1;
@@ -339,7 +790,13 @@ int64_t sp_graph_serialize(const SpGraph *g, char *buf, size_t cap)
         put_u32(&p, (uint32_t)total_edges);
         left -= 4;
         for (i = 0; i < g->node_count; i++) {
+            if (!g->nodes[i].alive) {
+                continue;
+            }
             for (e = g->nodes[i].edges; e != NULL; e = e->next) {
+                if (!g->nodes[e->dst].alive) {
+                    continue;
+                }
                 if (left < 20) {
                     return -1;
                 }
@@ -515,12 +972,19 @@ SpGraph *sp_graph_deserialize(SpArena *a, const char *buf, size_t len,
         uint32_t prop_count = get_u32(&r);
         uint32_t j;
         int64_t id;
+        uint8_t alive = 1;
 
+        if (version >= 2u && r.left >= 1) {
+            alive = (uint8_t)r.p[0];
+            r.p += 1;
+            r.left -= 1;
+        }
         id = sp_graph_add_node(a, g, label, NULL);
         if (id < 0) {
             r.bad = true;
             break;
         }
+        g->nodes[id].alive = alive;
         for (j = 0; j < prop_count && !r.bad; j++) {
             SpString *k = NULL;
             SpValue v;

@@ -1362,7 +1362,9 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
                 *out = sp_value_graph(g);
                 return true;
             }
-            if (n->text_len == 4 && memcmp(n->text, "load", 4) == 0) {
+            if ((n->text_len == 4 && memcmp(n->text, "load", 4) == 0) ||
+                (n->text_len == 4 && memcmp(n->text, "open", 4) == 0)) {
+                /* CP-66 : Graph.open(path) en plus de Graph.load(path) */
                 SpValue *args = NULL;
                 SpBuiltinStatus st;
                 bool ok = false;
@@ -1385,8 +1387,8 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
                 return st == SP_BUILTIN_ARITY ? false : ok;
             }
             fail_node(ev, SP_ERR_NAME, n,
-                      "methode de classe 'Graph.%.*s' inconnue (new/load "
-                      "seuls)",
+                      "methode de classe 'Graph.%.*s' inconnue (new/load/"
+                      "open seuls)",
                       n->text != NULL ? (int)n->text_len : 0,
                       n->text != NULL ? n->text : "");
             return false;
