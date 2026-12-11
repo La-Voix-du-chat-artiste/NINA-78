@@ -85,6 +85,7 @@ yields. Honest caveats are documented, not hidden: `docs/limitations.md`.
 
 - `docs/grammar.md` — the frozen grammar, diagnostics, exit codes.
 - `docs/ai-first.md` — note to AI coders: why the language is small on purpose.
+- `docs/contracts-for-llm.md` — field report: contracts as an aid (resolve-time purity checks) vs a chore (fluid designs), with a recipe.
 - `docs/actors-for-llm.md` — note to AI coders: when a feature is better as an Actor (with measured figures).
 - `docs/contracts.md` — Design-by-Contract semantics.
 - `docs/limitations.md` / `docs/issues.md` — deliberate divergences from Ruby, known limits, fixed bugs.
