@@ -66,6 +66,7 @@ typedef struct SpMethodInfo {
     uint32_t name;      /* symbole interné */
     int32_t owner;      /* index de classe propriétaire */
     SpNodeId node;      /* noeud SP_NODE_METHOD_DEF */
+    const SpAst *ast;   /* CP-74 : AST d'où vient la méthode (require) */
     size_t param_count;
     size_t local_count; /* slots de locales (hors paramètres) */
 } SpMethodInfo;
@@ -74,11 +75,19 @@ typedef struct SpClassInfo {
     uint32_t name;      /* symbole interné */
     int32_t super;      /* index du parent, -1 si racine */
     SpNodeId node;      /* noeud SP_NODE_CLASS_DEF */
+    const SpAst *ast;   /* CP-74 : AST d'où vient la classe (require) */
     size_t method_first;    /* tranche dans methods[] */
     size_t method_count;
     size_t invariant_first; /* tranche dans invariants[] (SpNodeId) */
     size_t invariant_count;
 } SpClassInfo;
+
+/* CP-74 : un fichier chargé par require. */
+typedef struct SpRequiredFile {
+    SpString *path;   /* chemin tel que passé à require */
+    SpAst *ast;        /* AST du fichier (arène) */
+    SpNodeId prog;     /* noeud SP_NODE_PROGRAM de ce fichier */
+} SpRequiredFile;
 
 typedef struct SpProgram {
     SpIntern names;         /* table des symboles */
@@ -90,13 +99,20 @@ typedef struct SpProgram {
     bool lit_arena_ready;
     SpClassInfo *classes;   /* arène ; ordre source */
     size_t class_count;
+    size_t class_cap;       /* CP-74 : capacité (croissance append) */
     SpMethodInfo *methods;  /* arène ; ordre source */
     size_t method_count;
     SpNodeId *invariants;   /* arène ; noeuds de classe */
     size_t invariant_count;
+    size_t invariant_cap;   /* CP-74 */
     size_t top_local_count; /* slots de locales du programme (CP-08 :
                              * frame racine, initialisées à nil) */
     SpNodeId program_node;
+    /* CP-74 : registry require-once (fichiers chargés, arène) */
+    SpRequiredFile *required;
+    size_t required_count;
+    size_t required_cap;
+    size_t klasses_built; /* classes runtime déjà construites (CP-74) */
 } SpProgram;
 
 /* Résout tout le programme (classes puis corps puis code de niveau
@@ -105,6 +121,12 @@ typedef struct SpProgram {
  * false : diagnostic enregistré dans diag, *out inchangé. */
 bool sp_resolve(SpArena *arena, SpDiag *diag, SpAst *ast,
                 SpNodeId program, SpProgram *out);
+
+/* CP-74 (require) : résout un programme SUPPLÉMENTAIRE dans un SpProgram
+ * existant (table d'internage partagée, classes/méthodes ajoutées en
+ * fin de table). program_node de prog est restauré après l'appel. */
+bool sp_resolve_into(SpArena *arena, SpDiag *diag, SpAst *ast,
+                     SpNodeId program, SpProgram *prog);
 
 /* Index de classe par symbole interné ; -1 si inconnu. */
 int32_t sp_resolve_class_by_name(const SpProgram *p, uint32_t name);

@@ -1925,6 +1925,14 @@ bool sp_parser_run(SpParser *p, SpNodeId *program_out)
             if (c == SP_NODE_INVALID || !add_kid(p, prog, c, &t)) {
                 break;
             }
+        } else if (p->cur.kind == SP_TOK_KW_REQUIRE) {
+            /* CP-74 : `require "path"` accepté au niveau programme */
+            p->saw_exec = true;
+            st = parse_contract(p);
+            if (st == SP_NODE_INVALID ||
+                !add_kid(p, prog, st, &t)) {
+                break;
+            }
         } else {
             p->saw_exec = true;
             st = parse_statement(p);

@@ -1195,7 +1195,8 @@ static void test_resolve_fixtures(void)
         { "class_reopen", SP_ERR_RESOLVE },
         { "method_duplicate", SP_ERR_RESOLVE },
         { "parent_after_child", SP_ERR_RESOLVE },
-        { "require_file_load", SP_ERR_UNSUPPORTED },
+        /* CP-74 : `require "fichier"` est désormais accepté (chargement
+         * au runtime) — plus de fixture d'échec ici (ISS-014 clos). */
         { "unsupported_eval", SP_ERR_NAME },
     };
     size_t i;

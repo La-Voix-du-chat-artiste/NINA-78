@@ -1,0 +1,9 @@
+# Fixture CP-74 : lib chargée par require dans core_require.rb.
+class Greeter
+  def hello(name)
+    return "hello " + name
+  end
+  def answer
+    return 42
+  end
+end

@@ -1,0 +1,59 @@
+# Ruckblick — mini « git » actor-first sur Graph (CP-72, DISCOVERY.md
+# §40, RUCKBICK_CODING_PLAN.md). Chargé par `require "lib/ruckblick.nina"`
+# (CP-74) depuis tests/ruckblick_driver.rb (tests/run_ruckblick.sh).
+#
+# Sémantique acteur NINA-78 : chaque message déclenche UNE exécution de
+# run() (variables locales fraîches) — pas de serveur long vivant. Donc
+# « un acteur par commit » (pattern CP-64) : chaque message porte le
+# path, l'acteur ouvre le graphe, applique, committe, meurt.
+
+class Writer
+  def run
+    m = actor_receive()
+    g = Graph.open(m[1])
+    deltas = []
+    ops = m[4]
+    i = 0
+    while i < ops.length
+      op = ops[i]
+      if op[0] == "add"
+        id = g.add_node(op[1], nil)
+        deltas.push(["node", id, op[1]])
+      elsif op[0] == "set"
+        g.set(op[1], op[2], op[3])
+        deltas.push(["set", op[1], op[2], op[3]])
+      elsif op[0] == "link"
+        g.link(op[1], op[2], op[3])
+        deltas.push(["edge", op[1], op[2], op[3]])
+      end
+      i = i + 1
+    end
+    gen = g.commit(m[2], m[3], deltas)
+    puts(gen)
+  end
+end
+
+# Follower : lecture seule du .ghist (history / diff / watermark).
+class Follower
+  def run
+    m = actor_receive()
+    g = Graph.open(m[1])
+    if m[0] == "history"
+      h = g.history
+      puts(h.length)
+      i = 0
+      while i < h.length
+        puts(h[i])
+        i = i + 1
+      end
+    elsif m[0] == "diff"
+      d = g.diff(m[2], m[3])
+      puts(d.length)
+      puts(d[0][0])
+      puts(d[0][1])
+      puts(d[1][1])
+    elsif m[0] == "watermark"
+      puts(g.watermark)
+    end
+  end
+end

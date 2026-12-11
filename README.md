@@ -270,6 +270,32 @@ h = Graph.load("social.ngb")   # snapshot only, read-only style
   arena and actors access it through builtins (same discipline as the
   shared read-only AST).
 
+## Ruckblick: a git-like versioned graph, actor-first (CP-71…74)
+
+`Project -[:HAS_FILE]-> File -[:HAS_LINE]-> Line`, with an **append-only
+revision log** (`path.ghist`, never truncated by checkpoints — Glyphes
+`.vhist`-style, linear history, not branches) and `require "path"` for
+loading libraries (CP-74):
+
+```ruby
+require "lib/ruckblick.nina"   # CP-74: require-once, AST + bytecode
+g = Graph.open("repo.nina")
+g.commit("main", "nina", [["node", id, "Line"]])  # -> generation 1
+g.history                       # => [1, 2, ...]
+g.diff(0, g.watermark)          # frames changed since rev 0, O(changed)
+```
+
+- One **actor per commit** (NINA-78 actors are one-shot per message):
+  the Writer actor opens the graph, applies the ops, appends the `.ghist`
+  frame; a Follower actor answers `history`/`diff` read-only.
+- **push/pull** over TCP loopback: ship `g.diff(0, watermark)` as
+  MasgPack frames, the remote re-commits them (`tests/run_ruckblick_pushpull.sh`).
+- Heavy bench (`tests/run_ruckblick_bench.sh`, 30k commits, 256 MB arena):
+  30 000 commits in **2 511 ms** (~84 µs/commit), `history`+`diff(0,N)`
+  in **28 ms**, reopen (WAL replay + `.ghist` scan) in **16 ms**;
+  `.wal` 1.5 MB, `.ghist` 2.6 MB (~88 B/commit); 1 000 actor-commits in
+  **65 ms** (~70 µs/actor).
+
 ## MasgPack: binary serialization for any value (CP-63)
 
 `MasgPack` serializes any NINA-78 value to MessagePack-format bytes

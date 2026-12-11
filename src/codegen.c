@@ -905,6 +905,32 @@ static bool cg_stmt(Cg *g, SpNodeId id)
             return false;
         }
         return cg_op(g, OP_POP, n);
+    case SP_NODE_CONTRACT: {
+        /* CP-74 : `require "path"` -> appel builtin require(path) */
+        SpAstNode *cn = n;
+        SpNodeId e = cg_child(g, n, 0);
+        SpAstNode *en = e != SP_NODE_INVALID ? cg_node(g, e) : NULL;
+        uint32_t sym;
+
+        if (cn == NULL || cn->op != (uint32_t)SP_TOK_KW_REQUIRE ||
+            en == NULL || en->kind != SP_NODE_STR_LIT) {
+            cg_fail(g, SP_ERR_UNSUPPORTED, n,
+                    "clause de contrat hors corps de methode (codegen)");
+            return false;
+        }
+        if (!cg_op(g, OP_PUSH_NIL, n)) {
+            return false;
+        }
+        if (!cg_expr(g, e)) {
+            return false;
+        }
+        if (!sp_intern(&g->prog->names, g->arena, "require", 7, &sym)) {
+            cg_fail(g, SP_ERR_OUT_OF_MEMORY, n, "arene (codegen require)");
+            return false;
+        }
+        return cg_op(g, OP_SEND, n) && cg_u32(g, sym) && cg_u32(g, 1) &&
+               cg_op(g, OP_POP, n);
+    }
     case SP_NODE_CLASS_DEF:
     case SP_NODE_METHOD_DEF:
         /* gérés au niveau programme / classe, pas ici */
@@ -914,6 +940,164 @@ static bool cg_stmt(Cg *g, SpNodeId id)
         cg_fail(g, SP_ERR_INTERNAL, n, "noeud inattendu (codegen stmt)");
         return false;
     }
+}
+
+/* CP-74 : émet une classe (OP_DEF_CLASS + méthodes) depuis
+ * l'AST rast (fichier principal ou require). */
+static bool cg_emit_class(Cg *g, SpAst *rast, SpProgram *prog, SpNodeId c)
+{
+    SpAstNode *cn = sp_ast_get(rast, c);
+        if (cn == NULL) {
+        cg_fail(g, SP_ERR_INTERNAL, NULL, "table AST incoherente");
+        return false;
+    }
+    if (cn->kind == SP_NODE_CLASS_DEF) {
+            /* OP_DEF_CLASS class_idx super ; les méthodes suivent en
+             * sous-programmes sautés */
+            int32_t super = -1;
+            int32_t class_idx = -1;
+            SpNodeId sup = cg_child(g, cn, 0);
+            SpNodeId m;
+            size_t ci2;
+
+            for (ci2 = 0; ci2 < prog->class_count; ci2++) {
+                if (prog->classes[ci2].node == c) {
+                    class_idx = (int32_t)ci2;
+                    break;
+                }
+            }
+            if (class_idx < 0) {
+                cg_fail(g, SP_ERR_INTERNAL, cn, "classe non résolue");
+                return false;
+            }
+            if (sup != SP_NODE_INVALID) {
+                SpAstNode *sn = cg_node(g, sup);
+
+                if (sn == NULL) {
+                    return false;
+                }
+                if (sn->kind == SP_NODE_CLASS_REF) {
+                    if (sn->op != (uint32_t)SP_RSLT_CLASS) {
+                        cg_fail(g, SP_ERR_INTERNAL, cn, "parent non résolu");
+                        return false;
+                    }
+                    super = (int32_t)sn->ival;
+                }
+            }
+            if (!cg_op(g, OP_DEF_CLASS, cn) ||
+                !cg_u32(g, (uint32_t)class_idx) ||
+                !cg_u32(g, (uint32_t)super)) {
+                return false;
+            }
+            for (m = cn->first_child; m != SP_NODE_INVALID;
+                 m = sp_ast_get(rast, m)->next_sibling) {
+                SpAstNode *mn = sp_ast_get(rast, m);
+                const SpMethodInfo *mi = NULL;
+                size_t k;
+
+                if (mn == NULL || mn->kind != SP_NODE_METHOD_DEF) {
+                    continue; /* invariant de classe : ignoré en bytecode
+                                * (voir LIM-047) */
+                }
+                for (k = 0; k < prog->method_count; k++) {
+                    if (prog->methods[k].node == m) {
+                        mi = &prog->methods[k];
+                        break;
+                    }
+                }
+                if (mi == NULL) {
+                    cg_fail(g, SP_ERR_INTERNAL, mn, "méthode non résolue");
+                    return false;
+                }
+                if (g->bc->method_pc_count <= k) {
+                    size_t ncap = prog->method_count;
+                    uint32_t *np = sp_arena_alloc(g->arena,
+                                                  ncap * sizeof(uint32_t));
+
+                    if (np == NULL) {
+                        cg_fail(g, SP_ERR_OUT_OF_MEMORY, NULL,
+                                "arene (codegen method_pc)");
+                        return false;
+                    }
+                    memset(np, 0xFF, ncap * sizeof(uint32_t));
+                    if (g->bc->method_pc_count > 0) {
+                        memcpy(np, g->bc->method_pc,
+                               g->bc->method_pc_count * sizeof(uint32_t));
+                    }
+                    g->bc->method_pc = np;
+                    g->bc->method_pc_count = ncap;
+                }
+                {
+                    size_t jmp_pos;
+                    size_t body_pc;
+                    SpNodeId last = SP_NODE_INVALID;
+
+                    if (!cg_jmp(g, OP_JMP, mn, &jmp_pos)) {
+                        return false;
+                    }
+                    body_pc = cg_pc(g);
+                    if (!cg_op(g, OP_DEF_METHOD, mn) ||
+                        !cg_u32(g, (uint32_t)class_idx) ||
+                        !cg_u32(g, mi->name) ||
+                        !cg_u32(g, (uint32_t)mi->param_count) ||
+                        !cg_u32(g, (uint32_t)mi->local_count) ||
+                        !cg_u32(g, (uint32_t)body_pc)) {
+                        return false;
+                    }
+                    /* corps : enfants non PARAM/CONTRACT ; la dernière
+                     * instruction garde sa valeur (retour implicite) */
+                    {
+                        SpNodeId b;
+
+                        for (b = mn->first_child; b != SP_NODE_INVALID;
+                             b = sp_ast_get(rast, b)->next_sibling) {
+                            SpAstNode *bn = sp_ast_get(rast, b);
+
+                            if (bn == NULL) {
+                                return false;
+                            }
+                            if (bn->kind == SP_NODE_PARAM ||
+                                bn->kind == SP_NODE_CONTRACT) {
+                                continue;
+                            }
+                            last = b;
+                        }
+                        for (b = mn->first_child; b != SP_NODE_INVALID;
+                             b = sp_ast_get(rast, b)->next_sibling) {
+                            SpAstNode *bn = sp_ast_get(rast, b);
+
+                            if (bn == NULL) {
+                                return false;
+                            }
+                            if (bn->kind == SP_NODE_PARAM ||
+                                bn->kind == SP_NODE_CONTRACT) {
+                                continue;
+                            }
+                            if (b == last && bn->kind == SP_NODE_EXPR_STMT) {
+                                if (!cg_expr(g, cg_child(g, bn, 0))) {
+                                    return false;
+                                }
+                            } else if (!cg_stmt(g, b)) {
+                                return false;
+                            }
+                        }
+                    }
+                    if (last == SP_NODE_INVALID ||
+                        sp_ast_get(rast, last)->kind != SP_NODE_EXPR_STMT) {
+                        if (!cg_op(g, OP_PUSH_NIL, mn)) {
+                            return false;
+                        }
+                    }
+                    if (!cg_op(g, OP_RETURN, mn)) {
+                        return false;
+                    }
+                    g->bc->method_pc[k] = (uint32_t)body_pc;
+                    cg_patch(g, jmp_pos, cg_pc(g));
+                }
+            }
+
+    }
+    return true;
 }
 
 bool sp_codegen_emit(SpArena *arena, SpDiag *diag, SpAst *ast,
@@ -945,152 +1129,41 @@ bool sp_codegen_emit(SpArena *arena, SpDiag *diag, SpAst *ast,
             return false;
         }
         if (cn->kind == SP_NODE_CLASS_DEF) {
-            /* OP_DEF_CLASS class_idx super ; les méthodes suivent en
-             * sous-programmes sautés */
-            int32_t super = -1;
-            int32_t class_idx = -1;
-            SpNodeId sup = cg_child(&g, cn, 0);
-            SpNodeId m;
-            size_t ci2;
-
-            for (ci2 = 0; ci2 < prog->class_count; ci2++) {
-                if (prog->classes[ci2].node == c) {
-                    class_idx = (int32_t)ci2;
-                    break;
-                }
-            }
-            if (class_idx < 0) {
-                cg_fail(&g, SP_ERR_INTERNAL, cn, "classe non résolue");
+            if (!cg_emit_class(&g, ast, prog, c)) {
                 return false;
-            }
-            if (sup != SP_NODE_INVALID) {
-                SpAstNode *sn = cg_node(&g, sup);
-
-                if (sn == NULL) {
-                    return false;
-                }
-                if (sn->kind == SP_NODE_CLASS_REF) {
-                    if (sn->op != (uint32_t)SP_RSLT_CLASS) {
-                        cg_fail(&g, SP_ERR_INTERNAL, cn, "parent non résolu");
-                        return false;
-                    }
-                    super = (int32_t)sn->ival;
-                }
-            }
-            if (!cg_op(&g, OP_DEF_CLASS, cn) ||
-                !cg_u32(&g, (uint32_t)class_idx) ||
-                !cg_u32(&g, (uint32_t)super)) {
-                return false;
-            }
-            for (m = cn->first_child; m != SP_NODE_INVALID;
-                 m = sp_ast_get(ast, m)->next_sibling) {
-                SpAstNode *mn = sp_ast_get(ast, m);
-                const SpMethodInfo *mi = NULL;
-                size_t k;
-
-                if (mn == NULL || mn->kind != SP_NODE_METHOD_DEF) {
-                    continue; /* invariant de classe : ignoré en bytecode
-                                * (voir LIM-047) */
-                }
-                for (k = 0; k < prog->method_count; k++) {
-                    if (prog->methods[k].node == m) {
-                        mi = &prog->methods[k];
-                        break;
-                    }
-                }
-                if (mi == NULL) {
-                    cg_fail(&g, SP_ERR_INTERNAL, mn, "méthode non résolue");
-                    return false;
-                }
-                if (g.bc->method_pc_count <= k) {
-                    size_t ncap = prog->method_count;
-                    uint32_t *np = sp_arena_alloc(g.arena,
-                                                  ncap * sizeof(uint32_t));
-
-                    if (np == NULL) {
-                        cg_fail(&g, SP_ERR_OUT_OF_MEMORY, NULL,
-                                "arene (codegen method_pc)");
-                        return false;
-                    }
-                    memset(np, 0xFF, ncap * sizeof(uint32_t));
-                    if (g.bc->method_pc_count > 0) {
-                        memcpy(np, g.bc->method_pc,
-                               g.bc->method_pc_count * sizeof(uint32_t));
-                    }
-                    g.bc->method_pc = np;
-                    g.bc->method_pc_count = ncap;
-                }
-                {
-                    size_t jmp_pos;
-                    size_t body_pc;
-                    SpNodeId last = SP_NODE_INVALID;
-
-                    if (!cg_jmp(&g, OP_JMP, mn, &jmp_pos)) {
-                        return false;
-                    }
-                    body_pc = cg_pc(&g);
-                    if (!cg_op(&g, OP_DEF_METHOD, mn) ||
-                        !cg_u32(&g, (uint32_t)class_idx) ||
-                        !cg_u32(&g, mi->name) ||
-                        !cg_u32(&g, (uint32_t)mi->param_count) ||
-                        !cg_u32(&g, (uint32_t)mi->local_count) ||
-                        !cg_u32(&g, (uint32_t)body_pc)) {
-                        return false;
-                    }
-                    /* corps : enfants non PARAM/CONTRACT ; la dernière
-                     * instruction garde sa valeur (retour implicite) */
-                    {
-                        SpNodeId b;
-
-                        for (b = mn->first_child; b != SP_NODE_INVALID;
-                             b = sp_ast_get(ast, b)->next_sibling) {
-                            SpAstNode *bn = sp_ast_get(ast, b);
-
-                            if (bn == NULL) {
-                                return false;
-                            }
-                            if (bn->kind == SP_NODE_PARAM ||
-                                bn->kind == SP_NODE_CONTRACT) {
-                                continue;
-                            }
-                            last = b;
-                        }
-                        for (b = mn->first_child; b != SP_NODE_INVALID;
-                             b = sp_ast_get(ast, b)->next_sibling) {
-                            SpAstNode *bn = sp_ast_get(ast, b);
-
-                            if (bn == NULL) {
-                                return false;
-                            }
-                            if (bn->kind == SP_NODE_PARAM ||
-                                bn->kind == SP_NODE_CONTRACT) {
-                                continue;
-                            }
-                            if (b == last && bn->kind == SP_NODE_EXPR_STMT) {
-                                if (!cg_expr(&g, cg_child(&g, bn, 0))) {
-                                    return false;
-                                }
-                            } else if (!cg_stmt(&g, b)) {
-                                return false;
-                            }
-                        }
-                    }
-                    if (last == SP_NODE_INVALID ||
-                        sp_ast_get(ast, last)->kind != SP_NODE_EXPR_STMT) {
-                        if (!cg_op(&g, OP_PUSH_NIL, mn)) {
-                            return false;
-                        }
-                    }
-                    if (!cg_op(&g, OP_RETURN, mn)) {
-                        return false;
-                    }
-                    g.bc->method_pc[k] = (uint32_t)body_pc;
-                    cg_patch(&g, jmp_pos, cg_pc(&g));
-                }
             }
         } else {
             if (!cg_stmt(&g, c)) {
                 return false;
+            }
+        }
+    }
+    /* CP-74 : classes des fichiers require (AST propre, mêmes
+     * index dans prog). */
+    {
+        size_t ri;
+        bool ok_emit;
+        for (ri = 0; ri < prog->required_count; ri++) {
+            SpAst *rast = prog->required[ri].ast;
+            const SpAstNode *rpn = rast != NULL
+                ? sp_ast_get(rast, prog->required[ri].prog) : NULL;
+            SpNodeId rc;
+            if (rpn == NULL) {
+                continue;
+            }
+            for (rc = rpn->first_child; rc != SP_NODE_INVALID;
+                 rc = sp_ast_get(rast, rc)->next_sibling) {
+                SpAstNode *rcn = sp_ast_get(rast, rc);
+                if (rcn != NULL && rcn->kind == SP_NODE_CLASS_DEF) {
+                    SpAst *saved_ast = g.ast;
+
+                    g.ast = rast; /* cg_emit_class travaille dans rast */
+                    ok_emit = cg_emit_class(&g, rast, prog, rc);
+                    g.ast = saved_ast;
+                    if (!ok_emit) {
+                        return false;
+                    }
+                }
             }
         }
     }

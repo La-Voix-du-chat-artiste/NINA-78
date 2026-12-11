@@ -88,6 +88,25 @@ bool sp_eval_program(SpArena *arena, SpDiag *diag, SpAst *ast,
  * sys == NULL détache. */
 void sp_eval_attach_actors(SpActorSystem *sys, SpActor *current);
 
+/* CP-74 (require) : pose le contexte programme/klasses utilisé par le
+ * builtin require (appelé par sp_eval_program et sp_bc_run_ex). */
+void sp_eval_set_prog_context(SpProgram *prog, SpClass ***klasses_ptr);
+SpProgram *sp_eval_prog_context(void);
+SpClass ***sp_eval_klasses_context(void);
+
+/* CP-74 : charge + exécute un fichier source dans prog (require-once). */
+bool sp_eval_require(SpArena *arena, SpDiag *diag, SpProgram *prog,
+                     SpClass ***klasses_io, const char *path, size_t len);
+
+/* CP-74 : phase chargement (avant le resolve du programme principal) :
+ * lit + parse + résout en append + enregistre (require-once). */
+bool sp_require_resolve(SpArena *arena, SpDiag *diag, SpProgram *prog,
+                        const char *path, size_t len);
+
+/* CP-74 : scan + chargement des require de premier niveau d'un AST. */
+bool sp_require_scan_toplevel(SpArena *arena, SpDiag *diag, SpAst *ast,
+                             SpNodeId program, SpProgram *prog);
+
 /* CP-20 — exécute la méthode d'instance `method_name` de la classe
  * `class_name` dans une VM d'acteur : instancie la classe et appelle la
  * méthode sur l'instance (self = l'objet). true = méthode terminée ;

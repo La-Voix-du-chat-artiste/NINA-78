@@ -101,8 +101,10 @@ static void fail_clause(SpContractCtx *cx, SpErrorCode code,
 /* Collecte des clauses effectives (héritage)                         */
 /* ---------------------------------------------------------------- */
 
-/* Cette classe définit-elle la méthode ? -> noeud METHOD_DEF. */
-static SpNodeId method_def_in_class(SpContractCtx *cx, int32_t ci)
+/* Cette classe définit-elle la méthode ? -> noeud METHOD_DEF.
+ * CP-74 : *ast_out reçoit l'AST de la méthode (fichier require). */
+static SpNodeId method_def_in_class(SpContractCtx *cx, int32_t ci,
+                                     SpAst **ast_out)
 {
     const SpClassInfo *kl;
     size_t m;
@@ -116,6 +118,9 @@ static SpNodeId method_def_in_class(SpContractCtx *cx, int32_t ci)
             &cx->prog->methods[kl->method_first + m];
 
         if (mi->name == cx->method_sym) {
+            if (ast_out != NULL) {
+                *ast_out = (SpAst *)mi->ast;
+            }
             return mi->node;
         }
     }
@@ -157,7 +162,7 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
             return false;
         }
         chain_len++;
-        if (method_def_in_class(cx, k) != SP_NODE_INVALID) {
+        if (method_def_in_class(cx, k, NULL) != SP_NODE_INVALID) {
             def_cap++;
         }
     }
@@ -200,7 +205,7 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
             chain[i++] = k;
         }
         for (i = chain_len; i > 0; i--) {
-            if (method_def_in_class(cx, chain[i - 1]) !=
+            if (method_def_in_class(cx, chain[i - 1], NULL) !=
                 SP_NODE_INVALID) {
                 defs[def_count++] = chain[i - 1];
             }
@@ -208,8 +213,10 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
     }
     /* passe 2 : compte les clauses */
     for (i = 0; i < def_count; i++) {
+        SpAst *mast = (SpAst *)cx->ast; /* CP-74 : AST du fichier require */
         const SpAstNode *mn =
-            sp_ast_get(cx->ast, method_def_in_class(cx, defs[i]));
+            sp_ast_get((SpAst *)mast,
+                       method_def_in_class(cx, defs[i], &mast));
         SpNodeId c;
         uint32_t want = post ? (uint32_t)SP_TOK_KW_ENSURE
                              : (uint32_t)SP_TOK_KW_REQUIRE;
@@ -220,7 +227,7 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
             return false;
         }
         for (c = mn->first_child; c != SP_NODE_INVALID; ) {
-            const SpAstNode *cn = sp_ast_get(cx->ast, c);
+            const SpAstNode *cn = sp_ast_get(mast, c);
 
             if (cn == NULL) {
                 fail_at(cx, SP_ERR_INTERNAL, 0, 0,
@@ -246,14 +253,16 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
      * strictement w : si total == 0, clauses reste NULL et la boucle
      * n'écrit jamais (garde explicite, pas implicite). */
     for (i = 0; i < def_count && total > 0; i++) {
+        SpAst *mast = (SpAst *)cx->ast; /* CP-74 */
         const SpAstNode *mn =
-            sp_ast_get(cx->ast, method_def_in_class(cx, defs[i]));
+            sp_ast_get((SpAst *)mast,
+                       method_def_in_class(cx, defs[i], &mast));
         SpNodeId c;
         uint32_t want = post ? (uint32_t)SP_TOK_KW_ENSURE
                              : (uint32_t)SP_TOK_KW_REQUIRE;
 
         for (c = mn->first_child; c != SP_NODE_INVALID; ) {
-            const SpAstNode *cn = sp_ast_get(cx->ast, c);
+            const SpAstNode *cn = sp_ast_get(mast, c);
 
             if (cn == NULL) {
                 fail_at(cx, SP_ERR_INTERNAL, 0, 0,
@@ -901,7 +910,9 @@ bool sp_contract_prepare(SpArena *arena, SpDiag *diag, SpAst *ast,
         }
     }
     for (m = 0; m < prog->method_count; m++) {
-        const SpAstNode *mn = sp_ast_get(ast, prog->methods[m].node);
+        SpAst *mast = prog->methods[m].ast != NULL
+                            ? (SpAst *)prog->methods[m].ast : ast;
+        const SpAstNode *mn = sp_ast_get(mast, prog->methods[m].node);
         SpNodeId c;
 
         if (mn == NULL) {
@@ -910,7 +921,7 @@ bool sp_contract_prepare(SpArena *arena, SpDiag *diag, SpAst *ast,
             return false;
         }
         for (c = mn->first_child; c != SP_NODE_INVALID; ) {
-            const SpAstNode *cn = sp_ast_get(ast, c);
+            const SpAstNode *cn = sp_ast_get(mast, c);
 
             if (cn == NULL) {
                 fail_at(&cx, SP_ERR_INTERNAL, 0, 0,
@@ -918,7 +929,7 @@ bool sp_contract_prepare(SpArena *arena, SpDiag *diag, SpAst *ast,
                 return false;
             }
             if (cn->kind == SP_NODE_CONTRACT) {
-                SpNodeId e = sp_ast_child(ast, cn, 0);
+                SpNodeId e = sp_ast_child(mast, cn, 0);
 
                 if (!count_lit_expr(&cx, e, &total, 0)) {
                     return false;
@@ -948,7 +959,9 @@ bool sp_contract_prepare(SpArena *arena, SpDiag *diag, SpAst *ast,
         }
     }
     for (m = 0; m < prog->method_count; m++) {
-        const SpAstNode *mn = sp_ast_get(ast, prog->methods[m].node);
+        SpAst *mast = prog->methods[m].ast != NULL
+                            ? (SpAst *)prog->methods[m].ast : ast;
+        const SpAstNode *mn = sp_ast_get(mast, prog->methods[m].node);
         SpNodeId c;
 
         if (mn == NULL) {
@@ -957,7 +970,7 @@ bool sp_contract_prepare(SpArena *arena, SpDiag *diag, SpAst *ast,
             return false;
         }
         for (c = mn->first_child; c != SP_NODE_INVALID; ) {
-            const SpAstNode *cn = sp_ast_get(ast, c);
+            const SpAstNode *cn = sp_ast_get(mast, c);
 
             if (cn == NULL) {
                 fail_at(&cx, SP_ERR_INTERNAL, 0, 0,
@@ -965,7 +978,7 @@ bool sp_contract_prepare(SpArena *arena, SpDiag *diag, SpAst *ast,
                 return false;
             }
             if (cn->kind == SP_NODE_CONTRACT) {
-                SpNodeId e = sp_ast_child(ast, cn, 0);
+                SpNodeId e = sp_ast_child(mast, cn, 0);
 
                 if (!fill_lit_expr(&cx, e, &idx, 0)) {
                     return false;

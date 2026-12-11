@@ -422,7 +422,19 @@ bool sp_vm_resolve(SpVm *vm, SpAst *ast, SpNodeId node,
     if (vm == NULL || ast == NULL || program == NULL) {
         return false;
     }
-    return sp_resolve(&vm->arena, &vm->diag, ast, node, program);
+    /* CP-74 : require de premier niveau chargés (résolus en append)
+     * AVANT le resolve du programme principal, pour que leurs classes
+     * soient visibles ; le resolve principal se fait en append aussi. */
+    memset(program, 0, sizeof(*program));
+    if (!sp_intern_init(&program->names)) {
+        sp_vm_set_error(vm, SP_ERR_INTERNAL, 0, 0, "intern init");
+        return false;
+    }
+    if (!sp_require_scan_toplevel(&vm->arena, &vm->diag, ast, node,
+                                 program)) {
+        return false;
+    }
+    return sp_resolve_into(&vm->arena, &vm->diag, ast, node, program);
 }
 /* CP-08 : exécution du programme résolu. */
 bool sp_vm_run(SpVm *vm, SpAst *ast, SpNodeId program, SpProgram *prog)

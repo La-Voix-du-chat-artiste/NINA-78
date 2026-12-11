@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "actor.h"
@@ -21,6 +22,7 @@
 #include "env.h"
 #include "lexer.h"
 #include "object.h"
+#include "parser.h"
 #include "property.h"
 #include "resolve.h"
 
@@ -57,6 +59,27 @@ void sp_eval_attach_actors(SpActorSystem *sys, SpActor *current)
 {
     g_actor_sys = sys;
     g_current_actor = current;
+}
+
+/* CP-74 (require) : contexte programme/klasses du runtime courant, pose
+ * par sp_eval_program / sp_bc_run_ex pour le builtin require. */
+static SpProgram *g_prog = NULL;
+static SpClass ***g_klasses_ptr = NULL;
+
+void sp_eval_set_prog_context(SpProgram *prog, SpClass ***klasses_ptr)
+{
+    g_prog = prog;
+    g_klasses_ptr = klasses_ptr;
+}
+
+SpProgram *sp_eval_prog_context(void)
+{
+    return g_prog;
+}
+
+SpClass ***sp_eval_klasses_context(void)
+{
+    return g_klasses_ptr;
 }
 
 static void fail_at(SpEval *ev, SpErrorCode code, uint32_t line,
@@ -797,8 +820,9 @@ static bool call_method(SpEval *ev, const SpMethodInfo *mi,
     /* diagnostic : position de l'appel (utile), repli sur la définition
      * pour les appels internes sans noeud (new / initialize) */
     const SpAstNode *at = call_node != NULL ? call_node : NULL;
-    const SpAstNode *def = sp_ast_get(ev->ast, mi->node);
+    const SpAstNode *def = sp_ast_get((SpAst *)mi->ast, mi->node); /* CP-74 */
     SpFrame *saved = ev->frame;
+    SpAst *saved_ast = ev->ast; /* CP-74 : restauré en sortie normale */
     size_t saved_depth = ev->call_depth;
     SpFrame *frame = NULL;
     SpNodeId c;
@@ -813,6 +837,10 @@ static bool call_method(SpEval *ev, const SpMethodInfo *mi,
                 "definition de methode illisible (resolver)");
         return false;
     }
+    /* CP-74 : la méthode peut venir d'un fichier require — on évalue son
+     * corps dans SON AST (ev->ast restauré en sortie normale ; en cas
+     * d'erreur le diag bloque toute exécution suivante de toute façon). */
+    ev->ast = (SpAst *)mi->ast;
     if (argc != mi->param_count) {
         fail_at(ev, SP_ERR_ARITY, at != NULL ? at->line : def->line,
                 at != NULL ? at->col : def->col,
@@ -999,6 +1027,7 @@ static bool call_method(SpEval *ev, const SpMethodInfo *mi,
             }
         }
     }
+    ev->ast = saved_ast; /* CP-74 */
     *out = value; /* SP_FLOW_RETURN ou fin de corps (valeur implicite) */
     return true;
 }
@@ -2377,6 +2406,38 @@ static bool eval_stmt(SpEval *ev, SpNodeId s, SpFlowKind *flow,
             }
         }
         break;
+    case SP_NODE_CONTRACT:
+        {
+            /* CP-74 : `require "path"` au niveau programme. Les autres
+             * clauses de contrat hors méthode restent refusées. */
+            SpAstNode *cn = n;
+            SpNodeId e = cn != NULL ? sp_ast_child(ev->ast, cn, 0)
+                                   : SP_NODE_INVALID;
+            SpAstNode *en = e != SP_NODE_INVALID
+                            ? sp_ast_get(ev->ast, e) : NULL;
+
+            if (cn != NULL && cn->op == (uint32_t)SP_TOK_KW_REQUIRE &&
+                en != NULL && en->kind == SP_NODE_STR_LIT) {
+                char *pbuf = sp_arena_alloc(ev->arena, en->text_len + 1);
+
+                if (pbuf == NULL) {
+                    fail_node(ev, SP_ERR_OUT_OF_MEMORY, n,
+                              "budget d'arene epuise (require)");
+                    break;
+                }
+                memcpy(pbuf, en->text, en->text_len);
+                pbuf[en->text_len] = '\0';
+                if (!sp_eval_require(ev->arena, ev->diag, ev->prog,
+                                     &ev->klasses, pbuf, en->text_len)) {
+                    break;
+                }
+                *value = sp_value_bool(true);
+            } else {
+                fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                          "clause de contrat hors corps de methode");
+            }
+        }
+        break;
     default:
         fail_node(ev, SP_ERR_INTERNAL, n,
                   "noeud inattendu en position d'instruction");
@@ -2389,6 +2450,309 @@ static bool eval_stmt(SpEval *ev, SpNodeId s, SpFlowKind *flow,
 /* ---------------------------------------------------------------- */
 /* Entrée                                                            */
 /* ---------------------------------------------------------------- */
+
+static bool make_principal(SpEval *ev);
+
+/* CP-74 (require) : lit un fichier dans l'arène (NULL si absent/OOM). */
+static char *require_read_all(SpArena *a, const char *path, size_t *out_len)
+{
+    FILE *f = fopen(path, "rb");
+    char *buf;
+    long n;
+
+    if (f == NULL) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 ||
+        fseek(f, 0, SEEK_SET) != 0) {
+        (void)fclose(f);
+        return NULL;
+    }
+    buf = sp_arena_alloc(a, (size_t)n + 1);
+    if (buf == NULL) {
+        (void)fclose(f);
+        return NULL;
+    }
+    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        (void)fclose(f);
+        return NULL;
+    }
+    (void)fclose(f);
+    *out_len = (size_t)n;
+    return buf;
+}
+
+/* CP-74 : retrouve une entrée du registry require. */
+static SpRequiredFile *require_find(SpProgram *prog, const char *path,
+                                  size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < prog->required_count; i++) {
+        SpRequiredFile *r = &prog->required[i];
+
+        if (r->path != NULL && r->path->len == len &&
+            memcmp(r->path->bytes, path, len) == 0) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+/* CP-74 : enregistre une entrée require-once. */
+static bool require_register(SpArena *arena, SpDiag *diag, SpProgram *prog,
+                             const char *path, size_t len, SpAst *ast2,
+                             SpNodeId prog2)
+{
+    SpRequiredFile *nr;
+    size_t ncap, i;
+
+    if (prog->required_count >= prog->required_cap) {
+        ncap = prog->required_cap == 0 ? 8 : prog->required_cap * 2;
+        nr = sp_arena_alloc_array(arena, ncap, sizeof(SpRequiredFile));
+        if (nr == NULL) {
+            sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "require: reg");
+            return false;
+        }
+        for (i = 0; i < prog->required_count; i++) {
+            nr[i] = prog->required[i];
+        }
+        prog->required = nr;
+        prog->required_cap = ncap;
+    }
+    nr = &prog->required[prog->required_count];
+    if (!sp_string_from_bytes(arena, path, len, &nr->path)) {
+        sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "require: path");
+        return false;
+    }
+    nr->ast = ast2;
+    nr->prog = prog2;
+    prog->required_count++;
+    return true;
+}
+
+/* CP-74 : exécute le niveau supérieur d'un fichier déjà résolu, dans un
+ * eval frais qui partage prog et le tableau de classes courant. */
+static bool require_exec_top(SpArena *arena, SpDiag *diag, SpProgram *prog,
+                             SpClass **klasses, SpAst *ast2, SpNodeId prog2)
+{
+    SpEval ev;
+    SpFrame *root = NULL;
+    SpNodeId c;
+    const SpAstNode *pn;
+
+    memset(&ev, 0, sizeof(ev));
+    ev.arena = arena;
+    ev.diag = diag;
+    ev.ast = ast2;
+    ev.prog = prog;
+    ev.actors = g_actor_sys;
+    ev.current_actor = g_current_actor;
+    ev.limits.max_steps = SP_DEFAULT_MAX_STEPS;
+    ev.limits.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
+    ev.klasses = klasses;
+    if (!make_principal(&ev)) {
+        return false;
+    }
+    if (!sp_frame_new(arena, NULL, ev.principal, prog->top_local_count,
+                      &root)) {
+        sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "require: frame");
+        return false;
+    }
+    ev.frame = root;
+    ev.call_depth = 1;
+    pn = sp_ast_get(ast2, prog2);
+    if (pn == NULL) {
+        sp_diag_set(diag, SP_ERR_INTERNAL, 0, 0, "require: prog");
+        return false;
+    }
+    for (c = pn->first_child; c != SP_NODE_INVALID; c = next_sib(&ev, c)) {
+        SpAstNode *cn = sp_ast_get(ast2, c);
+        SpFlowKind flow = SP_FLOW_VALUE;
+        SpValue value = sp_value_nil();
+
+        if (cn == NULL) {
+            sp_diag_set(diag, SP_ERR_INTERNAL, 0, 0, "require: ast");
+            return false;
+        }
+        if (cn->kind == SP_NODE_CLASS_DEF || cn->kind == SP_NODE_METHOD_DEF) {
+            continue; /* enregistré au resolver ; rien à exécuter */
+        }
+        if (!eval_stmt(&ev, c, &flow, &value)) {
+            return false;
+        }
+    }
+    return !diag->has_error;
+}
+
+/* CP-74 : phase chargement — lit, parse, résout en append dans prog,
+ * enregistre (require-once) et propage les require imbriqués. Appelé au
+ * chargement pour les require de premier niveau (avant le resolve du
+ * programme principal, pour que leurs classes soient visibles). */
+bool sp_require_resolve(SpArena *arena, SpDiag *diag, SpProgram *prog,
+                        const char *path, size_t len)
+{
+    char *buf;
+    size_t blen = 0;
+    SpAst *ast2;
+    SpParser parser;
+    SpNodeId prog2;
+    const SpAstNode *pn;
+    SpNodeId c;
+
+    if (arena == NULL || diag == NULL || prog == NULL || path == NULL) {
+        return false;
+    }
+    if (require_find(prog, path, len) != NULL) {
+        return true; /* require-once */
+    }
+    buf = require_read_all(arena, path, &blen);
+    if (buf == NULL) {
+        sp_diag_set(diag, SP_ERR_IO, 0, 0,
+                    "require: fichier introuvable ou illisible");
+        return false;
+    }
+    ast2 = sp_arena_alloc(arena, sizeof(SpAst));
+    if (ast2 == NULL || !sp_ast_init(ast2, arena)) {
+        sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "require: ast");
+        return false;
+    }
+    if (!sp_parser_init(&parser, blen > 0 ? buf : "", blen, arena, diag,
+                        ast2) ||
+        !sp_parser_run(&parser, &prog2)) {
+        return false;
+    }
+    /* require imbriqués d'abord (leurs classes doivent être visibles) */
+    pn = sp_ast_get(ast2, prog2);
+    if (pn == NULL) {
+        sp_diag_set(diag, SP_ERR_INTERNAL, 0, 0, "require: prog");
+        return false;
+    }
+    for (c = pn->first_child; c != SP_NODE_INVALID;
+         c = sp_ast_get(ast2, c)->next_sibling) {
+        const SpAstNode *cn = sp_ast_get(ast2, c);
+
+        if (cn != NULL && cn->kind == SP_NODE_CONTRACT &&
+            cn->op == (uint32_t)SP_TOK_KW_REQUIRE) {
+            SpNodeId e = sp_ast_child(ast2, cn, 0);
+            const SpAstNode *en = e != SP_NODE_INVALID
+                                  ? sp_ast_get(ast2, e) : NULL;
+
+            if (en != NULL && en->kind == SP_NODE_STR_LIT) {
+                char *pbuf = sp_arena_alloc(arena, en->text_len + 1);
+
+                if (pbuf == NULL ||
+                    !sp_require_resolve(arena, diag, prog, pbuf,
+                                        en->text_len)) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (!sp_resolve_into(arena, diag, ast2, prog2, prog)) {
+        return false;
+    }
+    return require_register(arena, diag, prog, path, len, ast2, prog2);
+}
+
+/* CP-74 : scan des `require "..."` de premier niveau d'un programme et
+ * chargement (résolution) de chacun, AVANT le resolve du programme
+ * principal pour que leurs classes soient visibles. */
+bool sp_require_scan_toplevel(SpArena *arena, SpDiag *diag, SpAst *ast,
+                             SpNodeId program, SpProgram *prog)
+{
+    const SpAstNode *pn = sp_ast_get(ast, program);
+    SpNodeId c;
+
+    if (pn == NULL) {
+        return false;
+    }
+    for (c = pn->first_child; c != SP_NODE_INVALID;
+         c = sp_ast_get(ast, c)->next_sibling) {
+        const SpAstNode *cn = sp_ast_get(ast, c);
+
+        if (cn != NULL && cn->kind == SP_NODE_CONTRACT &&
+            cn->op == (uint32_t)SP_TOK_KW_REQUIRE) {
+            SpNodeId e = sp_ast_child(ast, cn, 0);
+            const SpAstNode *en = e != SP_NODE_INVALID
+                                  ? sp_ast_get(ast, e) : NULL;
+
+            if (en != NULL && en->kind == SP_NODE_STR_LIT) {
+                char *pbuf = sp_arena_alloc(arena, en->text_len + 1);
+
+                if (pbuf == NULL) {
+                    sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                                "require: path");
+                    return false;
+                }
+                memcpy(pbuf, en->text, en->text_len);
+                pbuf[en->text_len] = '\0';
+                if (!sp_require_resolve(arena, diag, prog, pbuf,
+                                        en->text_len)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/* CP-74 (require "path") au runtime : si le fichier a été résolu au
+ * chargement, exécute juste son niveau supérieur ; sinon (require
+ * dynamique, ex. dans une méthode) charge + résout + fait grandir le
+ * tableau de classes runtime. */
+bool sp_eval_require(SpArena *arena, SpDiag *diag, SpProgram *prog,
+                     SpClass ***klasses_io, const char *path, size_t len)
+{
+    SpRequiredFile *r;
+    size_t i;
+
+    if (arena == NULL || diag == NULL || prog == NULL || klasses_io == NULL ||
+        path == NULL) {
+        return false;
+    }
+    r = require_find(prog, path, len);
+    if (r == NULL) {
+        /* require dynamique (ex. dans une méthode) : chargement complet
+         * maintenant, puis on fait grandir le tableau de classes runtime
+         * si le fichier a ajouté des classes. */
+        if (!sp_require_resolve(arena, diag, prog, path, len)) {
+            return false;
+        }
+        r = require_find(prog, path, len);
+        if (r == NULL) {
+            return false;
+        }
+        if (prog->class_count > prog->klasses_built) {
+            SpClass **nk = sp_arena_alloc_array(arena, prog->class_count,
+                                                sizeof(SpClass *));
+
+            if (nk == NULL) {
+                sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                            "require: klasses");
+                return false;
+            }
+            for (i = 0; i < prog->klasses_built; i++) {
+                nk[i] = (*klasses_io)[i];
+            }
+            for (i = prog->klasses_built; i < prog->class_count; i++) {
+                const SpClassInfo *ci = &prog->classes[i];
+
+                nk[i] = sp_class_new(arena, ci->name,
+                                     ci->super >= 0 ? nk[(size_t)ci->super]
+                                                    : NULL);
+                if (nk[i] == NULL) {
+                    sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                                "require: classe runtime");
+                    return false;
+                }
+            }
+            *klasses_io = nk;
+            prog->klasses_built = prog->class_count;
+        }
+    }
+    return require_exec_top(arena, diag, prog, *klasses_io, r->ast, r->prog);
+}
 
 /* Objet principal : self du programme, sans méthode utilisateur,
  * porte les @ivar de premier niveau. */
@@ -2446,6 +2810,7 @@ bool sp_eval_program(SpArena *arena, SpDiag *diag, SpAst *ast,
     ev.ast = ast;
     ev.prog = prog;
     ev.actors = g_actor_sys;      /* CP-20 */
+    sp_eval_set_prog_context(prog, &ev.klasses); /* CP-74 */
     ev.current_actor = g_current_actor;
     if (limits != NULL) {
         ev.limits = *limits;
@@ -2507,6 +2872,7 @@ bool sp_eval_program(SpArena *arena, SpDiag *diag, SpAst *ast,
             }
             ev.klasses[i] = k;
         }
+        prog->klasses_built = prog->class_count; /* CP-74 */
     }
 
     ev.call_depth = 1; /* frame racine */

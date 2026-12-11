@@ -1090,3 +1090,82 @@ README corrigé en conséquence.
   fallback VM, 5M while 331-333 ms vs 340 ms bytecode, golden natif
   30/30). Section Compiler & bytecode : IR -> aarch64 natif, plan
   NATIVE_CODEGEN_CODING_PLAN.md, prochaine cible RISC-V.
+
+## CP-71 — Graph : historique de révisions `.ghist` (DISCOVERY §38, RUCKBICK_CODING_PLAN.md)
+
+- `src/graph.{h,c}` : `generation`/`watermark` dans `SpGraph` ;
+  `sp_graph_ghist_path/append/scan/read`. Sidecar `path.ghist` append-only
+  (header magic `GHST1` + identity FNV-1a du path ; frame = u64 gen + u32
+  len + MasgPack `["commit", gen, branch, author, deltas]`), JAMAIS
+  tronqué par le checkpoint CP-66. Scan refuse frame tronquée ou
+  génération non monotone. Buffer de lecture en arène (check-alloc OK).
+- `src/builtins.c` : `Graph.open` scanne le `.ghist` (génération/watermark,
+  `.ghist` corrompu -> SP_ERR_IO) ; nouveaux builtins `g.commit(branch,
+  author, deltas)` -> génération, `g.history` -> [générations],
+  `g.diff(r1, r2)` -> frames O(changed), `g.watermark`.
+- Test : `tests/golden/core_graph_ghist.{rb,expect}` (commit, history,
+  diff, reopen, checkpoint ne tronque PAS le .ghist). Golden CLI +
+  bytecode + natif, `make test`, `make check-alloc` : verts (hors oom_test
+  préexistant).
+
+## CP-72 — Ruckblick.nina : un acteur par commit (DISCOVERY §40)
+
+- `lib/ruckblick.nina` (pur NINA-78, concaténé — pas de require) :
+  `Writer` (ouvre le graphe depuis le path — un graphe ne traverse pas
+  les mailboxes — applique les ops, append le `.ghist` via `g.commit`,
+  meurt : run() = une exécution par message, pas de serveur long vivant,
+  pattern « one actor per read-modify-write round » façon CP-64) et
+  `Follower` (history/diff/watermark, lecture seule).
+- `tests/ruckblick_driver.rb` + `tests/run_ruckblick.sh` : 2 commits via
+  2 acteurs Writer, puis history/diff/watermark via 3 acteurs Follower.
+  Vert.
+
+## CP-73 — Ruckblick push/pull sur TCP loopback (DISCOVERY §40)
+
+- `tests/ruckblick_server.rb` (:8091, reçoit un pack MasgPack de frames
+  `.ghist`, re-committe chaque frame dans sa base locale) et
+  `tests/ruckblick_client.rb` (2 commits locaux, pousse `g.diff(0,
+  g.watermark)` packé). `tests/run_ruckblick_pushpull.sh` : serveur en
+  arrière-plan, client pousse, vérifie `ok`/`2` des deux côtés et le
+  `.ghist` serveur. Vert.
+
+### CP-71/72 — addendum : heavy bench Ruckblick (tests/run_ruckblick_bench.sh)
+
+30 000 commits (add_node + set + `g.commit` chacun), arène 256 Mo :
+phase 1 = **2 511 ms** (~84 µs/commit, append `.ghist` + WAL O(1) inclus) ;
+history + `diff(0, 30000)` = **28 ms** (O(changed) confirmé) ; reopen
+(replay WAL 1,5 Mo + scan `.ghist` 2,6 Mo) = **16 ms**, watermark 30 000.
+Tailles : `.wal` 1 528 976 o, `.ghist` 2 636 949 o (~88 o/commit).
+Phase acteur : 400 commits via acteurs Writer = 28 ms (~70 µs/acteur,
+spawn + Graph.open + commit). Au-delà d'environ 450 spawn+drain
+séquentiels : segfault -> **ISS-059** (ouvert). 40k commits dépassent
+l'arène (plafond 256 Mo) : plafond honnête du bench.
+
+### ISS-059 — debug : segfault de la boucle spawn+drain (FIXED)
+
+Repro `tests/run_debug059.sh` (10k commits puis 600 spawn+send+drain),
+ASan/UBSan. Deux causes :
+1. `sp_graph_ghist_append` (CP-71) : `unsigned char hdr[12]` mais le
+   header `.ghist` fait 13 octets — écriture `hdr[12]` (stack-buffer-
+   overflow, 1 octet sur la pile). Corrigé : `hdr[13]`, write du header
+   en un `fwrite`.
+2. use-after-free : `g_reg` (registry CP-66 des graphes persistants)
+   gardait les `SpGraph*` des acteurs détruits ; `sp_graph_checkpoint_all`
+   (fin de `actor_drain`) lisait l'arène libérée. Corrigé :
+   `sp_graph_unregister_arena(&actor->vm.arena)` dans `sp_actor_destroy`.
+Après fix : 600 itérations clean sous ASan, bench 30k commits + 1000
+commits acteur = 65 ms, toutes les suites golden (CLI/bytecode/natif),
+check-alloc, `make test` : verts (hors oom_test préexistant).
+
+## CP-74 — `require "path"` (DISCOVERY §41)
+
+- parser : `require "..."` accepté au niveau programme ; resolve :
+  `sp_resolve_into` (append dans le SpProgram, ISS-014 clos), registry
+  require-once `prog->required` ; `SpMethodInfo.ast`/`SpClassInfo.ast`
+  pour les nœuds des fichiers requis ; eval swap `ev->ast` à l'appel.
+- `sp_require_scan_toplevel` (load-time, dans `sp_vm_resolve`) + runtime
+  `sp_eval_require` ; builtin `require` (AST + bytecode, codegen émet
+  aussi les classes des fichiers requis via `cg_emit_class`).
+- Tests : `tests/golden/core_require.{rb,expect}` + `lib_hello.nina` ;
+  `tests/run_ruckblick.sh` charge désormais `lib/ruckblick.nina` par
+  require. `make test`, golden CLI/bytecode/natif, check-alloc : verts.

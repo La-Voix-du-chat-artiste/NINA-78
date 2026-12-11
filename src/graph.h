@@ -53,6 +53,8 @@ typedef struct SpGraph {
     uint8_t persist;            /* CP-66 : Graph.open -> WAL actif */
     uint8_t dirty;              /* CP-66 : mutations depuis le dernier checkpoint */
     uint8_t replaying;          /* CP-66 : replay WAL en cours (pas de ré-append) */
+    uint64_t generation;        /* CP-71 : dernière génération .ghist enregistrée */
+    uint64_t watermark;         /* CP-71 : génération publiée (mono-writer) */
 } SpGraph;
 
 SpGraph *sp_graph_new(SpArena *a);
@@ -104,6 +106,25 @@ size_t sp_graph_serialize_cap(const SpGraph *g);
 bool sp_graph_checkpoint(SpGraph *g); /* snapshot + tronque le WAL si dirty */
 void sp_graph_wal_truncate(SpGraph *g); /* tronque path.wal, dirty = 0 */
 void sp_graph_checkpoint_all(void);   /* tous les graphes persistants dirty */
+/* CP-71/ISS-059 : retire du registry les graphes dont l'arène est celle
+ * passée (appelé à la destruction d'un acteur : son arène va être libérée). */
+void sp_graph_unregister_arena(SpArena *a);
+
+/* CP-71 — historique de révisions `.ghist` (DISCOVERY.md §38,
+ * RUCKBICK_CODING_PLAN.md). Sidecar append-only, JAMAIS tronqué par le
+ * checkpoint. Header : magic "GHST1" + u64 identity (hash FNV du path).
+ * Frame : u64 LE génération + u32 LE len + payload MasgPack
+ * ["commit", branch, author, deltas]. */
+void sp_graph_ghist_path(const SpGraph *g, char *buf, size_t cap);
+bool sp_graph_ghist_append(SpGraph *g, uint64_t gen, const SpString *payload);
+/* Scanne le .ghist : met à jour g->generation / g->watermark.
+ * buf = contenu du fichier (peut être NULL/0 si absent -> header à
+ * écrire au premier append). false si corrompu. */
+bool sp_graph_ghist_scan(SpGraph *g, const char *buf, size_t len);
+/* Lit les frames de génération dans ]from, to] et pousse chaque payload
+ * décodé (Array) dans out (créé). false si OOM ou .ghist illisible. */
+bool sp_graph_ghist_read(SpArena *a, SpGraph *g, uint64_t from, uint64_t to,
+                         SpArray **out);
 
 /* BFS depuis start, profondeur max max_depth (0 = illimité) ; pousse les
  * ids visités (ordre de visite, ex-aequo par id) dans out (créé).

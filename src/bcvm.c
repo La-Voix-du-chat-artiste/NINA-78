@@ -15,6 +15,7 @@
 #include "checked.h"
 #include "config.h"
 #include "decimal.h"
+#include "eval.h" /* CP-74 : sp_eval_set_prog_context */
 #include "hash.h"
 #include "env.h"
 #include "object.h"
@@ -1454,6 +1455,7 @@ bool sp_bc_run_ex(SpArena *arena, SpDiag *diag, SpBytecode *bc,
         sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (klasses)");
         return false;
     }
+    sp_eval_set_prog_context(prog, &b.klasses); /* CP-74 : require */
     /* classe racine Object + objet principal */
     if (!sp_intern(&prog->names, arena, "Object", 6, &obj_sym)) {
         sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (Object)");

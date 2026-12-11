@@ -1781,3 +1781,228 @@ append-only de deltas entre les snapshots**.
   code : le runtime est du C17 standard, un `riscv64-unknown-elf-gcc`
   (brew) ou un LLVM avec cible riscv suffira. À faire sur une machine
   équipée de la chaîne riscv.
+
+## 38 — Historique de versions façon Glyphes (`.vhist`) pour Graph : est-ce une branche ? (CP-69)
+
+### 38.1 Réponse courte : non, ce n'est pas une branche
+
+Le `.vhist` de Glyphes n'est **pas** un système de branches. C'est un
+**journal de révisions linéaire et append-only** :
+
+- une révision par transaction, numérotée par un compteur de génération
+  monotone (le *watermark* publié à chaque commit) ;
+- **une seule tête**, pas de timelines divergentes, pas de merge : un
+  commit qui n'est pas reconnu (génération qui répète, frame splicée)
+  est refusé, pas fusionné ;
+- `diff(r1, r2)` est **O(changed)**, pas O(graphe) — chaque frame ne
+  stocke que ce qui a changé (liveness des nœuds + propriétés + arêtes).
+
+C'est plus proche d'un historique git **linéaire sur une seule branche**
+(ou d'un WAL de révisions) que d'un vrai modèle de branches. Le
+*follower* de Glyphes ne lit d'ailleurs que cette timeline unique,
+jusqu'au watermark publié. Des branches nommées seraient une extension
+future (heads nommés + merge), pas ce qui est livré.
+
+### 38.2 Où en est NINA-78 aujourd'hui (CP-66)
+
+`Graph.open(path)` charge un snapshot + rejoue `path.wal` : le WAL est un
+**redo log d'ops** (`["add_node", …]`, `["set", id, k, v]`, …), et le
+checkpoint **tronque** le WAL après snapshot. L'historique est donc
+délibérément jeté à chaque checkpoint : on rejoute l'état courant, on ne
+peut pas répondre à « qu'est-ce qui a changé entre la révision 12 et 40 ».
+
+### 38.3 Proposition : un sidecar `.ghist` append-only à côté du `.wal`
+
+- **Fichier** `path.ghist`, jamais tronqué par le checkpoint (le
+  checkpoint ne compacte que le snapshot + le WAL) ;
+- **Header** : magic + mot d'identité du graphe (évite d'adopter un
+  sidecar copié d'une autre base — le défaut connu de Glyphes) ;
+- **Frame par commit** : génération u64 + compte d'ops + records MasgPack
+  des deltas (nœud : id + alive + props modifiées ; arête : from/type/to) ;
+- **Écriture** : un seul append binaire O(changed) par transaction
+  persistante, `fsync` au commit (même contrat de crash que le WAL :
+  un writer tué mid-commit laisse le log cohérent, off by exactly le
+  commit en vol) ;
+- **Lecture** : `g.history` (liste des générations), `g.diff(r1, r2)`
+  en O(changed). `g.at(r)` (revenir à une révision) = rejouer les deltas
+  à l'envers depuis la tête — possible, à décider en §38.5.
+
+### 38.4 Ce que ça apporte, en plus du WAL actuel
+
+| Capacité | WAL CP-66 | + `.ghist` |
+|---|---|---|
+| Rejouer l'état courant après crash | oui | oui (inchangé) |
+| « Qu'est-ce qui a changé entre r1 et r2 » | non | oui, O(changed) |
+| Audit / undo ciblé | non | oui |
+| Un acteur *follower* qui observe les commits | non | oui — lit le log jusqu'au watermark, sans lock d'écriture (colle au modèle acteur NINA-78) |
+
+### 38.5 Coûts et décisions ouvertes
+
+- **Coût disque** : croissance linéaire du `.ghist` — politique de
+  rétention à décider (garder les N dernières révisions, ou archiver) ;
+  le checkpoint pourrait compacter les révisions anciennes en une frame
+  « snapshot de référence ».
+- **Coût CPU** : un append O(changed) par commit, négligeable devant le
+  coût mesuré d'un acteur (~0,7 µs) dès que le commit groupe des ops.
+- **Mono-writer** : cohérent avec notre modèle (un seul écrivain par
+  fichier, comme CP-66) — pas de merge à gérer.
+- **Hors scope pour l'instant** : branches nommées, `g.at(r)` par replay
+  inverse, follower cross-process (un acteur in-process suffit d'abord).
+
+## 39 — « Un nouveau git » par le graphe : Project -has_files-> File -has_lines-> Line (CP-70)
+
+### 39.1 L'idée
+
+Remplacer le stockage fichier-par-fichier de git par un **graphe de
+contenu adressé** dans un `Graph.open("repo.nina")` :
+
+```
+(:Project {name, created_at, head_branch})
+   -[:HAS_FILE]-> (:File {path, mode})
+        -[:HAS_LINE {n}]-> (:Line {content_hash, content})
+```
+
+- chaque **Line** porte ses propriétés : `content`, `content_hash`,
+  `changed_at`, `author` ;
+- l'**historique d'une ligne** n'est pas un attribut mutable : c'est
+  l'historique append-only du graphe (§38, `.ghist`) — chaque révision
+  enregistre `before` / `after` de la ligne, **non modifiable** par
+  construction (le log ne se tronque pas) ;
+- une **branche** n'est pas un pointeur de commit : c'est un ensemble de
+  nœuds `Line` **dupliqués** depuis la ligne d'origine (copie physique,
+  comme un fork de la ligne), chacun avec son propre historique
+  append-only. « Merger » = rejouer les deltas d'une branche sur l'autre,
+  détectés par `content_hash`.
+
+### 39.2 Pourquoi c'est faisable avec ce qui existe déjà
+
+| Besoin | Primitive NINA-78 existante |
+|---|---|
+| Nœuds Project/File/Line + propriétés | `Graph` CP-62/65 : `add_node`, `set(id, k, v)`, labels |
+| Arêtes typées HAS_FILE / HAS_LINE | `link(a, type, b)`, `go(id, type)`, `go_back` (CP-65) |
+| Historique immuable before/after | `.ghist` §38 : frame par commit, O(changed), jamais tronqué |
+| Persistance + crash-safe | `Graph.open` + WAL CP-66, checkpoint auto |
+| Stockage compact des contenus | MasgPack CP-63 + hash de contenu comme clé de dédup |
+| Requêtes « tous les fichiers modifiés depuis r » | `g.diff(r1, r2)` §38 + `find(label)` + `go` |
+
+Le graphe remplace à la fois l'index git (quels fichiers changent) et le
+packfile (contenu adressé par hash) : `find("Line")` + `set(id,
+"content_hash", h)` donne le content-addressing, et deux lignes de même
+hash ne sont stockées qu'une fois si on déduplique à l'insert.
+
+### 39.3 Sémantique des opérations
+
+- **commit** = une transaction persistante sur le graphe : nouveaux nœuds
+  Line pour les lignes modifiées (jamais d'overwrite — append-only, le
+  `.ghist` enregistre before/after), mise à jour du pointeur
+  `head_branch` sur le Project ;
+- **branch** = `go(project, "HAS_FILE")` → `go(file, "HAS_LINE")` →
+  dupliquer chaque Line vers un nouvel id avec `branch` = nom ; les
+  duplicatas ont leur propre historique, l'original est intact ;
+- **diff** = `g.diff(r1, r2)` O(changed) — lit directement le `.ghist` ;
+- **blame** = remonter le `.ghist` du nœud Line : chaque frame dit qui
+  a changé quoi, quand (`changed_at`) ;
+- **merge** = pour chaque Line de la branche, comparer `content_hash`
+  avec la cible : identique → rien ; différent → nouveau nœud Line
+  (résolution manuelle = nouveau contenu, pas d'overwrite silencieux).
+
+### 39.4 Ce qui manque par rapport à git (honnêteté)
+
+- **Déduplication delta/pack** : git compresse par deltas entre blobs
+  proches ; ici chaque Line est un nœud entier — un fichier de 10 000
+  lignes modifié en 1 ligne crée 1 nouveau nœud (O(changed), pas
+  O(fichier)), mais le stockage brut est plus gros sans compression ;
+- **Performance à l'échelle** : git gère 10⁶ fichiers ; un Graph en
+  arène monotone tient en mémoire vive — un gros repo demanderait le
+  GC par acteur (§26) ou un spill disque des nœuds froids ;
+- **Distribution** : pas de clone/push — c'est du mono-process, mono-base
+  (comme Glyphes : pas de Raft). Le `.ghist` + un acteur follower
+  (§38.4) est la piste pour un jour synchroniser deux bases.
+
+### 39.5 Verdict
+
+Faisable comme **PoC dans NINA-78 pur** dès maintenant (Graph + `.ghist`
++ MasgPack) : un `ninagit.nina` de quelques centaines de lignes
+implémente add/commit/branch/diff/blame sur un mini-repo. Ce n'est pas
+un remplaçant de git (pas de packfiles, pas de distribution, arène en
+RAM), mais c'est une démonstration cohérente que « versionner = graphe
+append-only », et chaque brique est déjà livrée et testée.
+
+## 40 — Ruckblick.nina : le « nouveau git » actor-first, avec commit → push → pull (CP-71)
+
+Reprise de §39 (renommé **Ruckblick.nina**, « le regard en arrière ») :
+on garde le graphe append-only, et on branche le **modèle acteur** sur
+chaque responsabilité, plus le cycle complet **commit → push → pull**.
+
+### 40.1 Les acteurs de Ruckblick
+
+| Acteur | Rôle | Mailbox |
+|---|---|---|
+| `Writer` | seul acteur à écrire sur la base (mono-writer CP-66) : reçoit `commit(ops)`, append `.ghist` + WAL, publie le watermark | `writer_msgs` |
+| `Follower` | lit le `.ghist` jusqu'au watermark, répond « quoi de neuf » (`diff` O(changed)) — aucun lock d'écriture | `follower_msgs` |
+| `Server` | accepte les connexions push/pull (acteur par connexion TCP, comme REGAL) | `server_msgs` + une mailbox par peer |
+| `Peer` | par remote : reçoit `push` (envoyer nos frames depuis le watermark du distant) ou `pull` (appliquer ses frames) | `peer_msgs` |
+
+Règle d'or : **personne ne touche le graphe hors de son acteur** — pas de
+mémoire partagée, que des messages (le pattern GCOS 8 / §1).
+
+### 40.2 commit → push → pull
+
+- **commit** : `send writer, [:commit, ops]` → le Writer append une frame
+  `.ghist` (génération N+1, deltas before/after), fsync, publie le
+  watermark. Crash mid-commit = base off by exactly le commit en vol
+  (contrat §38.3).
+- **push** (vers un remote) : le Peer du remote nous envoie son
+  watermark W ; notre Follower lit nos frames depuis W+1 (`diff`
+  O(changed)) et le Peer les envoie sur le socket ; le Server distant
+  les append à son `.ghist` via son Writer (générations locales
+  continues, branche enregistrée dans la frame).
+- **pull** (depuis un remote) : symétrique — on demande ses frames
+  depuis notre watermark, on les append localement. Conflit = deux
+  branches sur la même Line → nœuds dupliqués, merge par
+  `content_hash` (§39.3), jamais d'overwrite.
+
+### 40.3 Pourquoi les acteurs collent ici
+
+- le mono-writer est **structurel** (un seul acteur possède le graphe),
+  pas un lock : la sérialisation des commits tombe du modèle, pas d'un
+  mutex ;
+- push/pull sont naturellement des acteurs par connexion (REGAL l'a
+  déjà prouvé : un acteur par TCP, keep-alive) ;
+- le Follower observe sans bloquer le Writer — exactement le couple
+  Glyphes F1–F3, mais in-process, sans ABI C.
+
+### 40.4 Limites honnêtes
+
+- push/pull par socket = synchrone sur le réseau ; avec LIM-049 une
+  lecture TCP bloquante bloque le process — le reactor `--io=reactor`
+  est la piste pour suspendre l'acteur en attente ;
+- pas de résolution automatique de conflits (merge = duplication de nœuds
+  + comparaison de hash, décision humaine/IA) ;
+- toujours mono-base par acteur ; la distribution passe par l'échange de
+  frames `.ghist`, pas par un consensus (pas de Raft).
+
+## 41 — `require "path"` : chargement de fichiers (CP-74)
+
+NINA-78 avait « pas de require » (concaténation shell). CP-74 ajoute
+`require "path"` (chemin relatif au CWD), **require-once**, en AST et en
+bytecode :
+
+- **Parse** : `require "..."` de premier niveau est une clause contrat
+  acceptée au niveau programme (parser) ; le resolver l'accepte
+  (ISS-014 clos).
+- **Charge-time** (`sp_vm_resolve`) : les require de premier niveau sont
+  lus, parsés (AST propre, même arène) et résolus EN APPEND dans le
+  SpProgram principal (`sp_resolve_into` : classes/méthodes/invariants
+  ajoutés en fin de table, `top_local_count` en max) — leurs classes
+  sont donc visibles du resolveur principal.
+- **Runtime** : le nœud contrat exécute le niveau supérieur du fichier
+  (`sp_eval_require`) ; en bytecode, codegen émet aussi les classes des
+  fichiers requis (mêmes index `method_pc`).
+- **Registry** require-once dans `prog->required` (path + AST + nœud).
+- Les méthodes/classes de fichiers requis portent leur AST d'origine
+  (`SpMethodInfo.ast` / `SpClassInfo.ast`) ; l'éval swap `ev->ast` pendant
+  l'appel de méthode.
+- Limites : pas de constantes (haut de casse = classe), pas de locals de
+  premier niveau dans un fichier requis (frame racine), contrats d'un
+  fichier requis résolus mais clauses évaluées contre leur propre AST.

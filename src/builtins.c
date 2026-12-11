@@ -3,6 +3,7 @@
 #include "builtins.h"
 
 #include "decimal.h"
+#include "eval.h" /* CP-74 : sp_eval_require + contexte prog */
 #include "graph.h"
 #include "property.h"
 #include "hash.h"
@@ -454,6 +455,47 @@ static bool fn_tcp_poll(SpBuiltinCtx *x)
         return false;
     }
     *x->out = sp_value_bool(r > 0 && (pfd.revents & POLLIN) != 0);
+    return true;
+}
+
+/* CP-74 : require "path" — charge et exécute le fichier une seule fois
+ * (registry dans prog->required), résolu en append dans le programme
+ * courant. */
+static bool fn_require(SpBuiltinCtx *x)
+{
+    SpString *path = NULL;
+    char *pbuf;
+    SpProgram *prog;
+    SpClass ***klasses;
+
+    if (!sp_value_as_string(x->args[0], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "require attend une chaine (chemin)");
+        return false;
+    }
+    prog = sp_eval_prog_context();
+    klasses = sp_eval_klasses_context();
+    if (prog == NULL || klasses == NULL) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "require hors contexte programme");
+        return false;
+    }
+    pbuf = sp_arena_alloc(x->arena, path->len + 1);
+    if (pbuf == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (require)");
+        return false;
+    }
+    memcpy(pbuf, path->bytes, path->len);
+    pbuf[path->len] = '\0';
+    if (!sp_eval_require(x->arena, x->diag, prog, klasses, pbuf, path->len)) {
+        if (!x->diag->has_error) {
+            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                        "require: chargement impossible");
+        }
+        return false;
+    }
+    *x->out = sp_value_bool(true);
     return true;
 }
 
@@ -1111,6 +1153,48 @@ oom:
     return false;
 }
 
+/* CP-71 : lit un fichier entier dans l'arène (NULL si absent ou OOM). */
+static char *read_file_arena(SpBuiltinCtx *x, const char *path,
+                             size_t *out_len)
+{
+    FILE *f = fopen(path, "rb");
+    char *buf;
+    size_t cap = 65536, len = 0;
+
+    if (f == NULL) {
+        return NULL;
+    }
+    buf = sp_arena_alloc(x->arena, cap);
+    if (buf == NULL) {
+        (void)fclose(f);
+        return NULL;
+    }
+    for (;;) {
+        size_t n;
+
+        if (len + 1 >= cap) {
+            char *nb;
+
+            cap *= 2;
+            nb = sp_arena_alloc(x->arena, cap);
+            if (nb == NULL) {
+                (void)fclose(f);
+                return NULL;
+            }
+            memcpy(nb, buf, len);
+            buf = nb;
+        }
+        n = fread(buf + len, 1, cap - len - 1, f);
+        len += n;
+        if (n == 0) {
+            break;
+        }
+    }
+    (void)fclose(f);
+    *out_len = len;
+    return buf;
+}
+
 /* CP-66 : Graph.open(path) — snapshot + replay WAL, graphe persistant. */
 static bool fn_graph_open(SpBuiltinCtx *x)
 {
@@ -1235,6 +1319,26 @@ static bool fn_graph_open(SpBuiltinCtx *x)
             sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
                         "Graph.open: WAL corrompu ou tronque");
             return false;
+        }
+    }
+    /* CP-71 : scan du .ghist -> génération / watermark */
+    {
+        char hbuf[4104];
+        char *hdata;
+        size_t hlen = 0;
+
+        memcpy(hbuf, pbuf, path->len);
+        memcpy(hbuf + path->len, ".ghist", 7);
+        hdata = read_file_arena(x, hbuf, &hlen);
+        if (hdata != NULL && hlen > 0 &&
+            !sp_graph_ghist_scan(g, hdata, hlen)) {
+            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                        "Graph.open: .ghist corrompu");
+            return false;
+        }
+        if (hdata == NULL || hlen == 0) {
+            g->generation = 0;
+            g->watermark = 0;
         }
     }
     *x->out = sp_value_graph(g);
@@ -1919,6 +2023,145 @@ static bool fn_g_checkpoint(SpBuiltinCtx *x)
         return false;
     }
     *x->out = sp_value_bool(true);
+    return true;
+}
+
+/* CP-71 : g.commit(branch, author, deltas) -> génération (int).
+ * Append une frame .ghist ["commit", gen, branch, author, deltas] si le
+ * graphe est persistant, puis bump génération/watermark. */
+static bool fn_g_commit(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    SpString *branch = NULL;
+    SpString *author = NULL;
+    SpArray *deltas = NULL;
+    SpArray *payload = NULL;
+    SpString *enc = NULL;
+    SpString *op_s = NULL;
+    uint64_t gen;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    if (!sp_value_as_string(x->args[0], &branch) || branch == NULL ||
+        !sp_value_as_string(x->args[1], &author) || author == NULL ||
+        !sp_value_as_array(x->args[2], &deltas) || deltas == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "commit attend (branch:String, author:String, "
+                    "deltas:Array)");
+        return false;
+    }
+    gen = g->generation + 1;
+    if (!sp_string_from_bytes(x->arena, "commit", 6, &op_s)) {
+        goto oom;
+    }
+    payload = sp_array_new(x->arena);
+    if (payload == NULL ||
+        !sp_array_push(x->arena, payload, sp_value_string(op_s)) ||
+        !sp_array_push(x->arena, payload, sp_value_int((int64_t)gen)) ||
+        !sp_array_push(x->arena, payload, sp_value_string(branch)) ||
+        !sp_array_push(x->arena, payload, sp_value_string(author)) ||
+        !sp_array_push(x->arena, payload, sp_value_array(deltas))) {
+        goto oom;
+    }
+    if (sp_mp_encode(x->arena, sp_value_array(payload), &enc) !=
+        SP_MP_OK) {
+        goto oom;
+    }
+    if (g->persist) {
+        if (!sp_graph_ghist_append(g, gen, enc)) {
+            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                        "commit: append .ghist impossible");
+            return false;
+        }
+    } else {
+        g->generation = gen;
+        g->watermark = gen;
+    }
+    *x->out = sp_value_int((int64_t)gen);
+    return true;
+oom:
+    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                "budget d'arene epuise (commit)");
+    return false;
+}
+
+/* CP-71 : g.history -> [générations…] lues dans le .ghist. */
+static bool fn_g_history(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    SpArray *frames = NULL;
+    SpArray *out;
+    size_t i;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    out = sp_array_new(x->arena);
+    if (out == NULL) {
+        goto oom;
+    }
+    if (g->persist && g->watermark > 0 &&
+        !sp_graph_ghist_read(x->arena, g, 0, g->watermark, &frames)) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "history: .ghist illisible");
+        return false;
+    }
+    if (frames != NULL) {
+        for (i = 0; i < frames->len; i++) {
+            SpArray *fr = NULL;
+
+            if (!sp_value_as_array(frames->items[i], &fr) ||
+                fr == NULL || fr->len < 2 ||
+                !sp_array_push(x->arena, out, fr->items[1])) {
+                goto oom;
+            }
+        }
+    }
+    *x->out = sp_value_array(out);
+    return true;
+oom:
+    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                "budget d'arene epuise (history)");
+    return false;
+}
+
+/* CP-71 : g.diff(r1, r2) -> frames des générations dans ]r1, r2]. */
+static bool fn_g_diff(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+    int64_t r1, r2;
+    SpArray *out = NULL;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    if (!sp_value_as_int(x->args[0], &r1) ||
+        !sp_value_as_int(x->args[1], &r2) || r1 < 0 || r2 < r1) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "diff attend (r1:Integer, r2:Integer) avec 0 <= r1 <= r2");
+        return false;
+    }
+    if (!g->persist ||
+        !sp_graph_ghist_read(x->arena, g, (uint64_t)r1, (uint64_t)r2,
+                             &out)) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "diff: .ghist illisible");
+        return false;
+    }
+    *x->out = sp_value_array(out);
+    return true;
+}
+
+/* CP-71 : g.watermark -> dernière génération publiée (int). */
+static bool fn_g_watermark(SpBuiltinCtx *x)
+{
+    SpGraph *g;
+
+    if (!graph_recv(x, &g)) {
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)g->watermark);
     return true;
 }
 
@@ -3160,6 +3403,8 @@ static const SpBuiltinInfo k_builtins[] = {
     { "clock_ms", 8, SP_RECV_NONE, 0, 0, fn_clock_ms, NULL },
     /* CP-45 : read_file(path) -> contenu brut (fichiers statiques www) */
     { "read_file", 9, SP_RECV_NONE, 1, 1, fn_read_file, NULL },
+    /* CP-74 : require "path" — chargement de fichier (require-once) */
+    { "require",   7, SP_RECV_NONE, 1, 1, fn_require,   NULL },
     /* CP-59 : écriture binaire (persistance, DISCOVERY.md §29) */
     { "write_file",  10, SP_RECV_NONE, 2, 2, fn_write_file,  NULL },
     { "append_file", 11, SP_RECV_NONE, 2, 2, fn_append_file, NULL },
@@ -3189,6 +3434,11 @@ static const SpBuiltinInfo k_builtins[] = {
     { "drop",       4, SP_RECV_GRAPH, 1, 1, fn_g_drop,      NULL },
     { "link",       4, SP_RECV_GRAPH, 3, 3, fn_g_link,      NULL },
     { "checkpoint",10, SP_RECV_GRAPH, 0, 0, fn_g_checkpoint,NULL },
+    /* CP-71 : historique .ghist (Ruckblick, DISCOVERY.md §38) */
+    { "commit",    6, SP_RECV_GRAPH, 3, 3, fn_g_commit,    NULL },
+    { "history",   7, SP_RECV_GRAPH, 0, 0, fn_g_history,   NULL },
+    { "diff",      4, SP_RECV_GRAPH, 2, 2, fn_g_diff,      NULL },
+    { "watermark", 9, SP_RECV_GRAPH, 0, 0, fn_g_watermark, NULL },
     /* CP-63 : MasgPack (pseudo-classe sentinelle -3) */
     { "pack",   4, SP_RECV_NONE, 1, 1, fn_mp_pack,   NULL },
     { "unpack", 6, SP_RECV_NONE, 1, 1, fn_mp_unpack, NULL },

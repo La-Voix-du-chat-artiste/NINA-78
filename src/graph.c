@@ -600,6 +600,238 @@ void sp_graph_checkpoint_all(void)
     }
 }
 
+void sp_graph_unregister_arena(SpArena *a)
+{
+    size_t i, w = 0;
+
+    for (i = 0; i < g_reg_n; i++) {
+        if (g_reg[i]->arena != a) {
+            g_reg[w++] = g_reg[i];
+        }
+    }
+    g_reg_n = w;
+}
+
+/* ---- CP-71 : historique de révisions `.ghist` (DISCOVERY.md §38) ---- */
+
+#define SP_GHIST_MAGIC "GHST1"
+#define SP_GHIST_HDR_LEN 13 /* 5 magic + 8 identity */
+
+void sp_graph_ghist_path(const SpGraph *g, char *buf, size_t cap)
+{
+    size_t n = strlen(g->path);
+
+    if (n + 7 > cap) {
+        n = cap - 7;
+    }
+    memcpy(buf, g->path, n);
+    memcpy(buf + n, ".ghist", 7);
+}
+
+static uint64_t ghist_identity(const char *path)
+{
+    /* FNV-1a 64 — mot d'identité du graphe (anti sidecar copié d'ailleurs) */
+    uint64_t h = 1469598103934665603ULL;
+    const unsigned char *p = (const unsigned char *)path;
+
+    while (*p != 0) {
+        h ^= *p++;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static char *ghist_read_all(SpArena *a, const char *path, size_t *out_len)
+{
+    FILE *f = fopen(path, "rb");
+    char *buf;
+    long n;
+
+    if (f == NULL) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 ||
+        fseek(f, 0, SEEK_SET) != 0) {
+        (void)fclose(f);
+        return NULL;
+    }
+    buf = sp_arena_alloc(a, (size_t)n + 1);
+    if (buf == NULL) {
+        (void)fclose(f);
+        return NULL;
+    }
+    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        (void)fclose(f);
+        return NULL;
+    }
+    (void)fclose(f);
+    *out_len = (size_t)n;
+    return buf;
+}
+
+bool sp_graph_ghist_append(SpGraph *g, uint64_t gen, const SpString *payload)
+{
+    char hpath[4104];
+    FILE *f;
+    unsigned char hdr[13]; /* 5 magic + 8 identity, ou 12 frame */
+    int i;
+
+    if (!g->persist || g->path == NULL) {
+        return true; /* non persistant : rien sur disque */
+    }
+    sp_graph_ghist_path(g, hpath, sizeof(hpath));
+    f = fopen(hpath, "ab");
+    if (f == NULL) {
+        return false;
+    }
+    /* header si le fichier est vide (premier commit) */
+    if (ftell(f) == 0) {
+        uint64_t id = ghist_identity(g->path);
+
+        memcpy(hdr, SP_GHIST_MAGIC, 5);
+        for (i = 0; i < 8; i++) {
+            hdr[5 + i] = (unsigned char)((id >> (8 * i)) & 0xFFu);
+        }
+        if (fwrite(hdr, 1, SP_GHIST_HDR_LEN, f) != SP_GHIST_HDR_LEN) {
+            (void)fclose(f);
+            return false;
+        }
+    }
+    for (i = 0; i < 8; i++) {
+        hdr[i] = (unsigned char)((gen >> (8 * i)) & 0xFFu);
+    }
+    hdr[8] = (unsigned char)(payload->len & 0xFFu);
+    hdr[9] = (unsigned char)((payload->len >> 8) & 0xFFu);
+    hdr[10] = (unsigned char)((payload->len >> 16) & 0xFFu);
+    hdr[11] = (unsigned char)((payload->len >> 24) & 0xFFu);
+    if (fwrite(hdr, 1, 12, f) != 12 ||
+        fwrite(payload->bytes, 1, payload->len, f) != payload->len) {
+        (void)fclose(f);
+        return false;
+    }
+    if (fclose(f) != 0) {
+        return false;
+    }
+    g->generation = gen;
+    g->watermark = gen;
+    return true;
+}
+
+bool sp_graph_ghist_scan(SpGraph *g, const char *buf, size_t len)
+{
+    const char *p = buf;
+    size_t left = len;
+    uint64_t last = 0;
+
+    if (len == 0) {
+        g->generation = 0;
+        g->watermark = 0;
+        return true; /* pas encore de .ghist */
+    }
+    if (len < SP_GHIST_HDR_LEN || memcmp(buf, SP_GHIST_MAGIC, 5) != 0) {
+        return false;
+    }
+    p += SP_GHIST_HDR_LEN;
+    left -= SP_GHIST_HDR_LEN;
+    while (left >= 12) {
+        uint64_t gen = 0;
+        uint32_t rlen;
+        int i;
+
+        for (i = 0; i < 8; i++) {
+            gen |= (uint64_t)(unsigned char)p[i] << (8 * i);
+        }
+        rlen = (uint32_t)(unsigned char)p[8] |
+               ((uint32_t)(unsigned char)p[9] << 8) |
+               ((uint32_t)(unsigned char)p[10] << 16) |
+               ((uint32_t)(unsigned char)p[11] << 24);
+        p += 12;
+        left -= 12;
+        if (rlen > left) {
+            return false; /* frame tronquée : on refuse */
+        }
+        if (gen <= last) {
+            return false; /* génération non monotone : frame splicée */
+        }
+        last = gen;
+        p += rlen;
+        left -= rlen;
+    }
+    if (left != 0) {
+        return false;
+    }
+    g->generation = last;
+    g->watermark = last;
+    return true;
+}
+
+bool sp_graph_ghist_read(SpArena *a, SpGraph *g, uint64_t from, uint64_t to,
+                         SpArray **out)
+{
+    char hpath[4104];
+    char *buf;
+    size_t len = 0;
+    const char *p;
+    size_t left;
+    SpArray *arr;
+
+    *out = NULL;
+    if (!g->persist || g->path == NULL) {
+        return false;
+    }
+    sp_graph_ghist_path(g, hpath, sizeof(hpath));
+    buf = ghist_read_all(a, hpath, &len);
+    if (buf == NULL) {
+        return false;
+    }
+    arr = sp_array_new(a);
+    if (arr == NULL) {
+        /* buffer arène */
+        return false;
+    }
+    if (len > 0) {
+        if (len < SP_GHIST_HDR_LEN ||
+            memcmp(buf, SP_GHIST_MAGIC, 5) != 0) {
+            /* buffer arène */
+            return false;
+        }
+        p = buf + SP_GHIST_HDR_LEN;
+        left = len - SP_GHIST_HDR_LEN;
+        while (left >= 12) {
+            uint64_t gen = 0;
+            uint32_t rlen;
+            int i;
+            SpValue rec;
+
+            for (i = 0; i < 8; i++) {
+                gen |= (uint64_t)(unsigned char)p[i] << (8 * i);
+            }
+            rlen = (uint32_t)(unsigned char)p[8] |
+                   ((uint32_t)(unsigned char)p[9] << 8) |
+                   ((uint32_t)(unsigned char)p[10] << 16) |
+                   ((uint32_t)(unsigned char)p[11] << 24);
+            p += 12;
+            left -= 12;
+            if (rlen > left) {
+                /* buffer arène */
+                return false;
+            }
+            if (gen > from && gen <= to &&
+                sp_mp_decode(a, p, rlen, &rec) == SP_MP_OK &&
+                rec.tag == SP_VAL_ARRAY) {
+                if (!sp_array_push(a, arr, rec)) {
+                    /* buffer arène */
+                    return false;
+                }
+            }
+            p += rlen;
+            left -= rlen;
+        }
+    }
+    *out = arr;
+    return true;
+}
+
 /* ---- sérialisation binaire (little-endian explicite) -------------- */
 
 static void put_u32(char **p, uint32_t v)

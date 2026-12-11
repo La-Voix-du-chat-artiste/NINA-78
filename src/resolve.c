@@ -265,6 +265,7 @@ static bool register_classes(SpResolver *r, SpNodeId program)
     SpNodeId *invariants = NULL;
     size_t icount = 0;
     size_t icap = 0;
+    size_t base = r->prog->class_count; /* CP-74 : classes déjà là */
 
     if (prog == NULL) {
         return false;
@@ -323,8 +324,17 @@ static bool register_classes(SpResolver *r, SpNodeId program)
                     pi = -1;
                     for (i = 0; i < ccount; i++) {
                         if (classes[i].name == pname_sym) {
-                            pi = (int32_t)i;
+                            pi = (int32_t)(base + i); /* CP-74 : offset */
                             break;
+                        }
+                    }
+                    if (pi < 0) {
+                        /* CP-74 : le parent peut venir d'un require */
+                        for (i = 0; i < base; i++) {
+                            if (r->prog->classes[i].name == pname_sym) {
+                                pi = (int32_t)i;
+                                break;
+                            }
                         }
                     }
                     if (pi < 0) {
@@ -335,10 +345,10 @@ static bool register_classes(SpResolver *r, SpNodeId program)
                                   pb, nb);
                         return false;
                     }
-                    /* pi < ccount : tout cycle est impossible par
+                    /* pi < base + ccount : tout cycle est impossible par
                      * construction (le parent précède l'enfant) ;
                      * garde défensive : */
-                    if ((size_t)pi >= ccount) {
+                    if ((size_t)pi >= base + ccount) {
                         fail_node(r, SP_ERR_RESOLVE, cn,
                                   "heritage circulaire implique par '%s'",
                                   nb);
@@ -354,6 +364,7 @@ static bool register_classes(SpResolver *r, SpNodeId program)
         info.name = name_sym;
         info.super = super;
         info.node = c;
+        info.ast = r->ast; /* CP-74 */
         info.method_first = 0; /* posé à l'étape 2 */
         info.method_count = 0;
         inv_base = icount;
@@ -397,10 +408,38 @@ static bool register_classes(SpResolver *r, SpNodeId program)
         }
         ccount++;
     }
-    r->prog->classes = classes;
-    r->prog->class_count = ccount;
-    r->prog->invariants = invariants;
-    r->prog->invariant_count = icount;
+    /* CP-74 : append dans prog (les classes déjà enregistrées par un
+     * require de premier niveau sont conservées ; les index de parent
+     * et les bases de méthodes/invariants sont décalés de la base). */
+    {
+        size_t ibase = r->prog->invariant_count;
+        size_t i;
+
+        for (i = 0; i < ccount; i++) {
+            SpClassInfo info = classes[i];
+
+            if (info.super >= 0) {
+                info.super += (int32_t)base;
+            }
+            info.invariant_first += ibase;
+            if (!push_semantic(r, r->prog->class_count,
+                               &r->prog->class_cap, sizeof(SpClassInfo),
+                               "classes", (void **)&r->prog->classes,
+                               &info)) {
+                return false;
+            }
+            r->prog->class_count++;
+        }
+        for (i = 0; i < icount; i++) {
+            if (!push_semantic(r, r->prog->invariant_count,
+                               &r->prog->invariant_cap, sizeof(SpNodeId),
+                               "invariants", (void **)&r->prog->invariants,
+                               &invariants[i])) {
+                return false;
+            }
+            r->prog->invariant_count++;
+        }
+    }
     return !r->failed;
 }
 
@@ -639,10 +678,7 @@ static bool check_contract_clause(SpResolver *r, SpNodeId clause,
      * n'a pas de production (ISS-014) -> SP_ERR_UNSUPPORTED. */
     if (cn->op == (uint32_t)SP_TOK_KW_REQUIRE && en != NULL &&
         en->kind == SP_NODE_STR_LIT) {
-        fail_node(r, SP_ERR_UNSUPPORTED, cn,
-                  "require de fichier non supporte (clauses de "
-                  "contrat uniquement)");
-        return false;
+        return true; /* CP-74 : require accepte (voir require.c) */
     }
     return check_contract_expr(r, expr, sc,
                                is_ensure && !in_initialize, is_ensure,
@@ -1339,6 +1375,7 @@ static bool resolve_method_body(SpResolver *r, int32_t owner,
     mi.name = name_sym;
     mi.owner = owner;
     mi.node = mnode;
+    mi.ast = r->ast; /* CP-74 */
 
     /* paramètres (enfants PARAM, ordre source) */
     for (k = first_child( mn); k != SP_NODE_INVALID;
@@ -1526,6 +1563,7 @@ static bool resolve_class_body(SpResolver *r, size_t ci_index)
         placeholder.name = sym;
         placeholder.owner = (int32_t)ci_index;
         placeholder.node = k;
+        placeholder.ast = r->ast; /* CP-74 */
         if (!push_semantic(r, r->prog->method_count, &r->mcap,
                            sizeof(SpMethodInfo), "methodes",
                            (void **)&r->prog->methods,
@@ -1629,7 +1667,11 @@ static bool resolve_top_level(SpResolver *r, SpNodeId program)
     sc.local_offset = 0;
     sc.local_syms = local_syms;
     sc.local_count = assigned_count;
-    r->prog->top_local_count = assigned_count; /* frame racine CP-08 */
+    /* CP-74 : max, pas écrasement — un fichier require résolu avant le
+     * programme principal ne doit pas réduire le frame racine. */
+    if (assigned_count > r->prog->top_local_count) {
+        r->prog->top_local_count = assigned_count; /* frame racine CP-08 */
+    }
     /* résolution des instructions de premier niveau */
     for (c = first_child( prog); c != SP_NODE_INVALID;
          c = next_child(r, prog, c)) {
@@ -1707,5 +1749,49 @@ bool sp_resolve(SpArena *arena, SpDiag *diag, SpAst *ast,
         return false;
     }
     *out = tmp;
+    return true;
+}
+
+/* CP-74 (require) : résout un fichier supplémentaire DANS le
+ * SpProgram existant (internage partagé, classes/méthodes ajoutées en
+ * fin de table). program_node est restauré après l'appel. */
+bool sp_resolve_into(SpArena *arena, SpDiag *diag, SpAst *ast,
+                     SpNodeId program, SpProgram *prog)
+{
+    SpResolver r;
+    SpNodeId saved;
+    const SpAstNode *pn;
+
+    if (arena == NULL || diag == NULL || ast == NULL || prog == NULL) {
+        return false;
+    }
+    pn = sp_ast_get(ast, program);
+    if (pn == NULL || pn->kind != SP_NODE_PROGRAM) {
+        return false;
+    }
+    memset(&r, 0, sizeof(r));
+    r.arena = arena;
+    r.diag = diag;
+    r.ast = ast;
+    r.prog = prog;
+    /* CP-74 : capacités de croissance calées sur l'existant (append) */
+    if (prog->class_cap < prog->class_count) {
+        prog->class_cap = prog->class_count;
+    }
+    if (prog->invariant_cap < prog->invariant_count) {
+        prog->invariant_cap = prog->invariant_count;
+    }
+    r.mcap = prog->method_count;
+    saved = prog->program_node;
+    prog->program_node = program;
+    if (!register_classes(&r, program) || r.failed) {
+        prog->program_node = saved;
+        return false;
+    }
+    if (!resolve_top_level(&r, program) || r.failed) {
+        prog->program_node = saved;
+        return false;
+    }
+    prog->program_node = saved;
     return true;
 }

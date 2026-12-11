@@ -148,9 +148,10 @@
      classe mal formée est une erreur de résolution, pas une référence.
      Un `CLASS_REF` inconnu dans une *expression* (`Z.new`) reste
      `SP_ERR_NAME` (ISS-002/LIM-024).
-  2. `require "fichier"` : une clause `require` dont l'expression est un
-     littéral chaîne est la forme Ruby de chargement de fichier, sans
-     production -> `SP_ERR_UNSUPPORTED` (fixture `require_file_load`).
+  2. `require "fichier"` : **CLOS en CP-74** — la forme Ruby de
+     chargement de fichier est désormais supportée (require-once,
+     AST + bytecode, DISCOVERY §41) ; la fixture `require_file_load`
+     n'est plus une erreur.
   3. Appels sans récepteur (`f(...)` avec parenthèses) : vérifiés
      statiquement comme les bare names (ISS-002) — le nom doit exister
      dans la chaîne de la classe propriétaire, ou être un builtin.
@@ -279,3 +280,4 @@ Les points suivants ne sont donc **pas** des issues ouvertes :
 | ISS-056 | FIXED (CP-56) | Lignes vides / commentaires dans un bloc : `parse_block_until` ignorait les NEWLINE entre instructions — corrigé (skip_newlines en tête de boucle). |
 | ISS-057 | FIXED (CP-56) | `ECONNRESET`/`EPIPE` sur tcp_read/tcp_write = EOF (pas un crash) — le serveur REGAL survit à un reset client (ab -c 10 : 0 failed, 8 348 req/s). |
 | ISS-058 | OPEN (CP-57) | Mode `--bytecode` : définir une classe puis appeler `Array#each` avec bloc segfault (139) — pré-existant (reproduit à HEAD sans CP-57) ; `each` sans classe et classe sans `each` passent. À investiguer dans bcvm (spawn acteur-bloc après OP_DEF_CLASS). |
+| ISS-059 | FIXED (CP-71) | Boucle `actor_spawn` + `actor_send` + `actor_drain` : segfault (139) au-delà de ~450 itérations. Deux causes trouvées sous ASan/UBSan : (1) `sp_graph_ghist_append` écrivait `hdr[12]` dans un `unsigned char[12]` (header 13 o) — stack-buffer-overflow ; (2) use-after-free : le registry statique des graphes persistants (`g_reg`) gardait les `SpGraph*` des acteurs détruits, et `sp_graph_checkpoint_all` (fin de drain) checkpointait de la mémoire libérée — corrigé par `sp_graph_unregister_arena` appelé dans `sp_actor_destroy`. Repro : `sh tests/run_debug059.sh` (600 itérations, clean sous ASan). |

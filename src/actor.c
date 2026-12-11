@@ -5,6 +5,7 @@
 
 #include "bcvm.h"
 #include "eval.h"
+#include "graph.h" /* ISS-059 : unregister des graphes de l'arène acteur */
 
 bool sp_actor_system_init(SpActorSystem *sys, SpVm *supervisor)
 {
@@ -171,6 +172,7 @@ void sp_actor_destroy(SpActorSystem *sys, SpActor *actor)
     sp_registry_remove(&sys->reg, actor->id);
     sp_mailbox_destroy(&actor->mailbox);
     sp_arena_destroy(&actor->young); /* CP-57 phase 2 */
+    sp_graph_unregister_arena(&actor->vm.arena); /* ISS-059 */
     sp_vm_destroy(&actor->vm);
     actor->id = SP_ACTOR_ID_NONE;
     actor->state = SP_ACTOR_DEAD;
