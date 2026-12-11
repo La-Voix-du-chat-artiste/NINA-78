@@ -13,7 +13,9 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <dirent.h> /* CP-75 : list_dir */
 #include <stdio.h>
+#include <sys/stat.h> /* CP-75 : path_kind */
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -283,6 +285,68 @@ static bool fn_html_escape(SpBuiltinCtx *x)
         }
     }
     *x->out = sp_value_string(out);
+    return true;
+}
+
+/* CP-75 : String#to_i -> Integer (strtol, 0 si non numérique). */
+static bool fn_str_to_i(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+
+    if (!sp_value_as_string(x->recv, &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "to_i appele sur un non-String");
+        return false;
+    }
+    {
+        char *end = NULL;
+        long v = strtol(s->bytes, &end, 10);
+
+        if (end == s->bytes) {
+            v = 0;
+        }
+        *x->out = sp_value_int((int64_t)v);
+    }
+    return true;
+}
+
+/* CP-75 : path_kind(path) -> "file" | "dir" | "none" (stat). */
+static bool fn_path_kind(SpBuiltinCtx *x)
+{
+    SpString *path = NULL;
+    char pbuf[4096];
+    struct stat st;
+    const char *kind = "none";
+
+    if (!sp_value_as_string(x->args[0], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "path_kind attend une chaine (chemin)");
+        return false;
+    }
+    if (path->len >= sizeof(pbuf)) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "chemin trop long (path_kind)");
+        return false;
+    }
+    memcpy(pbuf, path->bytes, path->len);
+    pbuf[path->len] = '\0';
+    if (stat(pbuf, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            kind = "dir";
+        } else if (S_ISREG(st.st_mode)) {
+            kind = "file";
+        }
+    }
+    {
+        SpString *s = NULL;
+
+        if (!sp_string_from_bytes(x->arena, kind, strlen(kind), &s)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (path_kind)");
+            return false;
+        }
+        *x->out = sp_value_string(s);
+    }
     return true;
 }
 
@@ -3392,6 +3456,121 @@ static bool fn_actor_fork_exit(SpBuiltinCtx *x)
 /* Table unique                                                      */
 /* ---------------------------------------------------------------- */
 
+    /* CP-75 : arguments CLI du programme (args()). */
+static int g_prog_argc = 0;
+static char **g_prog_argv = NULL;
+
+void sp_builtins_set_args(int argc, char **argv)
+{
+    g_prog_argc = argc;
+    g_prog_argv = argv;
+}
+
+/* CP-75 : args() -> Array de String (arguments après le script). */
+static bool fn_args(SpBuiltinCtx *x)
+{
+    SpArray *out = sp_array_new(x->arena);
+    int i;
+
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (args)");
+        return false;
+    }
+    for (i = 0; i < g_prog_argc; i++) {
+        SpString *s = NULL;
+
+        if (!sp_string_from_bytes(x->arena, g_prog_argv[i],
+                                  strlen(g_prog_argv[i]), &s) ||
+            !sp_array_push(x->arena, out, sp_value_string(s))) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (args)");
+            return false;
+        }
+    }
+    *x->out = sp_value_array(out);
+    return true;
+}
+
+/* CP-75 : list_dir(path) -> Array de String (noms, sans . et ..). */
+static bool fn_list_dir(SpBuiltinCtx *x)
+{
+    SpString *path = NULL;
+    char pbuf[4096];
+    DIR *d;
+    struct dirent *de;
+    SpArray *out;
+
+    if (!sp_value_as_string(x->args[0], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "list_dir attend une chaine (chemin)");
+        return false;
+    }
+    if (path->len >= sizeof(pbuf)) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "chemin trop long (list_dir)");
+        return false;
+    }
+    memcpy(pbuf, path->bytes, path->len);
+    pbuf[path->len] = '\0';
+    d = opendir(pbuf);
+    if (d == NULL) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "list_dir: dossier introuvable");
+        return false;
+    }
+    out = sp_array_new(x->arena);
+    if (out == NULL) {
+        (void)closedir(d);
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (list_dir)");
+        return false;
+    }
+    while ((de = readdir(d)) != NULL) {
+        SpString *s = NULL;
+
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        if (!sp_string_from_bytes(x->arena, de->d_name, strlen(de->d_name),
+                                  &s) ||
+            !sp_array_push(x->arena, out, sp_value_string(s))) {
+            (void)closedir(d);
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (list_dir)");
+            return false;
+        }
+    }
+    (void)closedir(d);
+    *x->out = sp_value_array(out);
+    return true;
+}
+
+/* CP-75 : read_line() -> String sans '\n', ou nil à EOF (stdin). */
+static bool fn_read_line(SpBuiltinCtx *x)
+{
+    char buf[4096];
+    size_t n;
+    SpString *s = NULL;
+
+    if (fgets(buf, sizeof(buf), stdin) == NULL) {
+        *x->out = sp_value_nil();
+        return true;
+    }
+    n = strlen(buf);
+    if (n > 0 && buf[n - 1] == '\n') {
+        buf[n - 1] = '\0';
+        n--;
+    }
+    if (!sp_string_from_bytes(x->arena, buf, n, &s)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (read_line)");
+        return false;
+    }
+    *x->out = sp_value_string(s);
+    return true;
+}
+
 static const SpBuiltinInfo k_builtins[] = {
     /* sans récepteur (CP-08) */
     { "puts",  4, SP_RECV_NONE,   0, SIZE_MAX, fn_puts,  NULL },
@@ -3403,8 +3582,12 @@ static const SpBuiltinInfo k_builtins[] = {
     { "clock_ms", 8, SP_RECV_NONE, 0, 0, fn_clock_ms, NULL },
     /* CP-45 : read_file(path) -> contenu brut (fichiers statiques www) */
     { "read_file", 9, SP_RECV_NONE, 1, 1, fn_read_file, NULL },
-    /* CP-74 : require "path" — chargement de fichier (require-once) */
+/* CP-74 : require "path" — chargement de fichier (require-once) */
     { "require",   7, SP_RECV_NONE, 1, 1, fn_require,   NULL },
+    /* CP-75 : CLI — args du programme, listage dossier, lecture stdin */
+    { "args",      4, SP_RECV_NONE, 0, 0, fn_args,      NULL },
+    { "list_dir",  8, SP_RECV_NONE, 1, 1, fn_list_dir,  NULL },
+    { "read_line", 9, SP_RECV_NONE, 0, 0, fn_read_line, NULL },
     /* CP-59 : écriture binaire (persistance, DISCOVERY.md §29) */
     { "write_file",  10, SP_RECV_NONE, 2, 2, fn_write_file,  NULL },
     { "append_file", 11, SP_RECV_NONE, 2, 2, fn_append_file, NULL },
@@ -3495,6 +3678,9 @@ static const SpBuiltinInfo k_builtins[] = {
     { "size",   4, SP_RECV_STRING, 0, 0, fn_length, NULL },
     /* CP-31 : String#split(sep) -> Array (docs/regal_spec.md) */
     { "split",  5, SP_RECV_STRING, 1, 1, fn_split,   NULL },
+    /* CP-75 : CLI — String#to_i, path_kind */
+    { "to_i",   4, SP_RECV_STRING, 0, 0, fn_str_to_i, NULL },
+    { "path_kind", 9, SP_RECV_NONE, 1, 1, fn_path_kind, NULL },
     { "html_escape", 11, SP_RECV_STRING, 0, 0, fn_html_escape, NULL },
     /* + et == : opérateurs binaires seulement (eval.c : concaténation
      * dans une nouvelle chaîne ; égalité par octets, value.c) — la

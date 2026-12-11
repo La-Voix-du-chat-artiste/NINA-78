@@ -732,7 +732,12 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "actor_fork_wait",
                                                "actor_fork_check",
                                                "actor_fork_kill",
-                                               "actor_fork_exit" };
+                                               "actor_fork_exit",
+                                               /* CP-74 : require */
+                                               "require",
+                                               /* CP-75 : CLI */
+                                               "args", "list_dir",
+                                               "read_line", "path_kind" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {

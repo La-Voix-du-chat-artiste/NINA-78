@@ -10,6 +10,7 @@
 
 #include "actor.h"
 #include "bcfile.h"
+#include "builtins.h" /* CP-75 : sp_builtins_set_args */
 #include "scheduler.h"
 #include "bcvm.h"
 #include "config.h"
@@ -75,6 +76,8 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
     opts->dump_ast = false;
     opts->io_reactor = false;
     opts->threads = 1;
+    opts->prog_argc = 0; /* CP-75 */
+    opts->prog_argv = NULL;
     *path = NULL;
     *bytecode = false;
     *native_arm64 = false;
@@ -167,11 +170,16 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
         } else if (strncmp(arg, "--", 2) == 0) {
             usage_error("option inconnue", arg);
             return 2;
-        } else if (*path != NULL) {
+        } else if (*path != NULL && arg[0] == '-') {
             usage_error("un seul fichier source est accepte", arg);
             return 2;
+        } else if (*path != NULL) {
+            /* CP-75 : arguments après le script = args du programme */
+            break;
         } else {
             *path = arg;
+            opts->prog_argc = argc - i - 1; /* CP-75 : args après le script */
+            opts->prog_argv = argv + i + 1;
         }
     }
 
@@ -588,6 +596,7 @@ int main(int argc, char **argv)
                 g_progname, path);
         return 2;
     }
+    sp_builtins_set_args(opts.prog_argc, opts.prog_argv); /* CP-75 */
     rc = sp_run_source_native(source, path, &opts, opts.dump_ast, bytecode,
                               native_arm64);
 

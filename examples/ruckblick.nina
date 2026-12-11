@@ -1,0 +1,242 @@
+# ruckblick — CLI « git-like » sur graphe persistant (CP-75, DISCOVERY §42,
+# RUCKBICK_CLI_CODING_PLAN.md). Un contrat par méthode (DbC).
+#
+# Usage : ./build/NINA-78 examples/ruckblick.nina add <file|folder> ...
+#         ./build/NINA-78 examples/ruckblick.nina interactive
+#         ./build/NINA-78 examples/ruckblick.nina rm <file|folder> ...
+#         ./build/NINA-78 examples/ruckblick.nina get [PROJECT|BRANCH]
+#         ./build/NINA-78 examples/ruckblick.nina set [+BRANCH] [host:port]
+
+class Repo
+  invariant staged_never_negative: @staged_count >= 0
+  invariant watermark_never_negative: @watermark >= 0
+
+  def initialize(path)
+    require path_non_empty: path.length > 0
+    @path = path
+    @graph = Graph.open(path)
+    @staged = []
+    @staged_count = 0
+    @watermark = @graph.watermark
+    @branch = "main"
+  ensure
+    @watermark >= 0 && @staged_count == 0
+  end
+
+  def add_file(path)
+    require path_non_empty: path.length > 0
+    content = read_file(path)
+    proj = @graph.find("Project")
+    p0 = @graph.add_node("Project", nil)
+    if proj.length > 0
+      p0 = proj[0]
+    end
+    files = @graph.find("File")
+    fid = -1
+    i = 0
+    while i < files.length
+      if @graph.node(files[i])["path"] == path
+        fid = files[i]
+      end
+      i = i + 1
+    end
+    if fid < 0
+      fid = @graph.add_node("File", nil)
+      @graph.set(fid, "path", path)
+      @graph.link(p0, "HAS_FILE", fid)
+    end
+    lines = content.split("\n")
+    j = 0
+    while j < lines.length
+      lid = @graph.add_node("Line", nil)
+      @graph.set(lid, "content", lines[j])
+      @graph.set(lid, "branch", @branch)
+      @graph.link(fid, "HAS_LINE", lid)
+      j = j + 1
+    end
+    @staged.push(path)
+    @staged_count = @staged_count + 1
+  ensure
+    @staged_count == old(@staged_count) + 1
+  end
+
+  def add_path(path)
+    require path_non_empty: path.length > 0
+    if path_kind(path) == "dir"
+      entries = list_dir(path)
+      i = 0
+      while i < entries.length
+        add_path(path + "/" + entries[i])
+        i = i + 1
+      end
+    else
+      add_file(path)
+    end
+  ensure
+    @staged_count >= old(@staged_count)
+  end
+
+  def rm_path(path)
+    require path_non_empty: path.length > 0
+    files = @graph.find("File")
+    i = 0
+    while i < files.length
+      f = files[i]
+      if @graph.node(f)["path"] == path
+        lines = @graph.go(f, "HAS_LINE")
+        j = 0
+        while j < lines.length
+          @graph.drop(lines[j])
+          j = j + 1
+        end
+        @graph.drop(f)
+        @staged_count = @staged_count + 1
+      end
+      i = i + 1
+    end
+  ensure
+    @staged_count >= old(@staged_count)
+  end
+
+  def interactive
+    files = @graph.find("File")
+    i = 0
+    while i < files.length
+      p = @graph.node(files[i])["path"]
+      puts("stage " + p + " ? (y/n)")
+      ans = read_line()
+      if ans == "y"
+        add_file(p)
+      end
+      i = i + 1
+    end
+  ensure
+    @staged_count >= 0
+  end
+
+  def commit(branch, author)
+    require branch_non_empty: branch.length > 0
+    require author_non_empty: author.length > 0
+    deltas = []
+    i = 0
+    while i < @staged.length
+      deltas.push(["stage", @staged[i]])
+      i = i + 1
+    end
+    @watermark = @graph.commit(branch, author, deltas)
+    @staged = []
+    @staged_count = 0
+  ensure
+    @watermark == old(@watermark) + 1 && @staged_count == 0
+  end
+
+  def push(remote)
+    require remote_non_empty: remote.length > 0
+    require has_commits: @watermark > 0
+    parts = remote.split(":")
+    c = tcp_connect(parts[0], parts[1].to_i)
+    frames = @graph.diff(0, @graph.watermark)
+    tcp_write(c, MasgPack.pack(frames))
+    r = tcp_read(c, 16)
+    tcp_close(c)
+    puts("pushed " + to_s(@graph.watermark) + " -> " + r)
+  ensure
+    @watermark >= old(@watermark)
+  end
+
+  def pull(remote)
+    require remote_non_empty: remote.length > 0
+    parts = remote.split(":")
+    c = tcp_connect(parts[0], parts[1].to_i)
+    tcp_write(c, MasgPack.pack(["pull", @graph.watermark]))
+    data = tcp_read(c, 65536)
+    tcp_close(c)
+    frames = MasgPack.unpack(data)
+    i = 0
+    while i < frames.length
+      f = frames[i]
+      @graph.commit(f[2], f[3], f[4])
+      i = i + 1
+    end
+    @watermark = @graph.watermark
+    puts("pulled " + to_s(@watermark))
+  ensure
+    @watermark >= old(@watermark)
+  end
+
+  def clone(project, remote)
+    require project_non_empty: project.length > 0
+    require remote_non_empty: remote.length > 0
+    @path = project
+    @graph = Graph.open(project)
+    @watermark = @graph.watermark
+    pull(remote)
+  ensure
+    @watermark >= 0
+  end
+
+  def checkout(branch)
+    require branch_non_empty: branch.length > 0
+    @branch = branch
+    lines = @graph.find("Line")
+    i = 0
+    while i < lines.length
+      @graph.set(lines[i], "branch", branch)
+      i = i + 1
+    end
+  ensure
+    @branch == branch
+  end
+end
+
+class Cli
+  def dispatch(args)
+    require args_non_empty: args.length > 0
+    repo = Repo.new("ruckblick.repo")
+    cmd = args[0]
+    if cmd == "add"
+      i = 1
+      while i < args.length
+        repo.add_path(args[i])
+        i = i + 1
+      end
+      puts("staged " + to_s(args.length - 1))
+    elsif cmd == "interactive"
+      repo.interactive
+    elsif cmd == "rm"
+      i = 1
+      while i < args.length
+        repo.rm_path(args[i])
+        i = i + 1
+      end
+      puts("removed " + to_s(args.length - 1))
+    elsif cmd == "get"
+      if args.length > 1
+        repo.clone(args[1] + ".repo", "127.0.0.1:8091")
+      else
+        repo.pull("127.0.0.1:8091")
+      end
+    elsif cmd == "set"
+      branch = "main"
+      remote = "127.0.0.1:8091"
+      if args.length > 1
+        parts = args[1].split("+")
+        if parts.length > 1
+          branch = parts[1]
+        else
+          remote = args[1]
+        end
+      end
+      repo.commit(branch, "cli")
+      repo.push(remote)
+    else
+      puts("usage: ruckblick add|interactive|rm|get|set ...")
+    end
+    ok = true
+  ensure
+    result == true || result == nil
+  end
+end
+
+cli = Cli.new
+cli.dispatch(args())

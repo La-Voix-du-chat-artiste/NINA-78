@@ -2006,3 +2006,59 @@ bytecode :
 - Limites : pas de constantes (haut de casse = classe), pas de locals de
   premier niveau dans un fichier requis (frame racine), contrats d'un
   fichier requis résolus mais clauses évaluées contre leur propre AST.
+
+## 42 — CLI `ruckblick` (exemples) : add / interactive / rm / get / set (CP-75)
+
+### 42.1 Mapping commandes (git -> Ruckblick)
+
+| ruckblick | git | sémantique |
+|---|---|---|
+| `ruckblick add <file\|folder>` | `git add` | lit le(s) fichier(s), crée les nœuds File/Line + arêtes HAS_FILE/HAS_LINE, stocke le delta dans le WAL (staging), PAS de commit |
+| `ruckblick interactive` | `git add -i` | liste les fichiers modifiés depuis le dernier commit, prompt ligne par ligne (y/n) |
+| `ruckblick rm <file\|folder>` | `git rm` | tombstone (`drop`) des nœuds File/Line + delta WAL |
+| `ruckblick get [PROJECT\|BRANCH]` | `git clone` / `git pull` | PROJECT_NAME = clone (copie base distante), vide = pull (frames `.ghist` depuis watermark local), BRANCH_NAME = checkout de branche (duplication de nœuds Line) |
+| `ruckblick set [+BRANCH]` | `git push` | commit local (frame `.ghist`) puis push des frames vers le remote (TCP ou path local) |
+
+### 42.2 Contrats par méthode (DbC, style Eiffel — docs/contracts.md)
+
+Classe `Repo` (le graphe persistant) :
+
+- `initialize(path)` — `require path_non_empty: path.length > 0` ;
+  `ensure repo_open: @graph != nil && @graph.watermark >= 0`
+- `add_file(path)` — `require file_exists: read_file(path) != nil` (ou dossier
+  non vide) ; `ensure staged: @staged.include?(path)`
+- `add_path(path)` (fichier OU dossier, récursif) —
+  `require path_non_empty: path.length > 0` ;
+  `ensure all_staged: @staged_count >= old(@staged_count)`
+- `rm_path(path)` — `require was_staged_or_tracked: @staged.include?(path) || tracked?(path)` ;
+  `ensure removed: !tracked?(path)`
+- `interactive()` — `ensure staged_consistent: @staged_count >= 0` (prompt y/n, jamais d'état partiel)
+- `commit(branch, author)` — `require branch_non_empty: branch.length > 0` ;
+  `ensure committed: @graph.watermark == old(@graph.watermark) + 1 && @staged_count == 0`
+- `push(remote)` — `require committed: @graph.watermark > 0` ;
+  `ensure pushed: remote_watermark >= @graph.watermark` (vérifié après coup)
+- `pull(remote)` / `clone(project, remote)` —
+  `require remote_reachable: ...` ;
+  `ensure pulled: @graph.watermark >= old(@graph.watermark)`
+- `checkout(branch)` — `require branch_exists: @branches.include?(branch)` ;
+  `ensure on_branch: @branch == branch`
+- invariant `watermark_monotone: @graph == nil || @graph.watermark >= old(...)` —
+  en pratique : `invariant staged_never_negative: @staged_count >= 0`
+
+Classe `Cli` (parse argv, dispatch) :
+
+- `dispatch(args)` — `require args_non_empty: args.length > 0` ;
+  `ensure handled: result == true` (commande reconnue) ou erreur nommée
+- `parse_path_list(args, from)` — `require from < args.length` ;
+  `ensure paths_are_strings: result.each { |p| p.length > 0 }` — les blocs
+  de contrat sont en liste blanche (pas de each) : `ensure non_empty: result.length >= 0`
+
+### 42.3 Ordre de dev proposé
+
+1. `Repo` + `add_file`/`add_path`/`rm_path` + staging (WAL) — test
+   `tests/run_ruckblick_cli.sh` en CLI pur.
+2. `commit`/`push`/`pull`/`get` (réutilise CP-73 push/pull).
+3. `interactive` (prompt y/n sur stdin — vérifier que NINA-78 sait lire
+   stdin ; sinon lecture ligne via `read_file("/dev/stdin")` ou builtin
+   à ajouter, à scoping dans le plan de codage).
+4. `checkout` de branche (duplication de nœuds Line, §39.3).

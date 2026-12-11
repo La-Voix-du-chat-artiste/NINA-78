@@ -1169,3 +1169,27 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
 - Tests : `tests/golden/core_require.{rb,expect}` + `lib_hello.nina` ;
   `tests/run_ruckblick.sh` charge désormais `lib/ruckblick.nina` par
   require. `make test`, golden CLI/bytecode/natif, check-alloc : verts.
+
+## CP-75 — pré-dev : discovery §42 + squelette à contrats (examples/ruckblick.nina)
+
+- DISCOVERY §42 : mapping commandes (add/interactive/rm/get/set vs git),
+  contrats par méthode (DbC, pureté docs/contracts.md : ivars/params/
+  result/old uniquement — pas de labels sur `ensure`, pas de `result`
+  en local).
+- `examples/ruckblick.nina` : classes Repo + Cli, un contrat par méthode,
+  corps en squelette. Parse + resolve OK en AST et bytecode.
+
+## CP-75 — CLI `ruckblick` (examples/ruckblick.nina, DISCOVERY §42, RUCKBICK_CLI_CODING_PLAN.md)
+
+- Nouveaux builtins C : `args()` (arguments CLI après le script, via
+  `SpVmOptions.prog_argc/prog_argv`), `list_dir(path)`, `read_line()`
+  (stdin), `path_kind(path)` (stat), `String#to_i`. parse_args : les args
+  après le script ne sont plus une erreur d'usage (check golden mise à
+  jour).
+- `examples/ruckblick.nina` : Repo (add_file/add_path récursif/rm_path/
+  interactive/commit/push/pull/clone/checkout) + Cli#dispatch, un contrat
+  par méthode (squelette §42 validé au resolve, AST + bytecode).
+- Test de bout en bout `tests/run_ruckblick_cli.sh` : add dossier ->
+  set (commit + push vers serveur CP-73) -> history -> rm -> interactive
+  (stdin piped). Vert. `make test`, golden CLI/bytecode/natif,
+  check-alloc : verts.

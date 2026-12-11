@@ -82,4 +82,7 @@ SpBuiltinStatus sp_builtin_dispatch(SpArena *a, SpDiag *diag,
  * pour accepter les appels nus `puts`/`print`.) */
 bool sp_builtin_exists(const char *name, size_t name_len);
 
+/* CP-75 : arguments CLI du programme (pour le builtin args()). */
+void sp_builtins_set_args(int argc, char **argv);
+
 #endif /* SP_BUILTINS_H */

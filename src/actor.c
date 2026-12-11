@@ -67,7 +67,7 @@ static SpActor *spawn_common(SpActorSystem *sys, const SpVmOptions *opts,
                     SP_CONTRACTS_ALL, SP_DEFAULT_HEAP_BYTES,
                     SP_DEFAULT_HEAP_MAX_BYTES, 0, 0,
                     SP_DEFAULT_MAX_CALL_DEPTH, SP_DEFAULT_MAX_STEPS, false,
-                    false, 1
+                    false, 1, 0, NULL
                 };
 
                 eff = &k_defaults;

@@ -296,6 +296,24 @@ g.diff(0, g.watermark)          # frames changed since rev 0, O(changed)
   `.wal` 1.5 MB, `.ghist` 2.6 MB (~88 B/commit); 1 000 actor-commits in
   **65 ms** (~70 µs/actor).
 
+### The `ruckblick` CLI (CP-75, `examples/ruckblick.nina`)
+
+A working git-like CLI on top of the above — every method carries a
+Design-by-Contract clause:
+
+```sh
+./build/NINA-78 examples/ruckblick.nina add src/            # git add (file or folder)
+./build/NINA-78 examples/ruckblick.nina interactive         # git add -i (y/n per file)
+./build/NINA-78 examples/ruckblick.nina rm src/old.rb        # git rm
+./build/NINA-78 examples/ruckblick.nina get                  # git pull (empty) / clone (PROJECT)
+./build/NINA-78 examples/ruckblick.nina set +feature        # commit + git push
+```
+
+`require "path"` (CP-74) loads libraries require-once in AST and
+bytecode modes; the CLI itself uses the new `args()`, `list_dir()`,
+`read_line()`, `path_kind()` builtins. End-to-end test:
+`tests/run_ruckblick_cli.sh`.
+
 ## MasgPack: binary serialization for any value (CP-63)
 
 `MasgPack` serializes any NINA-78 value to MessagePack-format bytes

@@ -50,7 +50,9 @@ check "depth zero"              2  "" "SP_ERR_USAGE"  "$B --max-call-depth=0 exa
 check "steps invalide"          2  "" "SP_ERR_USAGE"  "$B --max-steps=x examples/account.rb"
 check "steps zero accepte"      0  "" ""              "$B --max-steps=0 tests/golden/core_silent.rb"
 check "contracts off accepte"   0  "" ""              "$B --contracts=off tests/golden/core_silent.rb"
-check "deux fichiers"           2  "" "SP_ERR_USAGE"  "$B examples/account.rb examples/account.rb"
+# CP-75 : les arguments après le script sont des args programme (args()),
+# plus une erreur d'usage — un second fichier est un arg, pas un 2e script.
+check "args après le script"    0  "" ""              "$B tests/golden/core_silent.rb extra-arg"
 check "dump-ast account"       0  "class_def" ""  "$B --dump-ast examples/account.rb"
 check "erreur syntaxe parser"  4  "" "SP_ERR_SYNTAX"  "$B tests/errors/syntax_missing_end.rb"
 check "erreur litteral"        11 "" "SP_ERR_INTEGER_OVERFLOW" "$B tests/errors/int_literal_too_large.rb"

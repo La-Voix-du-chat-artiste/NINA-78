@@ -43,6 +43,8 @@ typedef struct SpVmOptions {
                              * + poll() dans le scheduler (PoC, DISCOVERY §26) */
     size_t threads;         /* CP-54 step 4 : --threads=N, pool de workers
                              * OS pour le scheduler (1 = mono-thread) */
+    int prog_argc;          /* CP-75 : arguments CLI après le script */
+    char **prog_argv;
 } SpVmOptions;
 
 /* CP-20 — feature Actor : contexte acteur attaché à la VM (défini dans
