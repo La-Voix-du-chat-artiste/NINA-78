@@ -204,17 +204,18 @@ separates the two.
 pairs, total=50200)** — full recap (macOS arm64, wall clock + peak RSS,
 `tests/run_levenshtein_bench.sh`):
 
-| implementation | while | actors (9000) | peak RSS |
-|---|---|---|---|
-| Rust (rustc -O) | 0–2 ms | — | 1,9 Mo |
-| Spinel (matz, AOT C) | 3 ms | — | 2,6 Mo |
-| NINA-78 compile --aot=hot (CP-79) | 7–8 ms | 21 ms | — |
-| CRuby 4.0.10 | 53 ms | — (inline each) | 31,7 Mo |
-| NINA-78 --bytecode | 78 ms | 90 ms | 47,4 Mo |
-| NINA-78 --bytecode --infer (CP-80) | 78 ms | — | — |
-| NINA-78 compile (C) | 145 ms | 155 ms | 47,1 Mo |
-| NINA-78 AST | 150 ms | 159 ms | 50,5 Mo |
-| NINA-78 compile --llvm (CP-81) | 150 ms | 154 ms | — |
+<table>
+<tr><th>implementation</th><th>while</th><th>actors (9000)</th><th>peak RSS</th></tr>
+<tr><td>Rust (rustc -O)</td><td>0–2 ms</td><td>—</td><td>1,9 Mo</td></tr>
+<tr><td>Spinel (matz, AOT C)</td><td>3 ms</td><td>—</td><td>2,6 Mo</td></tr>
+<tr><td bgcolor="#c8f7c5"><b>NINA-78 compile --aot=hot (CP-79)</b></td><td bgcolor="#c8f7c5"><b>7–8 ms</b></td><td bgcolor="#c8f7c5">21 ms</td><td bgcolor="#c8f7c5">—</td></tr>
+<tr><td>CRuby 4.0.10</td><td>53 ms</td><td>— (inline each)</td><td>31,7 Mo</td></tr>
+<tr><td>NINA-78 --bytecode</td><td>78 ms</td><td>90 ms</td><td>47,4 Mo</td></tr>
+<tr><td>NINA-78 --bytecode --infer (CP-80)</td><td>78 ms</td><td>—</td><td>—</td></tr>
+<tr><td>NINA-78 compile (C)</td><td>145 ms</td><td>155 ms</td><td>47,1 Mo</td></tr>
+<tr><td>NINA-78 AST</td><td>150 ms</td><td>159 ms</td><td>50,5 Mo</td></tr>
+<tr><td>NINA-78 compile --llvm (CP-81)</td><td>150 ms</td><td>154 ms</td><td>—</td></tr>
+</table>
 
 CP-77 detail: `--bytecode` **79 ms** (was 104 ms before CP-77:
 `String#[]` inline in the VM + `Array#swap_with` O(1) buffer swap);
