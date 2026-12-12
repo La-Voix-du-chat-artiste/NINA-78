@@ -208,7 +208,7 @@ pairs, total=50200)** — full recap (macOS arm64, wall clock + peak RSS,
 <tr><th>implementation</th><th>while</th><th>actors (9000)</th><th>peak RSS</th></tr>
 <tr><td>Rust (rustc -O)</td><td>0–2 ms</td><td>—</td><td>1,9 Mo</td></tr>
 <tr><td>Spinel (matz, AOT C)</td><td>3 ms</td><td>—</td><td>2,6 Mo</td></tr>
-<tr><td bgcolor="#c8f7c5"><b>NINA-78 compile --aot=hot (CP-79)</b></td><td bgcolor="#c8f7c5"><b>7–8 ms</b></td><td bgcolor="#c8f7c5">21 ms</td><td bgcolor="#c8f7c5">—</td></tr>
+<tr><td bgcolor="#ffd700"><b>NINA-78 compile --aot=hot (CP-79)</b></td><td bgcolor="#ffd700"><b>7–8 ms</b></td><td bgcolor="#ffd700">21 ms</td><td bgcolor="#ffd700">—</td></tr>
 <tr><td>CRuby 4.0.10</td><td>53 ms</td><td>— (inline each)</td><td>31,7 Mo</td></tr>
 <tr><td>NINA-78 --bytecode</td><td>78 ms</td><td>90 ms</td><td>47,4 Mo</td></tr>
 <tr><td>NINA-78 --bytecode --infer (CP-80)</td><td>78 ms</td><td>—</td><td>—</td></tr>
