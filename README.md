@@ -201,10 +201,21 @@ Marshal **54.8 ms/round** (10 rounds: 149 ms vs 548 ms; 100 rounds via
 separates the two.
 
 **Levenshtein « hard » (CP-77, `examples/levenshtein.nina`, 200×45
-pairs, total=50200)**: NINA-78 `--bytecode` **79 ms** (was 104 ms before
-CP-77: `String#[]` inline in the VM + `Array#swap_with` O(1) buffer swap)
-vs CRuby 4.0.10 52 ms; actor-per-pair version 86 ms. AST 146 ms,
-compile-C 160 ms.
+pairs, total=50200)** — full recap (macOS arm64, wall clock + peak RSS,
+`tests/run_levenshtein_bench.sh`):
+
+| implementation | while | actors (9000) | peak RSS |
+|---|---|---|---|
+| Rust (rustc -O) | 0–2 ms | — | 1,9 Mo |
+| Spinel (matz, AOT C) | 3 ms | — | 2,6 Mo |
+| CRuby 4.0.10 | 53 ms | — (inline each) | 31,7 Mo |
+| NINA-78 AST | 150 ms | 159 ms | 50,5 Mo |
+| NINA-78 --bytecode | 78 ms | 90 ms | 47,4 Mo |
+| NINA-78 compile (C) | 145 ms | 155 ms | 47,1 Mo |
+
+CP-77 detail: `--bytecode` **79 ms** (was 104 ms before CP-77:
+`String#[]` inline in the VM + `Array#swap_with` O(1) buffer swap);
+actor-per-pair version 86 ms.
 
 **Vector (CP-78, `examples/vector_bench.nina`)**: a first-class contiguous
 `double` buffer in the arena (8 B/element, half an Array of Float) whose
