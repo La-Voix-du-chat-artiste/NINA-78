@@ -1,0 +1,135 @@
+# imap_respond.nina — render untagged/tagged responses (PRD §7.4, §7.4.2 pins)
+
+class ImapResponder
+  def capability_string
+    return "IMAP4rev1 SASL-IR UIDPLUS IDLE"
+  end
+
+  def greeting_line
+    return "* OK [CAPABILITY " + self.capability_string + "] nimaps 0.3 ready"
+  end
+
+  def login_ok(tag)
+    return tag + " OK [CAPABILITY " + self.capability_string + "] logged in"
+  end
+
+  def select_block(tag, folder, store, read_only)
+    folder_id = folder["folder_id"]
+    lines = []
+    # pinned: always the five RFC 3501 system flags (unset included)
+    flags_str = "\\Answered \\Flagged \\Deleted \\Seen \\Draft"
+    lines.push("* FLAGS (" + flags_str + ")")
+    if read_only != true
+      lines.push("* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] flags")
+    end
+    exists = store.exists_count(folder_id)
+    recent = store.recent_count(folder_id)
+    lines.push("* " + to_s(exists) + " EXISTS")
+    lines.push("* " + to_s(recent) + " RECENT")
+    unseen_msn = store.first_unseen_msn(folder_id)
+    if unseen_msn > 0
+      lines.push("* OK [UNSEEN " + to_s(unseen_msn) + "] first unseen")
+    end
+    lines.push("* OK [UIDVALIDITY " + to_s(folder["uidvalidity"]) + "] uidvalidity")
+    lines.push("* OK [UIDNEXT " + to_s(folder["uidnext"]) + "] next uid")
+    if read_only == true
+      lines.push(tag + " OK [READ-ONLY] selected")
+    else
+      lines.push(tag + " OK [READ-WRITE] selected")
+    end
+    return lines
+  end
+
+  def fetch_response(msn, message)
+    flags = []
+    if message["seen"] == true
+      flags.push("\\Seen")
+    end
+    if message["answered"] == true
+      flags.push("\\Answered")
+    end
+    if message["flagged"] == true
+      flags.push("\\Flagged")
+    end
+    if message["deleted"] == true
+      flags.push("\\Deleted")
+    end
+    if message["draft"] == true
+      flags.push("\\Draft")
+    end
+    flags_str = ""
+    i = 0
+    while i < flags.length
+      if i > 0
+        flags_str = flags_str + " "
+      end
+      flags_str = flags_str + flags[i]
+      i = i + 1
+    end
+    internal_date = message["internal_date"]
+    envelope = self.envelope_for(message)
+    return "* " + to_s(msn) + " FETCH (UID " + to_s(message["uid"]) + " FLAGS (" + flags_str + ") INTERNALDATE \"" + internal_date + "\" ENVELOPE (" + envelope + "))"
+  end
+
+  def envelope_for(m)
+    date = m["envelope_date"]
+    subject = m["envelope_subject"]
+    from = self.addr_for(m["envelope_from_name"], m["envelope_from_adl"], m["envelope_from_mailbox"], m["envelope_from_host"])
+    sender = self.addr_for(m["envelope_sender_name"], m["envelope_sender_adl"], m["envelope_sender_mailbox"], m["envelope_sender_host"])
+    reply_to = self.addr_for(m["envelope_reply_to_name"], m["envelope_reply_to_adl"], m["envelope_reply_to_mailbox"], m["envelope_reply_to_host"])
+    to = self.addr_for(m["envelope_to_name"], m["envelope_to_adl"], m["envelope_to_mailbox"], m["envelope_to_host"])
+    cc = self.addr_for(m["envelope_cc_name"], m["envelope_cc_adl"], m["envelope_cc_mailbox"], m["envelope_cc_host"])
+    bcc = self.addr_for(m["envelope_bcc_name"], m["envelope_bcc_adl"], m["envelope_bcc_mailbox"], m["envelope_bcc_host"])
+    irt = m["envelope_in_reply_to"]
+    if irt == nil || irt.length == 0
+      irt = "NIL"
+    else
+      irt = "\"" + irt + "\""
+    end
+    mid = m["envelope_message_id"]
+    if mid == nil || mid.length == 0
+      mid = "NIL"
+    else
+      mid = "\"" + mid + "\""
+    end
+    return "\"" + date + "\" \"" + subject + "\" " + from + " " + sender + " " + reply_to + " " + to + " " + cc + " " + bcc + " " + irt + " " + mid
+  end
+
+  def addr_for(name, adl, mailbox, host)
+    out = "("
+    if name == nil || name.length == 0
+      out = out + "NIL "
+    else
+      out = out + "\"" + name + "\" "
+    end
+    if adl == nil || adl.length == 0
+      out = out + "NIL "
+    else
+      out = out + "\"" + adl + "\" "
+    end
+    if mailbox == nil || mailbox.length == 0
+      out = out + "NIL "
+    else
+      out = out + "\"" + mailbox + "\" "
+    end
+    if host == nil || host.length == 0
+      out = out + "NIL)"
+    else
+      out = out + "\"" + host + "\")"
+    end
+    return out
+  end
+
+  # RFC 3501 §7.1 LIST: untagged `* LIST <flags> "<delim>" "<name>"`
+  def list_line(delim, name)
+    return "* LIST (\\HasNoChildren) \"" + delim + "\" \"" + name + "\""
+  end
+
+  def logout_bye
+    return "* BYE nimaps signing off"
+  end
+
+  def logout_ok(tag)
+    return tag + " OK logout complete"
+  end
+end

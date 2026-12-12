@@ -15,6 +15,9 @@
 #include "bcvm.h"
 #include "config.h"
 #include "embed.h"
+#ifdef SP_HAVE_LLVM
+#include "llvmaot.h"
+#endif
 #include "vm.h"
 
 static const char *g_progname = "NINA-78";
@@ -94,6 +97,8 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
             opts->dump_ast = true;
         } else if (strcmp(arg, "--bytecode") == 0) {
             *bytecode = true; /* CP-38 : exécution via la VM bytecode */
+        } else if (strcmp(arg, "--infer") == 0) {
+            opts->infer = true; /* CP-80 : inférence + opcodes spécialisés */
         } else if (strcmp(arg, "--native-arm64") == 0) {
             *bytecode = true; /* CP-68 : natif aarch64, fallback VM */
             *native_arm64 = true;
@@ -231,6 +236,256 @@ static char *read_whole_file(const char *path, size_t *len_out)
     return buf;
 }
 
+/* CP-79 : parse+resolve la source et émet le C AOT des méthodes chaudes.
+ * aot_mode : 1 = hot (boucles while), 2 = all. Retourne false si OOM. */
+static bool emit_aot_code(const char *source, int aot_mode, char **out,
+                         size_t *out_len)
+{
+    SpVm vm;
+    SpVmOptions opts;
+    SpAst ast;
+    SpNodeId program = SP_NODE_INVALID;
+    SpProgram prog;
+    bool ok = false;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.contracts = SP_CONTRACTS_OFF;
+    opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;
+    opts.heap_max_bytes = SP_DEFAULT_HEAP_MAX_BYTES;
+    opts.actor_heap_bytes = 0;
+    opts.actor_gc_bytes = 0;
+    opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
+    opts.max_steps = SP_DEFAULT_MAX_STEPS;
+    opts.dump_ast = false;
+    opts.io_reactor = false;
+    opts.threads = 1;
+    if (!sp_vm_init(&vm, &opts, "aot")) {
+        return false;
+    }
+    if (!sp_vm_read_source(&vm, source)) {
+        goto out;
+    }
+    if (!sp_ast_init(&ast, &vm.arena)) {
+        goto out;
+    }
+    if (!sp_vm_parse(&vm, &ast, &program) ||
+        !sp_vm_resolve(&vm, &ast, program, &prog)) {
+        goto out;
+    }
+    ok = sp_aot_emit(&vm.arena, &ast, program, &prog, aot_mode == 1, out,
+                     out_len);
+out:
+    sp_vm_destroy(&vm);
+    return ok;
+}
+
+static int write_c_string(FILE *f, const char *src);
+
+/* CP-81 : compile --llvm — bytecode -> IR LLVM -> clang -O3.
+ * Retourne 0 si ok, 2 si LLVM absent du build. */
+static int cmd_compile_llvm(const char *src_path, const char *out_path)
+{
+#ifdef SP_HAVE_LLVM
+    SpVm vm;
+    SpVmOptions opts;
+    SpAst ast;
+    SpNodeId program = SP_NODE_INVALID;
+    SpProgram prog;
+    SpBytecode bc;
+    char *ll = NULL;
+    size_t ll_len = 0;
+    SpAotMethod *entries = NULL;
+    size_t nent = 0;
+    char ll_path[4096], gen_path[4096], cmd[8192];
+    FILE *f;
+    size_t k;
+    const char *lib;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.contracts = SP_CONTRACTS_OFF;
+    opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;
+    opts.heap_max_bytes = SP_DEFAULT_HEAP_MAX_BYTES;
+    opts.actor_heap_bytes = 0;
+    opts.actor_gc_bytes = 0;
+    opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;
+    opts.max_steps = SP_DEFAULT_MAX_STEPS;
+    opts.dump_ast = false;
+    opts.io_reactor = false;
+    opts.threads = 1;
+    opts.infer = true; /* CP-80 : opcodes I64/F64 pour LLVM */
+    if (!sp_vm_init(&vm, &opts, src_path)) {
+        return 2;
+    }
+    {
+        size_t slen = 0;
+        char *source = read_whole_file(src_path, &slen);
+
+        if (source == NULL || !sp_vm_read_source(&vm, source)) {
+            sp_vm_destroy(&vm);
+            return 2;
+        }
+    }
+    if (!sp_ast_init(&ast, &vm.arena) ||
+        !sp_vm_parse(&vm, &ast, &program) ||
+        !sp_vm_resolve(&vm, &ast, program, &prog)) {
+        sp_vm_destroy(&vm);
+        return 2;
+    }
+    if (!sp_codegen_emit(&vm.arena, &vm.diag, &ast, program, &prog, &bc,
+                         true)) {
+        sp_vm_destroy(&vm);
+        return 2;
+    }
+    if (!sp_llvmaot_emit(&vm.arena, &bc, &prog, true, &ll, &ll_len,
+                         &entries, &nent)) {
+        sp_vm_destroy(&vm);
+        return 2;
+    }
+    snprintf(ll_path, sizeof(ll_path), "%s.ll", out_path);
+    snprintf(gen_path, sizeof(gen_path), "%s.gen.c", out_path);
+    f = fopen(ll_path, "wb");
+    if (f == NULL) {
+        sp_vm_destroy(&vm);
+        return 2;
+    }
+    if (fwrite(ll, 1, ll_len, f) != ll_len || fclose(f) != 0) {
+        sp_vm_destroy(&vm);
+        return 2;
+    }
+    f = fopen(gen_path, "wb");
+    if (f == NULL) {
+        sp_vm_destroy(&vm);
+        return 2;
+    }
+    fprintf(f,
+            "/* Genere par `NINA-78 compile --llvm` (CP-81) — ne pas editer. */\n"
+            "#include <string.h>\n"
+            "#include \"embed.h\"\n");
+    for (k = 0; k < nent; k++) {
+        char cls[64], mth[64];
+        size_t i, o;
+        const char *cn = entries[k].cls, *mn = entries[k].method;
+
+        for (i = 0, o = 0; cn[i] != '\0' && o < 63; i++) {
+            char c = cn[i];
+
+            cls[o++] = (c == '_' || (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                           ? c
+                           : '_';
+        }
+        cls[o] = 0;
+        for (i = 0, o = 0; mn[i] != '\0' && o < 63; i++) {
+            char c = mn[i];
+
+            mth[o++] = (c == '_' || (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                           ? c
+                           : '_';
+        }
+        mth[o] = 0;
+        fprintf(f,
+                "extern SpValue sp_llvm_%s_%s(SpArena *, SpValue, const SpValue *, size_t);\n",
+                cls, mth);
+    }
+    /* table k_aot complète (noms de fonctions régénérés) */
+    fprintf(f, "static const SpAotMethod k_aot[] = {\n");
+    for (k = 0; k < nent; k++) {
+        char cls[64], mth[64];
+        size_t i, o;
+        const char *cn = entries[k].cls, *mn = entries[k].method;
+
+        for (i = 0, o = 0; cn[i] != '\0' && o < 63; i++) {
+            char c = cn[i];
+
+            cls[o++] = (c == '_' || (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                           ? c
+                           : '_';
+        }
+        cls[o] = 0;
+        for (i = 0, o = 0; mn[i] != '\0' && o < 63; i++) {
+            char c = mn[i];
+
+            mth[o++] = (c == '_' || (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                           ? c
+                           : '_';
+        }
+        mth[o] = 0;
+        fprintf(f, "    { \"%s\", \"%s\", sp_llvm_%s_%s },\n", cn, mn, cls,
+                mth);
+    }
+    fprintf(f,
+            "};\n"
+            "const SpAotMethod *sp_aot_k_table(void) { return k_aot; }\n"
+            "size_t sp_aot_k_count(void) { return %zu; }\n"
+            "static const char k_nina78_source[] =\n\"", nent);
+    {
+        size_t slen = 0;
+        char *source = read_whole_file(src_path, &slen);
+
+        if (source == NULL || write_c_string(f, source) != 0) {
+            fclose(f);
+            sp_vm_destroy(&vm);
+            return 2;
+        }
+    }
+    fprintf(f,
+            "\";\n"
+            "int main(int argc, char **argv)\n"
+            "{\n"
+            "    SpVmOptions opts;\n"
+            "    int i;\n"
+            "    memset(&opts, 0, sizeof(opts));\n"
+            "    opts.contracts = SP_CONTRACTS_OFF;\n"
+            "    opts.heap_bytes = SP_DEFAULT_HEAP_BYTES;\n"
+            "    opts.heap_max_bytes = SP_DEFAULT_HEAP_MAX_BYTES;\n"
+            "    opts.max_call_depth = SP_DEFAULT_MAX_CALL_DEPTH;\n"
+            "    opts.max_steps = SP_DEFAULT_MAX_STEPS;\n"
+            "    opts.threads = 1;\n"
+            "    for (i = 1; i < argc; i++) {\n"
+            "        if (strcmp(argv[i], \"--contracts=all\") == 0) {\n"
+            "            opts.contracts = SP_CONTRACTS_ALL;\n"
+            "        }\n"
+            "    }\n"
+            "    return sp_run_source_aot(k_nina78_source, \"%s\", &opts, false, sp_aot_k_table(), sp_aot_k_count());\n"
+            "}\n",
+            src_path);
+    if (fclose(f) != 0) {
+        sp_vm_destroy(&vm);
+        return 2;
+    }
+    sp_vm_destroy(&vm);
+    lib = getenv("NINA78_LIB");
+    if (lib == NULL || lib[0] == '\0') {
+        lib = "build/libNINA-78.a";
+    }
+    snprintf(cmd, sizeof(cmd),
+             "clang -O3 -mcpu=native %s %s -Isrc %s -o %s",
+             ll_path, gen_path, lib, out_path);
+    if (system(cmd) != 0) {
+        fprintf(stderr, "%s: SP_ERR_IO: echec clang (%s)\n", g_progname,
+                cmd);
+        if (getenv("NINA78_KEEP_GEN") == NULL) {
+            (void)remove(ll_path);
+            (void)remove(gen_path);
+        }
+        return sp_exit_code(SP_ERR_IO);
+    }
+    if (getenv("NINA78_KEEP_GEN") == NULL) {
+        (void)remove(ll_path);
+        (void)remove(gen_path);
+    }
+    return 0;
+#else
+    (void)src_path;
+    (void)out_path;
+    usage_error("build sans LLVM (refaire: make NINA78_LLVM=1)", NULL);
+    return 2;
+#endif
+}
+
 /* CP-32 — `NINA-78 compile <script.rb> -o <exec>` : embarque la source
  * dans un .c généré, puis appelle le compilateur C (cc) contre la
  * bibliothèque statique. Le binaire résultant exécute la source via
@@ -260,7 +515,8 @@ static int write_c_string(FILE *f, const char *src)
     return 0;
 }
 
-static int cmd_compile(const char *src_path, const char *out_path)
+static int cmd_compile(const char *src_path, const char *out_path,
+                       int aot_mode)
 {
     char *source;
     size_t len = 0;
@@ -269,10 +525,18 @@ static int cmd_compile(const char *src_path, const char *out_path)
     const char *lib;
     char cmd[4096];
     int rc;
+    char *aot_code = NULL;
+    size_t aot_len = 0;
 
     source = read_whole_file(src_path, &len);
     if (source == NULL) {
         usage_error("fichier introuvable ou illisible", src_path);
+        return 2;
+    }
+    if (aot_mode != 0 &&
+        !emit_aot_code(source, aot_mode, &aot_code, &aot_len)) {
+        usage_error("emission AOT impossible (arene)", src_path);
+        free(source);
         return 2;
     }
     gen_path = malloc(strlen(out_path) + 8);
@@ -297,9 +561,24 @@ static int cmd_compile(const char *src_path, const char *out_path)
         "#include <string.h>\n"
         "#include \"embed.h\"\n"
         "static const char k_nina78_source[] =\n\"", src_path);
-    if (write_c_string(gen, source) != 0 ||
-        fprintf(gen,
-                "\";\n"
+    if (write_c_string(gen, source) != 0 || fprintf(gen, "\";\n") < 0) {
+        usage_error("ecriture impossible", gen_path);
+        (void)fclose(gen);
+        (void)remove(gen_path);
+        free(gen_path);
+        free(source);
+        return 2;
+    }
+    if (aot_mode != 0 && aot_code != NULL &&
+        fwrite(aot_code, 1, aot_len, gen) != aot_len) {
+        usage_error("ecriture impossible", gen_path);
+        (void)fclose(gen);
+        (void)remove(gen_path);
+        free(gen_path);
+        free(source);
+        return 2;
+    }
+    if (fprintf(gen,
                 "int main(int argc, char **argv)\n"
                 "{\n"
                 "    SpVmOptions opts;\n"
@@ -323,8 +602,12 @@ static int cmd_compile(const char *src_path, const char *out_path)
                 "            opts.contracts = SP_CONTRACTS_OFF;\n"
                 "        }\n"
                 "    }\n"
-                "    return sp_run_source(k_nina78_source, \"%s\", &opts, false);\n"
-                "}\n", src_path) < 0) {
+                "    return %s(k_nina78_source, \"%s\", &opts, false%s);\n"
+                "}\n",
+                aot_mode != 0 ? "sp_run_source_aot" : "sp_run_source",
+                src_path,
+                aot_mode != 0 ? ", sp_aot_k_table(), sp_aot_k_count()" : "")
+            < 0) {
         usage_error("ecriture impossible", gen_path);
         (void)fclose(gen);
         (void)remove(gen_path);
@@ -357,24 +640,29 @@ static int cmd_compile(const char *src_path, const char *out_path)
     if (system(cmd) != 0) {
         fprintf(stderr, "%s: SP_ERR_IO: echec de la compilation C (%s)\n",
                 g_progname, cmd);
-        (void)remove(gen_path);
+        if (getenv("NINA78_KEEP_GEN") == NULL) {
+            (void)remove(gen_path);
+        }
         free(gen_path);
         return sp_exit_code(SP_ERR_IO);
     }
-    (void)remove(gen_path);
+    if (getenv("NINA78_KEEP_GEN") == NULL) {
+        (void)remove(gen_path);
+    }
     free(gen_path);
     return 0;
 }
 
 /* `compile [--bytecode] <script.rb> -o <sortie>` : analyse dédiée. */
 static int parse_compile_args(int argc, char **argv, const char **src,
-                              const char **out, bool *bytecode)
+                              const char **out, bool *bytecode, int *aot)
 {
     int i;
 
     *src = NULL;
     *out = NULL;
     *bytecode = false;
+    *aot = 0;
     for (i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0) {
             if (i + 1 >= argc) {
@@ -384,6 +672,13 @@ static int parse_compile_args(int argc, char **argv, const char **src,
             *out = argv[++i];
         } else if (strcmp(argv[i], "--bytecode") == 0) {
             *bytecode = true;
+        } else if (strcmp(argv[i], "--aot") == 0 ||
+                   strcmp(argv[i], "--aot=hot") == 0) {
+            *aot = 1;
+        } else if (strcmp(argv[i], "--aot=all") == 0) {
+            *aot = 2;
+        } else if (strcmp(argv[i], "--llvm") == 0) {
+            *aot = 3; /* CP-81 : backend LLVM AOT */
         } else if (*src == NULL) {
             *src = argv[i];
         } else {
@@ -392,7 +687,8 @@ static int parse_compile_args(int argc, char **argv, const char **src,
         }
     }
     if (*src == NULL || *out == NULL) {
-        usage_error("usage : compile [--bytecode] <script.rb> -o <sortie>",
+        usage_error("usage : compile [--bytecode] [--aot[=hot|all]] "
+                    "<script.rb> -o <sortie>",
                     NULL);
         return 2;
     }
@@ -524,7 +820,8 @@ static int cmd_compile_bc(const char *src_path, const char *out_path)
         return sp_exit_code(code);
     }
     free(source);
-    if (!sp_codegen_emit(&vm.arena, &vm.diag, &ast, program, &prog, &bc)) {
+    if (!sp_codegen_emit(&vm.arena, &vm.diag, &ast, program, &prog, &bc,
+                         vm.opts.infer)) {
         SpErrorCode code = vm.diag.code;
 
         sp_diag_print(stderr, src_path, &vm.diag);
@@ -563,16 +860,20 @@ int main(int argc, char **argv)
         const char *src = NULL;
         const char *out = NULL;
         bool bc_mode = false;
+        int aot_mode = 0;
 
         parsed = parse_compile_args(argc - 2, argv + 2, &src, &out,
-                                    &bc_mode);
+                                    &bc_mode, &aot_mode);
         if (parsed != 0) {
             return parsed;
         }
         if (bc_mode) {
             return cmd_compile_bc(src, out);
         }
-        return cmd_compile(src, out);
+        if (aot_mode == 3) {
+            return cmd_compile_llvm(src, out);
+        }
+        return cmd_compile(src, out, aot_mode);
     }
     if (argc > 1 && strcmp(argv[1], "run") == 0) {
         if (argc != 3) {

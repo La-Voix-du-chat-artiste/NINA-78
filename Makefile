@@ -15,17 +15,35 @@ BUILD     ?= build
 LIB       := $(BUILD)/libNINA-78.a
 BIN       := $(BUILD)/NINA-78
 
+# CP-81 : backend LLVM optionnel (make NINA78_LLVM=1). Sans la variable,
+# src/llvmaot.c n'est pas compilé et `compile --llvm` renvoie une erreur.
+LLVM_CONFIG ?= /opt/homebrew/opt/llvm/bin/llvm-config
+ifeq ($(NINA78_LLVM),1)
+LLVM_SRC     := src/llvmaot.c
+LLVM_CFLAGS  := $(shell $(LLVM_CONFIG) --cflags | sed 's/-std=[^ ]*//') -DSP_HAVE_LLVM=1
+LLVM_LDFLAGS := $(shell $(LLVM_CONFIG) --ldflags --libs --system-libs)
+else
+LLVM_SRC     :=
+LLVM_CFLAGS  :=
+LLVM_LDFLAGS :=
+endif
+
 LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
              src/ast.c src/parser.c src/resolve.c src/value.c src/object.c \
              src/env.c src/builtins.c src/contract.c src/eval.c \
              src/mailbox.c src/actor.c src/scheduler.c src/embed.c \
              src/codegen.c src/bcvm.c src/bcfile.c src/decimal.c src/hash.c \
-             src/graph.c src/masgpack.c src/property.c src/native_arm64.c
+             src/graph.c src/masgpack.c src/property.c src/vector.c \
+             src/aot.c \
+             src/native_arm64.c \
+             $(LLVM_SRC) \
+             src/crypto/sha256.c src/crypto/pbkdf2.c \
+             src/crypto/aes256gcm.c src/crypto/rand.c
 MAIN_SRC  := src/main.c
 LIB_OBJ   := $(LIB_SRC:src/%.c=$(BUILD)/%.o)
 MAIN_OBJ  := $(BUILD)/main.o
 
-ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP
+ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP $(LLVM_CFLAGS)
 DEPS       := $(wildcard $(BUILD)/*.d)
 
 .PHONY: all test test-asan check-alloc fuzz test-compilers print-lib-src clean
@@ -50,6 +68,7 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
+	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c $< -o $@
 
 $(LIB): $(LIB_OBJ)
@@ -59,7 +78,7 @@ $(MAIN_OBJ): src/main.c | $(BUILD)
 	$(CC) $(ALL_CFLAGS) -c $< -o $@
 
 $(BIN): $(MAIN_OBJ) $(LIB)
-	$(CC) $(ALL_CFLAGS) $(MAIN_OBJ) $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) $(MAIN_OBJ) $(LIB) $(LLVM_LDFLAGS) -o $@
 
 $(BUILD)/%_test: tests/unit/%_test.c tests/test.h $(LIB) | $(BUILD)
 	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@

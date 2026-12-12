@@ -45,6 +45,8 @@ typedef struct SpVmOptions {
                              * OS pour le scheduler (1 = mono-thread) */
     int prog_argc;          /* CP-75 : arguments CLI après le script */
     char **prog_argv;
+    bool infer;             /* CP-80 : --infer, inférence de types par slot
+                             * + opcodes spécialisés (DISCOVERY §49) */
 } SpVmOptions;
 
 /* CP-20 — feature Actor : contexte acteur attaché à la VM (défini dans

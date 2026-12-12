@@ -1,0 +1,132 @@
+# smtp_client.nina — N2 golden dialogue checker (test-only).
+# Prints "PASS N checks" or "FAIL <what>".
+
+class SmtpCheck
+  def initialize(port)
+    @port = port
+    @buffer = ""
+    @fails = 0
+    @checks = 0
+  end
+
+  def has(line, marker)
+    parts = line.split(marker)
+    return parts.length > 1
+  end
+
+  def read_line_fd(fd)
+    while true
+      if @buffer.length > 0
+        parts = @buffer.split("\n")
+        if parts.length >= 2
+          line = parts[0]
+          rest = ""
+          j = 1
+          while j < parts.length
+            if j > 1
+              rest = rest + "\n"
+            end
+            rest = rest + parts[j]
+            j = j + 1
+          end
+          @buffer = rest
+          parts2 = line.split("\r")
+          if parts2.length >= 2 && parts2[parts2.length - 1].length == 0
+            return parts2[0]
+          end
+          return line
+        end
+      end
+      chunk = tcp_read(fd, 4096)
+      if chunk.length == 0
+        return nil
+      end
+      @buffer = @buffer + chunk
+    end
+  end
+
+  def expect(label, cond)
+    @checks = @checks + 1
+    if cond
+      return true
+    end
+    puts("FAIL: " + label)
+    @fails = @fails + 1
+    return false
+  end
+
+  def read_server(fd)
+    return self.read_line_fd(fd)
+  end
+
+  def run
+    fd = tcp_connect("127.0.0.1", @port)
+    g = self.read_server(fd)
+    self.expect("greeting 220 nimaps ready", self.has(g, "220 nimaps ready"))
+
+    # RFC 5321 §4.1.1: read until the last line (one not ending in "-")
+    tcp_write(fd, "EHLO test.local\r\n")
+    l1 = self.read_server(fd)
+    self.expect("EHLO first line 250-nimaps", self.has(l1, "250-nimaps"))
+    l2 = self.read_server(fd)
+    self.expect("EHLO second line 250-8BITMIME", self.has(l2, "250-8BITMIME"))
+    l3 = self.read_server(fd)
+    self.expect("EHLO ends with bare 250", self.has(l3, "250") && self.has(l3, "-") == false)
+
+    tcp_write(fd, "MAIL FROM:<sender@example.net>\r\n")
+    self.expect("MAIL 250 OK", self.has(self.read_server(fd), "250 OK"))
+
+    tcp_write(fd, "RCPT TO:<ada@example.net>\r\n")
+    self.expect("RCPT 250 OK", self.has(self.read_server(fd), "250 OK"))
+
+    tcp_write(fd, "RCPT TO:<nobody@example.net>\r\n")
+    self.expect("unknown RCPT 550", self.has(self.read_server(fd), "550"))
+
+    tcp_write(fd, "RSET\r\n")
+    self.expect("RSET 250", self.has(self.read_server(fd), "250 OK"))
+
+    tcp_write(fd, "MAIL FROM:<sender@example.net>\r\n")
+    self.read_server(fd)
+    tcp_write(fd, "RCPT TO:<ada@example.net>\r\n")
+    self.read_server(fd)
+
+    tcp_write(fd, "DATA\r\n")
+    self.expect("DATA 354", self.has(self.read_server(fd), "354"))
+
+    # fixture DATA with dot-stuffed dotted line
+    msg = "From: sender@example.net\r\n"
+    msg = msg + "To: ada@example.net\r\n"
+    msg = msg + "Subject: Weekly status\r\n"
+    msg = msg + "Date: 2026-09-30 12:03:11 +0000\r\n"
+    msg = msg + "Message-ID: <n2@example.net>\r\n"
+    msg = msg + "\r\n"
+    msg = msg + "Body line one\r\n"
+    # line starting with '.' -> sender stuffs an extra dot
+    msg = msg + "..dotted line\r\n"
+    msg = msg + "Body line three\r\n"
+    msg = msg + ".\r\n"
+    tcp_write(fd, msg)
+
+    self.expect("250 OK after commit", self.has(self.read_server(fd), "250 OK message queued"))
+
+    tcp_write(fd, "QUIT\r\n")
+    self.expect("QUIT 221", self.has(self.read_server(fd), "221"))
+
+    tcp_close(fd)
+
+    if @fails == 0
+      puts("PASS " + to_s(@checks) + " checks")
+    else
+      puts("FAIL " + to_s(@fails) + " checks")
+    end
+    return nil
+  end
+end
+
+args_list = args()
+port = 2525
+if args_list.length >= 1
+  port = args_list[0].to_i
+end
+checker = SmtpCheck.new(port)
+checker.run()

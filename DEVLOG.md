@@ -1193,3 +1193,126 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   set (commit + push vers serveur CP-73) -> history -> rm -> interactive
   (stdin piped). Vert. `make test`, golden CLI/bytecode/natif,
   check-alloc : verts.
+
+## CP-77 — Optimisations hot loop Levenshtein (DISCOVERY §45, plans/LEV_OPTIM_CODING_PLAN.md)
+
+- `String#[]` en bytecode : chemin inline dans `OP_INDEX` (bcvm.c) au lieu
+  de `sp_builtin_dispatch` (plus de lookup de nom par accès) — CP-76
+  inchangé en AST. Note : pas d'opcodes dédiés `OP_STR_GET`/`OP_ARR_GET`
+  émis au codegen — sans inférence de types statique le receveur n'est pas
+  connu à la compilation ; le dispatch inline côté bcvm est strictement
+  équivalent et couvre tous les receveurs.
+- Nouveau builtin `Array#swap_with(other)` : échange O(1) des buffers
+  internes (contrat : argument Array, tailles quelconques, retourne self).
+- `examples/levenshtein.nina` : copie de ligne `prev[i] = curr[i]` remplacée
+  par `prev.swap_with(curr)` (toutes les cellules de `curr` sont réécrites à
+  chaque ligne, aucun zéroissage nécessaire). total=50200 préservé.
+- Golden : `tests/golden/str_index.{rb,expect}`,
+  `tests/golden/array_swap.{rb,expect}`. `make test`, golden
+  CLI/bytecode/natif, check-alloc : verts.
+- Bench `tests/run_levenshtein_bench.sh` (macOS arm64, clock_ms + peak RSS,
+  200 répétitions × 45 paires, total=50200) :
+
+| implémentation | while avant | while après | acteurs avant | acteurs après | RSS |
+|---|---|---|---|---|---|
+| CRuby 4.0.10 | 59 ms | 52 ms | — | — | 32 MB |
+| NINA-78 AST | 192 ms | 146 ms | 208 ms | 166 ms | 50 MB |
+| NINA-78 --bytecode | 104 ms | **79 ms** | 109 ms | **86 ms** | 47 MB |
+| NINA-78 compile (C) | 171 ms | 160 ms | 173 ms | 162 ms | 48 MB |
+
+- Hors scope (inchangé §45.3) : SIMD, JIT du hot loop, `Array#prefix_min`.
+
+## CP-78 — Vector first-class, Option A de DISCOVERY §46 (plans/VECTOR_CODING_PLAN.md)
+
+- `src/vector.{h,c}` : `SpVector` = buffer contigu de `double` dans l'arène
+  (8 o/élément, 2× moins qu'un Array de Float), `SP_VAL_VECTOR`,
+  `sp_value_vector`/`sp_value_as_vector`, identité, deep-copy inter-arènes
+  -> `SP_COPY_UNSUPPORTED` (comme Graph/Property).
+- Pseudo-classe `Vector` (sentinelle -5, resolve.c/eval.c/codegen.c) :
+  `Vector.new(n)` zéro-rempli, plafond 16M. Index `v[i]`/`v[i] = x`
+  inline en AST (eval.c) et bytecode (bcvm.c OP_INDEX/OP_INDEX_SET),
+  hors bornes -> nil / SP_ERR_INDEX (taille fixe). Accepte Float, Decimal
+  (littéraux `1.5` sont DECIMAL CP-48) et Integer.
+- Builtins `SP_RECV_VECTOR` : `size`/`length`, `add`/`sub` (binaire, tailles
+  égales, retournent self), `scale`, `dot`, `sum`, `map_square`, `fill`.
+  Noms sans `!` (le lexeur n'accepte pas `!` dans les identifiants).
+- MasgPack : ext type 0x02 (`VEC` = u32 len + len float64 LE), ext8/16/32 ;
+  round-trip vérifié via `MasgPack.pack/unpack` et persistance `Property`.
+- `to_s` -> `#<Vector len=N>`.
+- Golden : `vector_basics`, `vector_index_write` (SP_ERR_INDEX), `vector_masgpack`
+  (round-trip Property). `make test`, golden CLI/bytecode/natif,
+  check-alloc : verts.
+- Bench `tests/run_vector_bench.sh` (1M éléments, macOS arm64, clock_ms +
+  peak RSS) : **Vector dot 1 ms** (builtin C auto-vectorisé) vs boucle
+  `while` sur Array NINA **69–110 ms** vs CRuby 4.0.10 **62 ms** ;
+  add+sum Vector 1 ms. RSS 166 Mo dominé par les deux Array de SpValue
+  (16 o/élément) — le Vector lui-même ne coûte que 8 Mo pour 1M.
+- LIM-067 : Vector non partageable entre acteurs (SP_COPY_UNSUPPORTED) ;
+  NEON explicite = CP-79 (hors scope Option A).
+
+## CP-79 — AOT C partiel des « hot methods » (DISCOVERY §47.3 voie A + §48, plans/AOT_HOT_CODING_PLAN.md)
+
+- `src/aot.{h,c}` : `sp_aot_emit()` parcourt l'AST résolu et émet du C pour
+  les méthodes eligibles (corps = while/if/assign/arith/index/appels
+  length/push/pop/swap_with/self sur méthode eligible) ; inférence locale
+  des slots (int64_t/double quand possible) ; repli VM sinon.
+  Helpers runtime C purs (`sp_aot_index`, `sp_aot_length`, …) sans lookup
+  de nom. Registre global `sp_aot_register`/`sp_aot_find`.
+- Pont VM : `dispatch_object` (eval.c) consulte `sp_aot_find` avant
+  l'interprétation ; `sp_run_source_aot` (embed.c) enregistre la table.
+- CLI : `NINA-78 compile --aot[=hot|all] <src> -o <out>` (main.c) ;
+  `NINA78_KEEP_GEN=1` conserve le `.gen.c`.
+- Bench Levenshtein (200×45 paires, total=50200) : **NINA-78
+  compile --aot=hot : 7–8 ms** vs --bytecode 78 ms, compile C 145 ms,
+  CRuby 53 ms, Spinel (matz) 3 ms, Rust 0–2 ms. Acteurs (non AOT) :
+  21 ms.
+- Tests : `tests/run_golden_aot.sh` (8 goldens recompilés en --aot=all,
+  sortie + exit identiques) ; `make test`, golden CLI/bytecode/natif,
+  check-alloc : verts.
+- LIM-068 : méthodes non eligibles (acteurs, blocs, hash/property,
+  contrats) restent interprétées ; index String AOT -> octet entier (MVP).
+
+## CP-80 — Inférence de types optionnelle + opcodes spécialisés (DISCOVERY §49, plans/INFER_CODING_PLAN.md)
+
+- `resolve.c` : `--infer` (via `sp_resolve_set_infer`, vm.c) remplit
+  `SpMethodInfo.slot_types` (SP_ST_INT/DBL/DEC/STR/OTHER) par union des
+  affectations, 2 passes (même algorithme que aot.c).
+- `codegen.c/h` : nouveaux opcodes `OP_ADD/SUB/MUL/LT/LE/GT/GE/EQ_I64`
+  + `OP_ADD/SUB/MUL_F64`, émis quand les 2 opérandes sont des slots
+  inférés de même type ; `sp_codegen_emit` gagne un param `infer`.
+- `bcvm.c` : handlers I64/F64 — chemin rapide direct si les tags
+  correspondent, **fallback sur bc_arith/bc_cmp générique sinon**
+  (sémantique identique, SP_ERR_TYPE/DIV_ZERO préservés).
+- CLI : `--infer` (main.c -> SpVmOptions.infer).
+- Vérification : 8 goldens en `--bytecode --infer` = sortie identique ;
+  `make test`, golden CLI/bytecode/natif/AOT, check-alloc : verts.
+- **Constat honnête** : gain mesuré marginal — Levenshtein bytecode
+  79 -> 78 ms ; boucle 100 % entière sum(10M) 473 -> 477 ms. Le coût du
+  hot loop est le dispatch d'opcodes + LOAD/STORE, pas les tests de tag :
+  l'inférence seule ne paie pas ; le vrai gain reste l'AOT (CP-79,
+  7–8 ms). --infer reste utile comme infrastructure (slot_types réutilisé
+  par de futurs backends) et ne change jamais le comportement.
+- LIM-069 : --infer ne spécialise que les binaires sur slots inférés ;
+  index/appels -> OTHER ; pas d'inférence inter-procédurale.
+
+## CP-81 — Backend LLVM AOT depuis le bytecode (DISCOVERY §50, plans/LLVM_CODING_PLAN.md)
+
+- `src/llvmaot.{h,c}` (build optionnel `make NINA78_LLVM=1`, LLVM 23 via
+  homebrew) : traduit les méthodes éligibles du bytecode en IR LLVM —
+  une fonction par méthode, signature pont AOT (SpAotFn), pile virtuelle
+  %SpValue {i32,i64}, arith I64/F64 inline (CP-80), index Array inline
+  (tag check + load direct), le reste via helpers runtime C
+  (sp_rt_arith/cmp/send, sp_aot_*). Toute méthode avec opcode hors
+  sous-ensemble -> fallback VM (absence de la table).
+- CLI : `NINA-78 compile --llvm <src> -o <out>` = codegen(--infer) ->
+  .ll -> `clang -O3 -mcpu=native` + libNINA-78.a ; `NINA78_KEEP_GEN=1`
+  conserve .ll/.gen.c. Sans LLVM : erreur claire.
+- Bench Levenshtein (total=50200 ✓) : **--llvm 150 ms** vs bytecode
+  78 ms, AOT C 7 ms, Spinel 3 ms, Rust 0–2 ms. Constat honnête : LLVM
+  gagne sur la vectorisation auto des réductions, mais ici la boucle DP
+  dépend de `length`/`push` (appels runtime non inlinés) -> le LLVM reste
+  sous le bytecode sur ce bench ; l'AOT C (CP-79) reste la voie perf.
+- `make test`, golden CLI/bytecode/natif/AOT, check-alloc : verts
+  (build par défaut sans LLVM inchangé).
+- LIM-070 : sous-ensemble = constantes/locaux/arith/sauts/index Array/
+  SEND builtins ; acteurs, blocs, hash/property, NEW -> fallback méthode.

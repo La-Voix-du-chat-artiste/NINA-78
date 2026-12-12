@@ -20,6 +20,7 @@
 #include "env.h"
 #include "object.h"
 #include "property.h"
+#include "vector.h"
 #include "value.h"
 
 typedef struct {
@@ -578,7 +579,8 @@ static bool bc_send(Bc *b, size_t pc, uint32_t sym, uint32_t argc,
     }
     if (recv.tag == SP_VAL_ARRAY || recv.tag == SP_VAL_STRING ||
         recv.tag == SP_VAL_HASH || recv.tag == SP_VAL_GRAPH || /* CP-49/62 */
-        recv.tag == SP_VAL_PROPERTY) { /* CP-64 */
+        recv.tag == SP_VAL_PROPERTY || /* CP-64 */
+        recv.tag == SP_VAL_VECTOR) { /* CP-78 */
         SpBuiltinStatus st;
         bool ok = false;
         /* CP-43 : en bytecode, le bloc attaché est passé comme pc */
@@ -733,6 +735,12 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
         [OP_PUSH_DEC] = &&L_OP_PUSH_DEC,
         [OP_HASH_LIT] = &&L_OP_HASH_LIT,
         [OP_PUSH_FLOAT] = &&L_OP_PUSH_FLOAT,
+        [OP_ADD_I64] = &&L_OP_ADD_I64, [OP_SUB_I64] = &&L_OP_SUB_I64,
+        [OP_MUL_I64] = &&L_OP_MUL_I64, [OP_LT_I64] = &&L_OP_LT_I64,
+        [OP_LE_I64] = &&L_OP_LE_I64, [OP_GT_I64] = &&L_OP_GT_I64,
+        [OP_GE_I64] = &&L_OP_GE_I64, [OP_EQ_I64] = &&L_OP_EQ_I64,
+        [OP_ADD_F64] = &&L_OP_ADD_F64, [OP_SUB_F64] = &&L_OP_SUB_F64,
+        [OP_MUL_F64] = &&L_OP_MUL_F64,
     };
 #pragma clang diagnostic pop
 #define OP_CASE(x) L_##x:
@@ -944,6 +952,97 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
             pc += 1;
             continue;
         }
+        /* CP-80 : opcodes spécialisés --infer. Chemin rapide si les tags
+         * correspondent à l'inférence, sinon fallback générique (même
+         * sémantique, y compris SP_ERR_TYPE/DIV_ZERO). */
+        OP_CASE(OP_ADD_I64) OP_CASE(OP_SUB_I64) OP_CASE(OP_MUL_I64) {
+            SpValue x, y, r;
+            uint32_t gen = op == OP_ADD_I64 ? OP_ADD
+                           : op == OP_SUB_I64 ? OP_SUB : OP_MUL;
+
+            if (!bc_pop(b, &y) || !bc_pop(b, &x)) {
+                return false;
+            }
+            if (x.tag == SP_VAL_INT && y.tag == SP_VAL_INT) {
+                int64_t rr = 0;
+                SpArithStatus st = op == OP_ADD_I64
+                                       ? sp_checked_add_i64(x.as.integer,
+                                                            y.as.integer, &rr)
+                                       : op == OP_SUB_I64
+                                             ? sp_checked_sub_i64(x.as.integer,
+                                                                y.as.integer,
+                                                                &rr)
+                                             : sp_checked_mul_i64(x.as.integer,
+                                                                  y.as.integer,
+                                                                  &rr);
+
+                if (st != SP_ARITH_OK) {
+                    bc_fail(b, st == SP_ARITH_DIV_ZERO
+                                  ? SP_ERR_DIVIDE_BY_ZERO
+                                  : SP_ERR_INTEGER_OVERFLOW,
+                            bc_line(b, pc), 0, "overflow entier");
+                    return false;
+                }
+                r = sp_value_int(rr);
+            } else if (!bc_arith(b, pc, gen, x, y, &r)) {
+                return false;
+            }
+            if (!bc_push(b, r)) {
+                return false;
+            }
+            pc += 1;
+            continue;
+        }
+        OP_CASE(OP_LT_I64) OP_CASE(OP_LE_I64) OP_CASE(OP_GT_I64)
+        OP_CASE(OP_GE_I64) OP_CASE(OP_EQ_I64) {
+            SpValue x, y, r;
+            uint32_t gen = op == OP_LT_I64 ? OP_LT
+                           : op == OP_LE_I64 ? OP_LE
+                           : op == OP_GT_I64 ? OP_GT
+                           : op == OP_GE_I64 ? OP_GE : OP_EQ;
+
+            if (!bc_pop(b, &y) || !bc_pop(b, &x)) {
+                return false;
+            }
+            if (x.tag == SP_VAL_INT && y.tag == SP_VAL_INT) {
+                int64_t a = x.as.integer, c = y.as.integer;
+                bool res = op == OP_LT_I64 ? a < c
+                           : op == OP_LE_I64 ? a <= c
+                           : op == OP_GT_I64 ? a > c
+                           : op == OP_GE_I64 ? a >= c : a == c;
+
+                r = sp_value_bool(res);
+            } else if (!bc_cmp(b, pc, gen, x, y, &r)) {
+                return false;
+            }
+            if (!bc_push(b, r)) {
+                return false;
+            }
+            pc += 1;
+            continue;
+        }
+        OP_CASE(OP_ADD_F64) OP_CASE(OP_SUB_F64) OP_CASE(OP_MUL_F64) {
+            SpValue x, y, r;
+            uint32_t gen = op == OP_ADD_F64 ? OP_ADD
+                           : op == OP_SUB_F64 ? OP_SUB : OP_MUL;
+
+            if (!bc_pop(b, &y) || !bc_pop(b, &x)) {
+                return false;
+            }
+            if (x.tag == SP_VAL_FLOAT && y.tag == SP_VAL_FLOAT) {
+                double a = x.as.floating, c = y.as.floating;
+
+                r = sp_value_float(op == OP_ADD_F64 ? a + c
+                                     : op == OP_SUB_F64 ? a - c : a * c);
+            } else if (!bc_arith(b, pc, gen, x, y, &r)) {
+                return false;
+            }
+            if (!bc_push(b, r)) {
+                return false;
+            }
+            pc += 1;
+            continue;
+        }
         OP_CASE(OP_NEG) {
             SpValue x;
             int64_t v, r = 0;
@@ -1104,6 +1203,45 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 if (!sp_hash_get(recv.as.property->data, ks, &r)) {
                     r = sp_value_nil();
                 }
+            } else if (recv.tag == SP_VAL_VECTOR) { /* CP-78 : v[i] inline */
+                SpVector *vec = NULL;
+                double d;
+
+                if (idx.tag != SP_VAL_INT ||
+                    !sp_value_as_vector(recv, &vec) || vec == NULL) {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "Vector#[] attend un entier");
+                    return false;
+                }
+                if (sp_vector_get(vec, idx.as.integer, &d) != SP_INDEX_OK) {
+                    r = sp_value_nil();
+                } else {
+                    r = sp_value_float(d);
+                }
+            } else if (recv.tag == SP_VAL_STRING) { /* CP-76/77 : String#[] inline (pas de builtin dispatch) */
+                SpString *s = NULL;
+
+                if (idx.tag != SP_VAL_INT ||
+                    !sp_value_as_string(recv, &s) || s == NULL) {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "String#[] attend un entier");
+                    return false;
+                }
+                if (idx.as.integer < 0 ||
+                    (size_t)idx.as.integer >= s->len) {
+                    r = sp_value_nil();
+                } else {
+                    SpString *out = NULL;
+
+                    if (!sp_string_from_bytes(b->arena,
+                                              s->bytes + idx.as.integer, 1,
+                                              &out)) {
+                        bc_fail(b, SP_ERR_OUT_OF_MEMORY, bc_line(b, pc), 0,
+                                "arene saturee (String#[])");
+                        return false;
+                    }
+                    r = sp_value_string(out);
+                }
             } else {
                 bc_fail(b, SP_ERR_UNSUPPORTED, bc_line(b, pc), 0,
                         "index non supporté pour ce type");
@@ -1158,6 +1296,32 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                                                       : SP_ERR_OUT_OF_MEMORY,
                             bc_line(b, pc), 0,
                             "Property: echec du save automatique");
+                    return false;
+                }
+            } else if (recv.tag == SP_VAL_VECTOR) { /* CP-78 : taille fixe */
+                SpVector *vec = NULL;
+                double d;
+
+                if (idx.tag != SP_VAL_INT ||
+                    !sp_value_as_vector(recv, &vec) || vec == NULL) {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "Vector#[]= attend un entier");
+                    return false;
+                }
+                if (val.tag == SP_VAL_FLOAT) {
+                    d = val.as.floating;
+                } else if (val.tag == SP_VAL_INT) {
+                    d = (double)val.as.integer;
+                } else if (val.tag == SP_VAL_DECIMAL) { /* CP-48 */
+                    d = (double)val.as.decimal / (double)SP_DEC_SCALE;
+                } else {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "Vector#[]= attend un Float, Decimal ou Integer");
+                    return false;
+                }
+                if (sp_vector_set(vec, idx.as.integer, d) != SP_INDEX_OK) {
+                    bc_fail(b, SP_ERR_INDEX, bc_line(b, pc), 0,
+                            "index hors bornes (Vector taille %zu)", vec->len);
                     return false;
                 }
             } else if (recv.tag != SP_VAL_ARRAY || idx.tag != SP_VAL_INT) {

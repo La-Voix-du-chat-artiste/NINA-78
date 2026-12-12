@@ -1,0 +1,1904 @@
+# imap_session.nina — un acteur par connexion TCP (PRD §7.4, N0)
+# États : not_authenticated / authenticated / selected.
+# Greeting, LOGIN/CAPABILITY/NOOP/LOGOUT, SELECT/EXAMINE, FETCH/STATUS/LIST/LSUB.
+# N3+: UID prefix, IDLE, STORE/EXPUNGE.
+#
+# L'acteur reçoit [conn, graph_path, property_path] puis crée son store.
+# La classe n'a pas d'initialize : le spawn exécuté = méthode `handle`.
+
+class ImapSession
+  def handle
+    msg = actor_receive()
+    # contracts can reference parameters/self/ivars only (no locals), so this
+    # shape check is plain body code instead of a require clause.
+    if msg == nil || msg.length < 3
+      return nil
+    end
+    @fd = msg[0]
+    @graph_path = msg[1]
+    @property_path = msg[2]
+    @buffer = ""
+    @parser = ImapParser.new()
+    @responder = ImapResponder.new()
+    @store = Store.new(@graph_path, @property_path)
+    @ids_cache = nil
+    @ids_cache_folder_id = -1
+    @state = "not_authenticated"
+    @email = nil
+    @folder = nil
+    @folder_name = nil
+    @read_only = false
+    self.run()
+    tcp_close(@fd)
+    return nil
+  end
+
+  def run
+    tcp_write(@fd, @responder.greeting_line + "\r\n")
+    while true
+      line = self.read_line()
+      if line == nil
+        return nil
+      end
+      if line.length == 0
+        next
+      end
+      tokens = @parser.tokenize(line)
+      if tokens.length < 2
+        tcp_write(@fd, "* BAD [PARSE] unparseable command\r\n")
+        next
+      end
+      # HTTP/SMTP-style literal flow (RFC 3501 §6.5.1): a trailing "{n}"
+      # marks the rest of the stream as an octet literal. Every command that
+      # takes a literal (APPEND) is refused in this milestone, but the bytes
+      # must still be consumed so the stream never desyncs.
+      lit_len = nil
+      last_token = tokens[tokens.length - 1]
+      n = @parser.literal_info(last_token)
+      if n != nil
+        lit_len = n
+        # drop the literal marker token
+        kept = []
+        i = 0
+        while i < tokens.length - 1
+          kept.push(tokens[i])
+          i = i + 1
+        end
+        tokens = kept
+      end
+      if tokens.length < 2
+        tcp_write(@fd, "* BAD [PARSE] unparseable command\r\n")
+        next
+      end
+      tag = tokens[0]
+      verb = tokens[1]
+      args = []
+      i = 2
+      while i < tokens.length
+        args.push(tokens[i])
+        i = i + 1
+      end
+      if lit_len != nil
+        tcp_write(@fd, "+ continuation\r\n")
+        self.drain_literal(lit_len)
+        tcp_write(@fd, tag + " BAD [UNSUPPORTED] literals not supported in this milestone\r\n")
+        next
+      end
+      self.dispatch_verb(tag, verb, args)
+      if verb == "LOGOUT"
+        return nil
+      end
+    end
+  end
+
+  # drain exactly n buffered/socket bytes, discarding content
+  def drain_literal(n)
+    left = n
+    if @buffer.length > 0
+      # buffer bytes (the eager client case) count towards the literal; there
+      # is no substring/slice primitive, so discard them wholesale
+      if @buffer.length >= left
+        left = 0
+      else
+        left = left - @buffer.length
+      end
+      @buffer = ""
+    end
+    while left > 0
+      chunk = tcp_read(@fd, left)
+      if chunk.length == 0
+        return nil
+      end
+      left = left - chunk.length
+    end
+    return true
+  end
+
+  # ---- line I/O ------------------------------------------------------------
+  def strip_cr(line)
+    parts = line.split("\r")
+    if parts.length >= 2 && parts[parts.length - 1].length == 0
+      return parts[0]
+    end
+    return line
+  end
+
+  def read_line
+    while true
+      if @buffer.length > 0
+        parts = @buffer.split("\n")
+        if parts.length >= 2
+          line = parts[0]
+          rest = ""
+          j = 1
+          while j < parts.length
+            if j > 1
+              rest = rest + "\n"
+            end
+            rest = rest + parts[j]
+            j = j + 1
+          end
+          @buffer = rest
+          return self.strip_cr(line)
+        end
+      end
+      chunk = tcp_read(@fd, 4096)
+      if chunk.length == 0
+        return nil
+      end
+      @buffer = @buffer + chunk
+    end
+  end
+
+  # ---- dispatch ------------------------------------------------------------
+  def dispatch_verb(tag, verb, args)
+    if verb == "CAPABILITY"
+      return self.cmd_capability(tag, args)
+    end
+    if verb == "NOOP"
+      return self.cmd_noop(tag, args)
+    end
+    if verb == "LOGIN"
+      return self.cmd_login(tag, args)
+    end
+    if verb == "LOGOUT"
+      return self.cmd_logout(tag, args)
+    end
+    if verb == "SELECT"
+      return self.cmd_select(tag, args, false)
+    end
+    if verb == "EXAMINE"
+      return self.cmd_select(tag, args, true)
+    end
+    if verb == "FETCH"
+      return self.cmd_fetch(tag, args, false)
+    end
+    if verb == "STATUS"
+      return self.cmd_status(tag, args)
+    end
+    if verb == "LIST"
+      return self.cmd_list(tag, args, false)
+    end
+    if verb == "LSUB"
+      return self.cmd_list(tag, args, true)
+    end
+    if verb == "NAMESPACE"
+      return self.cmd_namespace(tag, args)
+    end
+    if verb == "SUBSCRIBE"
+      return self.cmd_subscribe(tag, args)
+    end
+    if verb == "UNSUBSCRIBE"
+      return self.cmd_unsubscribe(tag, args)
+    end
+    if verb == "IDLE"
+      return self.cmd_idle(tag, args)
+    end
+    if verb == "STORE"
+      return self.cmd_store(tag, args, false)
+    end
+    if verb == "SEARCH"
+      return self.cmd_search(tag, args, false)
+    end
+    if verb == "EXPUNGE"
+      return self.cmd_expunge(tag, args, false)
+    end
+    if verb == "CLOSE"
+      return self.cmd_close(tag, args)
+    end
+    if verb == "UNSELECT"
+      return self.cmd_unselect(tag, args)
+    end
+    if verb == "CHECK"
+      return self.cmd_check(tag, args)
+    end
+    if verb == "ID"
+      return self.cmd_id(tag, args)
+    end
+    if verb == "CREATE"
+      return self.cmd_create(tag, args)
+    end
+    if verb == "DELETE"
+      return self.cmd_delete(tag, args)
+    end
+    if verb == "RENAME"
+      return self.cmd_rename(tag, args)
+    end
+    if verb == "COPY"
+      return self.cmd_copy(tag, args, false)
+    end
+    if verb == "UID"
+      return self.cmd_uid(tag, args)
+    end
+    tcp_write(@fd, tag + " BAD [UNSUPPORTED] unknown or unsupported: " + verb + "\r\n")
+    return nil
+  end
+
+  # ---- UID prefix dispatch (RFC 3501 §6.4: UID <twin>) ─────────────────────
+  def cmd_uid(tag, args)
+    if args.length < 1
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] UID requires a command\r\n")
+      return nil
+    end
+    inner = args[0]
+    if inner == "FETCH"
+      return self.cmd_fetch(tag, self.args_after(args, 1), true)
+    end
+    if inner == "SEARCH"
+      return self.cmd_search(tag, self.args_after(args, 1), true)
+    end
+    if inner == "STORE"
+      return self.cmd_store(tag, self.args_after(args, 1), true)
+    end
+    if inner == "EXPUNGE"
+      return self.cmd_expunge(tag, self.args_after(args, 1), true)
+    end
+    if inner == "COPY"
+      return self.cmd_copy(tag, self.args_after(args, 1), true)
+    end
+    tcp_write(@fd, tag + " BAD [UNSUPPORTED] UID " + inner + " not supported\r\n")
+    return nil
+  end
+
+  def args_after(args, n)
+    out = []
+    i = n
+    while i < args.length
+      out.push(args[i])
+      i = i + 1
+    end
+    return out
+  end
+
+  # ---- helpers ──────────────────────────────────────────────────────────────
+  # parse a sequence set: "1:3" -> [1,2,3] ; "*" -> [-1] (wildcard) ; bad -> nil
+  # "*" is also a valid endpoint of a range (RFC 3501 §2.3.1.1: it means the
+  # largest number in use); callers pass max = the number of available items.
+  def parse_set(arg, max)
+    if arg == nil || arg.length == 0
+      return nil
+    end
+    if max == nil || max < 1
+      max = 1
+    end
+    parts = arg.split(",")
+    # a lone "*" anywhere as the whole set is the wildcard
+    if parts.length == 1 && parts[0] == "*"
+      return [-1]
+    end
+    # "*" is only legal as a range endpoint; a "*" as a whole part is invalid
+    j = 0
+    while j < parts.length
+      p = parts[j]
+      if p == "*"
+        return nil
+      end
+      if p.split("*").length > 2
+        # "1:*:*" or "*:3:5" — invalid
+        return nil
+      end
+      if p.split("*").length == 2
+        # single "*" must be an endpoint: "1:*", "*:3", "*:*"
+        if p.split(":").length != 2
+          return nil
+        end
+      end
+      j = j + 1
+    end
+    out = []
+    i = 0
+    while i < parts.length
+      token = parts[i]
+      if token == ""
+        return nil
+      end
+      range = token.split(":")
+      a_str = range[0]
+      b_str = ""
+      if range.length == 2
+        b_str = range[1]
+      end
+      a = 0
+      if a_str == "*"
+        a = max
+      else
+        a = a_str.to_i
+        if a < 1
+          return nil
+        end
+      end
+      if range.length == 1
+        # out-of-range single numbers are dropped (never BAD): the set is
+        # still valid and simply has fewer positions
+        if a >= 1 && a <= max
+          out.push(a)
+        end
+      else
+        b = 0
+        if b_str == "*"
+          b = max
+        else
+          b = b_str.to_i
+          if b < 1
+            return nil
+          end
+        end
+        if a > b
+          return nil
+        end
+        if b > max
+          b = max
+        end
+        k = a
+        while k <= b
+          if k >= 1 && k <= max
+            out.push(k)
+          end
+          k = k + 1
+        end
+      end
+      i = i + 1
+    end
+    # empty set is valid syntax (an empty result set); nil = syntax error
+    return out
+  end
+
+
+  # resolve the wildcard's max for UID vs sequence sets (RFC 3501 §6.4.8:
+  # "*" means the largest number in use)
+  def set_max_for(ids, folder, uid_mode)
+    if uid_mode == false
+      return ids.length
+    end
+    m = 0
+    i = 0
+    while i < ids.length
+      n = @store.graph_node(ids[i])
+      if n["uid"] > m
+        m = n["uid"]
+      end
+      i = i + 1
+    end
+    if m < 1
+      m = 1
+    end
+    return m
+  end
+
+  # ensure @folder is selected; returns nil after writing the NO response
+  def require_selected(tag)
+    if @state != "selected"
+      tcp_write(@fd, tag + " NO [NOTSELECTED] not selected\r\n")
+      return nil
+    end
+    return @folder
+  end
+
+  # nodes available to commands: sorted by uid, all live messages.
+  # Memoized per session per folder — recomputed on SELECT/EXPUNGE/CLOSE
+  # (the id set changes there). Flags (STORE/FETCH/SEARCH) never change it.
+  def sorted_ids(folder_id)
+    if @ids_cache_folder_id == folder_id && @ids_cache != nil
+      return @ids_cache
+    end
+    ids = @store.live_ids_in(folder_id)
+    sorted_ids = @store.ids_sorted_by_uid(ids)
+    @ids_cache_folder_id = folder_id
+    @ids_cache = sorted_ids
+    return sorted_ids
+  end
+
+  # ---- commands ------------------------------------------------------------
+  def cmd_capability(tag, args)
+    if @state == "not_authenticated"
+      tcp_write(@fd, tag + " OK [CAPABILITY " + @responder.capability_string + "] capability\r\n")
+    else
+      tcp_write(@fd, tag + " OK [CAPABILITY " + @responder.capability_string + "] ready\r\n")
+    end
+    return nil
+  end
+
+  def cmd_noop(tag, args)
+    tcp_write(@fd, tag + " OK noop\r\n")
+    return nil
+  end
+
+  def cmd_login(tag, args)
+    if args.length < 2
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] LOGIN requires 2 arguments\r\n")
+      return nil
+    end
+    email = args[0]
+    pass = args[1]
+    mailbox = @store.mailbox_for(email)
+    if mailbox == nil || mailbox["password"] != pass
+      tcp_write(@fd, tag + " NO [AUTHENTICATIONFAILED] login failed\r\n")
+      return nil
+    end
+    @email = email
+    @state = "authenticated"
+    @folder = nil
+    @folder_name = nil
+    tcp_write(@fd, @responder.login_ok(tag) + "\r\n")
+    return nil
+  end
+
+  def cmd_logout(tag, args)
+    tcp_write(@fd, "* BYE nimaps signing off\r\n")
+    tcp_write(@fd, tag + " OK logout complete\r\n")
+    return nil
+  end
+
+  def cmd_select(tag, args, read_only)
+    if @state == "not_authenticated"
+      tcp_write(@fd, tag + " NO [NOTAUTHENTICATED] not authenticated\r\n")
+      return nil
+    end
+    if args.length == 0
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] SELECT requires a mailbox name\r\n")
+      return nil
+    end
+    name = args[0]
+    meta = @store.folder(@email, name)
+    if meta == nil || meta["active"] != true
+      tcp_write(@fd, tag + " NO [SELECT] no such mailbox\r\n")
+      return nil
+    end
+    @folder = meta
+    @folder_name = name
+    @read_only = read_only
+    @state = "selected"
+    @ids_cache = nil
+    @ids_cache_folder_id = -1
+    block = @responder.select_block(tag, meta, @store, read_only)
+    i = 0
+    while i < block.length
+      tcp_write(@fd, block[i] + "\r\n")
+      i = i + 1
+    end
+    return nil
+  end
+
+  # strip leading "(" and trailing ")" from status/list bracket tokens
+  def strip_paren_token(s)
+    out = s
+    if out.split("(").length > 1
+      parts = out.split("(")
+      out = parts[parts.length - 1]
+    end
+    if out.split(")").length > 1
+      parts = out.split(")")
+      out = parts[0]
+    end
+    return out
+  end
+
+  def cmd_fetch(tag, args, uid_mode)
+    folder = self.require_selected(tag)
+    if folder == nil
+      return nil
+    end
+    if args.length == 0
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] FETCH requires a sequence set\r\n")
+      return nil
+    end
+    folder_id = folder["folder_id"]
+    ids = self.sorted_ids(folder_id)
+    set = self.parse_set(args[0], self.set_max_for(ids, folder, uid_mode))
+    if set == nil
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid sequence set: " + args[0] + "\r\n")
+      return nil
+    end
+    # filter by set
+    targets = []
+    if set[0] == -1
+      # wildcard
+      i = 0
+      while i < ids.length
+        targets.push(ids[i])
+        i = i + 1
+      end
+    elsif uid_mode == false
+      # out-of-range positions are skipped (RFC 3501 §6.4.5: a FETCH is per-
+      # message; a set containing no existing message just yields nothing)
+      i = 0
+      while i < set.length
+        msn = set[i]
+        if msn >= 1 && msn <= ids.length
+          targets.push(ids[msn - 1])
+        end
+        i = i + 1
+      end
+    else
+      # uid mode: set contains UIDs
+      i = 0
+      while i < set.length
+        uid = set[i]
+        j = 0
+        while j < ids.length
+          node = @store.graph_node(ids[j])
+          if node["uid"] == uid
+            targets.push(ids[j])
+            break
+          end
+          j = j + 1
+        end
+        i = i + 1
+      end
+    end
+    if targets.length == 0
+      # an empty match set is a valid outcome: the command is still
+      # OK, just with no untagged FETCH lines (out-of-range positions
+      # are skipped per §6.4.5, never an error)
+      tcp_write(@fd, tag + " OK fetched\r\n")
+      return nil
+    end
+    i = 0
+    while i < targets.length
+      node_id = targets[i]
+      message = @store.graph_node(node_id)
+      # msn = position of this node in the (sorted) folder order
+      msn = 1
+      j = 0
+      while j < ids.length
+        if ids[j] == node_id
+          msn = j + 1
+          break
+        end
+        j = j + 1
+      end
+      tcp_write(@fd, @responder.fetch_response(msn, message) + "\r\n")
+      i = i + 1
+    end
+    tcp_write(@fd, tag + " OK fetched\r\n")
+    return nil
+  end
+
+  # STATUS <mailbox> <items> — RFC 3501 §6.3.10:
+  #   untagged: * STATUS <mailbox> (<item> <value> ...), then tagged OK.
+  # Available in authenticated and selected state; does not change selection
+  # and never drops a message. Items: MESSAGES RECENT UIDNEXT UIDVALIDITY UNSEEN.
+  def cmd_status(tag, args)
+    if @state != "authenticated" && @state != "selected"
+      tcp_write(@fd, tag + " NO [NOTAUTHENTICATED] not authenticated\r\n")
+      return nil
+    end
+    if args.length < 2
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] STATUS requires a mailbox and at least one item\r\n")
+      return nil
+    end
+    name = args[0]
+    meta = @store.folder(@email, name)
+    if meta == nil
+      tcp_write(@fd, tag + " NO [NOSUCHFOLDER] no such mailbox: " + name + "\r\n")
+      return nil
+    end
+    folder_id = meta["folder_id"]
+    exists = @store.exists_count(folder_id)
+    recent = @store.recent_count(folder_id)
+    unseen = @store.unseen_count(folder_id)
+    uidnext = meta["uidnext"]
+    uidvalidity = meta["uidvalidity"]
+    # build the untagged response in the requested item order
+    out = "* STATUS " + name + " ("
+    i = 1
+    while i < args.length
+      item = self.strip_paren_token(args[i])
+      if i > 1
+        out = out + " "
+      end
+      if item == "MESSAGES"
+        out = out + "MESSAGES " + to_s(exists)
+      elsif item == "RECENT"
+        out = out + "RECENT " + to_s(recent)
+      elsif item == "UIDNEXT"
+        out = out + "UIDNEXT " + to_s(uidnext)
+      elsif item == "UIDVALIDITY"
+        out = out + "UIDVALIDITY " + to_s(uidvalidity)
+      elsif item == "UNSEEN"
+        out = out + "UNSEEN " + to_s(unseen)
+      else
+        tcp_write(@fd, tag + " BAD [BADARGUMENTS] unknown status item: " + item + "\r\n")
+        return nil
+      end
+      i = i + 1
+    end
+    out = out + ")"
+    tcp_write(@fd, out + "\r\n")
+    tcp_write(@fd, tag + " OK STATUS\r\n")
+    return nil
+  end
+
+  def cmd_list(tag, args, subscribed_only)
+    if @state == "not_authenticated"
+      tcp_write(@fd, tag + " NO [NOTAUTHENTICATED] not authenticated\r\n")
+      return nil
+    end
+    folders = @store.folders_for(@email)
+    if subscribed_only == true
+      subscribed = @store.folders_subscribed(@email)
+      folders = subscribed
+    end
+    i = 0
+    while i < folders.length
+      tcp_write(@fd, @responder.list_line("/", folders[i]["name"]) + "\r\n")
+      i = i + 1
+    end
+    if subscribed_only == true
+      tcp_write(@fd, tag + " OK LSUB done\r\n")
+    else
+      tcp_write(@fd, tag + " OK LIST done\r\n")
+    end
+    return nil
+  end
+
+  # NAMESPACE — RFC 2342 §5.1: single personal namespace, "/" delimiter
+  def cmd_namespace(tag, args)
+    if @state == "not_authenticated"
+      tcp_write(@fd, tag + " NO [NOTAUTHENTICATED] not authenticated\r\n")
+      return nil
+    end
+    tcp_write(@fd, "* NAMESPACE ((\"\" \"/\")) NIL NIL\r\n")
+    tcp_write(@fd, tag + " OK NAMESPACE completed\r\n")
+    return nil
+  end
+
+  # SUBSCRIBE — RFC 3501 §6.3.6 (tagged OK only, no untagged responses)
+  def cmd_subscribe(tag, args)
+    if @state == "not_authenticated"
+      tcp_write(@fd, tag + " NO [NOTAUTHENTICATED] not authenticated\r\n")
+      return nil
+    end
+    if args.length == 0
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] SUBSCRIBE requires a mailbox\r\n")
+      return nil
+    end
+    i = 0
+    while i < args.length
+      name = args[i]
+      meta = @store.folder(@email, name)
+      if meta == nil
+        tcp_write(@fd, tag + " NO [NOSUCHFOLDER] no such mailbox: " + name + "\r\n")
+        return nil
+      end
+      @store.property["subscribed:" + @email + ":" + name] = true
+      i = i + 1
+    end
+    @store.persist()
+    tcp_write(@fd, tag + " OK SUBSCRIBE completed\r\n")
+    return nil
+  end
+
+  # UNSUBSCRIBE — RFC 3501 §6.3.7 (tagged OK only, no untagged responses)
+  def cmd_unsubscribe(tag, args)
+    if @state == "not_authenticated"
+      tcp_write(@fd, tag + " NO [NOTAUTHENTICATED] not authenticated\r\n")
+      return nil
+    end
+    if args.length == 0
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] UNSUBSCRIBE requires a mailbox\r\n")
+      return nil
+    end
+    i = 0
+    while i < args.length
+      name = args[i]
+      meta = @store.folder(@email, name)
+      if meta == nil
+        tcp_write(@fd, tag + " NO [NOSUCHFOLDER] no such mailbox: " + name + "\r\n")
+        return nil
+      end
+      @store.property["subscribed:" + @email + ":" + name] = false
+      i = i + 1
+    end
+    @store.persist()
+    tcp_write(@fd, tag + " OK UNSUBSCRIBE completed\r\n")
+    return nil
+  end
+
+  def cmd_store(tag, args, uid_mode)
+    folder = self.require_selected(tag)
+    if folder == nil
+      return nil
+    end
+    if @read_only == true
+      tcp_write(@fd, tag + " NO [READ-ONLY] cannot store in an EXAMINE'd mailbox\r\n")
+      return nil
+    end
+    if args.length < 2
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] STORE requires a set and a flag operation\r\n")
+      return nil
+    end
+    set_arg = args[0]
+    option = args[1]
+    # parse mode from the "(FLAGS" token; .SILENT may ride on this token
+    mode = "set"
+    if option.split("+FLAGS").length > 1
+      mode = "+"
+    elsif option.split("-FLAGS").length > 1
+      mode = "-"
+    end
+    silent = false
+    if option.split(".SILENT").length > 1
+      silent = true
+    end
+    set = self.parse_set(set_arg, self.set_max_for(self.sorted_ids(folder["folder_id"]), folder, uid_mode))
+    if set == nil
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid sequence set: " + set_arg + "\r\n")
+      return nil
+    end
+    # gather flags from tokens after args[1]; honors .SILENT
+    flags = []
+    i = 2
+    while i < args.length
+      t = args[i]
+      if t.split(".SILENT").length > 1
+        silent = true
+        prefix = t.split(".SILENT")[0]
+        if prefix.length == 0
+          i = i + 1
+          next
+        end
+        t = prefix
+      end
+      core = self.strip_paren_token(t)
+      if core == "\\Seen"
+        flags.push("\\Seen")
+      elsif core == "\\Answered"
+        flags.push("\\Answered")
+      elsif core == "\\Flagged"
+        flags.push("\\Flagged")
+      elsif core == "\\Deleted"
+        flags.push("\\Deleted")
+      elsif core == "\\Draft"
+        flags.push("\\Draft")
+      else
+        tcp_write(@fd, tag + " BAD [BADARGUMENTS] unknown flag: " + t + "\r\n")
+        return nil
+      end
+      i = i + 1
+    end
+    if flags.length == 0
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] STORE requires at least one flag\r\n")
+      return nil
+    end
+    folder_id = folder["folder_id"]
+    ids = self.sorted_ids(folder_id)
+    # collect targets
+    targets = []
+    if set[0] == -1
+      i = 0
+      while i < ids.length
+        targets.push(ids[i])
+        i = i + 1
+      end
+    elsif uid_mode == false
+      i = 0
+      while i < set.length
+        msn = set[i]
+        if msn < 1 || msn > ids.length
+          tcp_write(@fd, tag + " NO [BADPARSE] msn out of range: " + to_s(msn) + "\r\n")
+          return nil
+        end
+        targets.push(ids[msn - 1])
+        i = i + 1
+      end
+    else
+      # uid mode: set contains UIDs
+      i = 0
+      while i < set.length
+        uid = set[i]
+        j = 0
+        while j < ids.length
+          node = @store.graph_node(ids[j])
+          if node["uid"] == uid
+            targets.push(ids[j])
+            break
+          end
+          j = j + 1
+        end
+        i = i + 1
+      end
+    end
+    # apply flags to each target
+    i = 0
+    while i < targets.length
+      node_id = targets[i]
+      # msn = position of this node in the (sorted) folder order
+      msn = 1
+      j = 0
+      while j < ids.length
+        if ids[j] == node_id
+          msn = j + 1
+          break
+        end
+        j = j + 1
+      end
+      message = @store.graph_node(node_id)
+      new_seen = message["seen"] == true
+      new_answered = message["answered"] == true
+      new_flagged = message["flagged"] == true
+      new_deleted = message["deleted"] == true
+      new_draft = message["draft"] == true
+      new_recent = message["recent"] == true
+      j = 0
+      while j < flags.length
+        f = flags[j]
+        if mode == "set"
+          if f == "\\Seen"
+            new_seen = true
+          elsif f == "\\Answered"
+            new_answered = true
+          elsif f == "\\Flagged"
+            new_flagged = true
+          elsif f == "\\Deleted"
+            new_deleted = true
+          elsif f == "\\Draft"
+            new_draft = true
+          end
+        elsif mode == "+"
+          if f == "\\Seen"
+            new_seen = true
+          elsif f == "\\Answered"
+            new_answered = true
+          elsif f == "\\Flagged"
+            new_flagged = true
+          elsif f == "\\Deleted"
+            new_deleted = true
+          elsif f == "\\Draft"
+            new_draft = true
+          end
+        elsif mode == "-"
+          if f == "\\Seen"
+            new_seen = false
+          elsif f == "\\Answered"
+            new_answered = false
+          elsif f == "\\Flagged"
+            new_flagged = false
+          elsif f == "\\Deleted"
+            new_deleted = false
+          elsif f == "\\Draft"
+            new_draft = false
+          end
+        end
+        j = j + 1
+      end
+      # "set" mode: clear flags NOT in the list
+      if mode == "set"
+        have_seen = false
+        have_answered = false
+        have_flagged = false
+        have_deleted = false
+        have_draft = false
+        j = 0
+        while j < flags.length
+          f = flags[j]
+          if f == "\\Seen"
+            have_seen = true
+          elsif f == "\\Answered"
+            have_answered = true
+          elsif f == "\\Flagged"
+            have_flagged = true
+          elsif f == "\\Deleted"
+            have_deleted = true
+          elsif f == "\\Draft"
+            have_draft = true
+          end
+          j = j + 1
+        end
+        if have_seen == false
+          new_seen = false
+        end
+        if have_answered == false
+          new_answered = false
+        end
+        if have_flagged == false
+          new_flagged = false
+        end
+        if have_deleted == false
+          new_deleted = false
+        end
+        if have_draft == false
+          new_draft = false
+        end
+      end
+      @store.graph.set(node_id, "seen", new_seen)
+      @store.graph.set(node_id, "answered", new_answered)
+      @store.graph.set(node_id, "flagged", new_flagged)
+      @store.graph.set(node_id, "deleted", new_deleted)
+      @store.graph.set(node_id, "draft", new_draft)
+      new_msg = @store.graph_node(node_id)
+      if silent == false
+        tcp_write(@fd, @responder.fetch_response(msn, new_msg) + "\r\n")
+      end
+      i = i + 1
+    end
+    @store.persist()
+    tcp_write(@fd, tag + " OK stored\r\n")
+    return nil
+  end
+
+  # ---- date/time helpers (plan §N3: dates compared in unix seconds,
+  #      never as text; BEFORE/ON/SINCE use the internal date,
+  #      SENT* use the Date header, both day-granularity UTC) ----
+  def days_from_civil(y, m, d)
+    y2 = y
+    if m <= 2
+      y2 = y2 - 1
+    end
+    era = 0
+    if y2 >= 0
+      era = y2 / 400
+    else
+      era = (y2 - 399) / 400
+    end
+    yoe = y2 - era * 400
+    mp = (m + 9) % 12
+    doy = (153 * mp + 2) / 5 + d - 1
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    days = era * 146097 + doe - 719468
+    return days
+  end
+
+  def calendar_ts(y, m, d)
+    return self.days_from_civil(y, m, d) * 86400
+  end
+
+  def month_index(name)
+    if name == "Jan"
+      return 1
+    end
+    if name == "Feb"
+      return 2
+    end
+    if name == "Mar"
+      return 3
+    end
+    if name == "Apr"
+      return 4
+    end
+    if name == "May"
+      return 5
+    end
+    if name == "Jun"
+      return 6
+    end
+    if name == "Jul"
+      return 7
+    end
+    if name == "Aug"
+      return 8
+    end
+    if name == "Sep"
+      return 9
+    end
+    if name == "Oct"
+      return 10
+    end
+    if name == "Nov"
+      return 11
+    end
+    if name == "Dec"
+      return 12
+    end
+    return 0
+  end
+
+  # simple search argument: "DD-Mon-YYYY" -> unix ts at 00:00:00 UTC (day floor)
+  def parse_simple_date(s)
+    parts = s.split("-")
+    if parts.length != 3
+      return nil
+    end
+    day = parts[0].to_i
+    m = self.month_index(parts[1])
+    if m == 0
+      return nil
+    end
+    year = parts[2].to_i
+    if day < 1 || day > 31 || year < 1900 || year > 2100
+      return nil
+    end
+    return self.calendar_ts(year, m, day)
+  end
+
+  # RFC 5322 Date header -> unix ts of the *declared calendar date*
+  # (time and timezone disregarded, per RFC 3501 §6.4.4). Returns nil if
+  # the header does not carry a parseable day-month-year.
+  def parse_sent_date(s)
+    tokens = s.split(" ")
+    i = 0
+    while i < tokens.length
+      m = self.month_index(tokens[i])
+      if m > 0
+        year = nil
+        if i + 1 < tokens.length
+          yr = tokens[i + 1].to_i
+          if yr >= 1900 && yr <= 2100
+            year = yr
+          end
+        end
+        day = nil
+        if i >= 1
+          d = tokens[i - 1].to_i
+          if d >= 1 && d <= 31
+            day = d
+          end
+        end
+        if year != nil && day != nil
+          return self.calendar_ts(year, m, day)
+        end
+        return nil
+      end
+      i = i + 1
+    end
+    return nil
+  end
+
+  def day_of(ts)
+    if ts == nil
+      return nil
+    end
+    return ts / 86400 * 86400
+  end
+
+  def cmd_search(tag, args, uid_mode)
+    folder = self.require_selected(tag)
+    if folder == nil
+      return nil
+    end
+    folder_id = folder["folder_id"]
+    ids = self.sorted_ids(folder_id)
+    # optional leading set
+    keys = []
+    set = nil
+    start_idx = 0
+    if args.length >= 1
+      first = args[0]
+      # a sequence set starts with a digit or "*"; every simple key starts
+      # with a letter, so the disambiguation is 2-3 comparisons, not 30
+      first_char = nil
+      if first.length > 0
+        first_char = first[0]
+      end
+      if first_char == "*" || (first_char != nil && first_char.to_i >= 1 && first_char.to_i <= 9)
+        # looks like a set
+        set = self.parse_set(first, self.set_max_for(ids, folder, uid_mode))
+        if set == nil
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid set: " + first + "\r\n")
+          return nil
+        end
+        start_idx = 1
+      end
+    end
+    i = start_idx
+    while i < args.length
+      k = args[i]
+      if k == "ALL"
+        keys.push({"op" => "all"})
+        i = i + 1
+      elsif k == "SEEN"
+        keys.push({"op" => "seen"})
+        i = i + 1
+      elsif k == "UNSEEN"
+        keys.push({"op" => "unseen"})
+        i = i + 1
+      elsif k == "DELETED"
+        keys.push({"op" => "deleted"})
+        i = i + 1
+      elsif k == "ANSWERED"
+        keys.push({"op" => "answered"})
+        i = i + 1
+      elsif k == "FLAGGED"
+        keys.push({"op" => "flagged"})
+        i = i + 1
+      elsif k == "DRAFT"
+        keys.push({"op" => "draft"})
+        i = i + 1
+      elsif k == "RECENT" || k == "NEW"
+        keys.push({"op" => "recent"})
+        i = i + 1
+      elsif k == "SUBJECT"
+        if i + 1 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] SUBJECT requires a value\r\n")
+          return nil
+        end
+        keys.push({"op" => "subject", "value" => args[i + 1]})
+        i = i + 2
+      elsif k == "FROM"
+        if i + 1 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] FROM requires a value\r\n")
+          return nil
+        end
+        keys.push({"op" => "from", "value" => args[i + 1]})
+        i = i + 2
+      elsif k == "TO"
+        if i + 1 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] TO requires a value\r\n")
+          return nil
+        end
+        keys.push({"op" => "to", "value" => args[i + 1]})
+        i = i + 2
+      elsif k == "UID"
+        if i + 1 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] UID requires a value\r\n")
+          return nil
+        end
+        keys.push({"op" => "uid", "value" => args[i + 1].to_i})
+        i = i + 2
+      elsif k == "UNANSWERED"
+        keys.push({"op" => "unanswered"})
+        i = i + 1
+      elsif k == "UNFLAGGED"
+        keys.push({"op" => "unflagged"})
+        i = i + 1
+      elsif k == "UNDRAFTED"
+        keys.push({"op" => "undrafted"})
+        i = i + 1
+      elsif k == "UNDELETED"
+        keys.push({"op" => "undeleted"})
+        i = i + 1
+      elsif k == "OLD"
+        keys.push({"op" => "old"})
+        i = i + 1
+      elsif k == "LARGER" || k == "SMALLER"
+        if i + 1 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] " + k + " requires a size\r\n")
+          return nil
+        end
+        op = "larger"
+        if k == "SMALLER"
+          op = "smaller"
+        end
+        keys.push({"op" => op, "value" => args[i + 1].to_i})
+        i = i + 2
+      elsif k == "BEFORE" || k == "ON" || k == "SINCE" || k == "SENTBEFORE" || k == "SENTON" || k == "SENTSINCE"
+        if i + 1 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] " + k + " requires a date" + "\r\n")
+          return nil
+        end
+        value = self.parse_simple_date(args[i + 1])
+        if value == nil
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid date: " + args[i + 1] + "\r\n")
+          return nil
+        end
+        op = "before"
+        if k == "ON"
+          op = "on"
+        end
+        if k == "SINCE"
+          op = "since"
+        end
+        if k == "SENTBEFORE"
+          op = "sent_before"
+        end
+        if k == "SENTON"
+          op = "sent_on"
+        end
+        if k == "SENTSINCE"
+          op = "sent_since"
+        end
+        keys.push({"op" => op, "value" => value})
+        i = i + 2
+      elsif k == "NOT"
+        # NOT inverts a simple boolean key (RFC 3501 §6.4.4); compound keys
+        # (NOT <set>, NOT (<parens>), NOT on SUBJECT/FROM/TO/UID/LARGER..)
+        # are not implemented in this milestone — refused explicitly.
+        if i + 1 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] NOT requires a key\r\n")
+          return nil
+        end
+        next_k = args[i + 1]
+        if next_k == "SEEN"
+          keys.push({"op" => "unseen"})
+          i = i + 2
+        elsif next_k == "UNSEEN"
+          keys.push({"op" => "seen"})
+          i = i + 2
+        elsif next_k == "DELETED"
+          keys.push({"op" => "undeleted"})
+          i = i + 2
+        elsif next_k == "UNDELETED"
+          keys.push({"op" => "deleted"})
+          i = i + 2
+        elsif next_k == "ANSWERED"
+          keys.push({"op" => "unanswered"})
+          i = i + 2
+        elsif next_k == "UNANSWERED"
+          keys.push({"op" => "answered"})
+          i = i + 2
+        elsif next_k == "FLAGGED"
+          keys.push({"op" => "unflagged"})
+          i = i + 2
+        elsif next_k == "UNFLAGGED"
+          keys.push({"op" => "flagged"})
+          i = i + 2
+        elsif next_k == "DRAFT"
+          keys.push({"op" => "undrafted"})
+          i = i + 2
+        elsif next_k == "UNDRAFTED"
+          keys.push({"op" => "draft"})
+          i = i + 2
+        elsif next_k == "RECENT" || next_k == "NEW"
+          keys.push({"op" => "old"})
+          i = i + 2
+        elsif next_k == "OLD"
+          keys.push({"op" => "recent"})
+          i = i + 2
+        elsif next_k == "BEFORE" || next_k == "ON" || next_k == "SINCE" || next_k == "SENTBEFORE" || next_k == "SENTON" || next_k == "SENTSINCE"
+          if i + 2 >= args.length
+            tcp_write(@fd, tag + " BAD [BADARGUMENTS] NOT " + next_k + " requires a date\r\n")
+            return nil
+          end
+          value = self.parse_simple_date(args[i + 2])
+          if value == nil
+            tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid date: " + args[i + 2] + "\r\n")
+            return nil
+          end
+          op = "not_before"
+          if next_k == "ON"
+            op = "not_on"
+          end
+          if next_k == "SINCE"
+            op = "not_since"
+          end
+          if next_k == "SENTBEFORE"
+            op = "not_sent_before"
+          end
+          if next_k == "SENTON"
+            op = "not_sent_on"
+          end
+          if next_k == "SENTSINCE"
+            op = "not_sent_since"
+          end
+          keys.push({"op" => op, "value" => value})
+          i = i + 3
+        else
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] NOT not supported for this key: " + next_k + "\r\n")
+          return nil
+        end
+      else
+        tcp_write(@fd, tag + " BAD [BADARGUMENTS] unknown key: " + k + "\r\n")
+        return nil
+      end
+    end
+    # A bare sequence-set with no keys is valid per RFC 3501 §6.4.4
+    # (the set is the search-key). Bare SEARCH with no keys and no set
+    # is invalid and is refused.
+    if keys.length == 0 && set == nil
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] SEARCH requires at least one key\r\n")
+      return nil
+    end
+    # filter
+    results = []
+    i = 0
+    while i < ids.length
+      node_id = ids[i]
+      node = @store.graph_node(node_id)
+      m = {"node_id" => node_id, "uid" => node["uid"], "msn" => i + 1}
+      # set filter (positional)
+      if set != nil && set[0] != -1
+        want = false
+        if uid_mode == false
+          j = 0
+          while j < set.length
+            if set[j] == m["msn"]
+              want = true
+              break
+            end
+            j = j + 1
+          end
+        else
+          j = 0
+          while j < set.length
+            if set[j] == m["uid"]
+              want = true
+              break
+            end
+            j = j + 1
+          end
+        end
+        if want == false
+          i = i + 1
+          next
+        end
+      end
+      if self.message_matches(node, keys)
+        results.push(m)
+      end
+      i = i + 1
+    end
+    # emit
+    response = "* SEARCH"
+    if results.length == 0
+      tcp_write(@fd, response + "\r\n")
+      tcp_write(@fd, tag + " OK search\r\n")
+      return nil
+    end
+    j = 0
+    while j < results.length
+      if uid_mode == true
+        response = response + " " + to_s(results[j]["uid"])
+      else
+        response = response + " " + to_s(results[j]["msn"])
+      end
+      j = j + 1
+    end
+    tcp_write(@fd, response + "\r\n")
+    tcp_write(@fd, tag + " OK search\r\n")
+    return nil
+  end
+
+  def message_matches(node, keys)
+    i = 0
+    while i < keys.length
+      k = keys[i]
+      op = k["op"]
+      ok = false
+      if op == "all"
+        ok = true
+      elsif op == "seen"
+        ok = node["seen"] == true
+      elsif op == "unseen"
+        ok = node["seen"] != true
+      elsif op == "deleted"
+        ok = node["deleted"] == true
+      elsif op == "answered"
+        ok = node["answered"] == true
+      elsif op == "flagged"
+        ok = node["flagged"] == true
+      elsif op == "draft"
+        ok = node["draft"] == true
+      elsif op == "recent"
+        ok = node["recent"] == true
+      elsif op == "subject"
+        ok = node["subject"].split(k["value"]).length > 1
+      elsif op == "from"
+        ok = node["envelope_from_mailbox"].split(k["value"]).length > 1
+      elsif op == "to"
+        ok = node["envelope_to_mailbox"].split(k["value"]).length > 1
+      elsif op == "uid"
+        ok = node["uid"] == k["value"]
+      elsif op == "unanswered"
+        ok = node["answered"] != true
+      elsif op == "unflagged"
+        ok = node["flagged"] != true
+      elsif op == "undrafted"
+        ok = node["draft"] != true
+      elsif op == "undeleted"
+        ok = node["deleted"] != true
+      elsif op == "old"
+        ok = node["recent"] != true
+      elsif op == "larger"
+        ok = node["size"] > k["value"]
+      elsif op == "smaller"
+        ok = node["size"] < k["value"]
+      elsif op == "before" || op == "on" || op == "since" || op == "not_before" || op == "not_on" || op == "not_since"
+        # BEFORE/ON/SINCE compare the internal date (calendar, UTC, day
+        # granularity); NOT inverts; nil internal_ts (unparseable) -> no match
+        n_ts = self.day_of(node["internal_ts"])
+        if n_ts == nil
+          ok = false
+        else
+          if op == "before"
+            ok = n_ts < k["value"]
+          elsif op == "on"
+            ok = n_ts == k["value"]
+          elsif op == "since"
+            ok = n_ts >= k["value"]
+          elsif op == "not_before"
+            ok = n_ts >= k["value"]
+          elsif op == "not_on"
+            ok = n_ts != k["value"]
+          else
+            ok = n_ts < k["value"]
+          end
+        end
+      elsif op == "sent_before" || op == "sent_on" || op == "sent_since" || op == "not_sent_before" || op == "not_sent_on" || op == "not_sent_since"
+        # SENT* compare the Date header (declared calendar date)
+        d_ts = self.day_of(node["date_ts"])
+        if d_ts == nil
+          ok = false
+        else
+          if op == "sent_before"
+            ok = d_ts < k["value"]
+          elsif op == "sent_on"
+            ok = d_ts == k["value"]
+          elsif op == "sent_since"
+            ok = d_ts >= k["value"]
+          elsif op == "not_sent_before"
+            ok = d_ts >= k["value"]
+          elsif op == "not_sent_on"
+            ok = d_ts != k["value"]
+          else
+            ok = d_ts < k["value"]
+          end
+        end
+      else
+        ok = false
+      end
+      if ok == false
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  def cmd_expunge(tag, args, uid_mode)
+    folder = self.require_selected(tag)
+    if folder == nil
+      return nil
+    end
+    if @read_only == true
+      tcp_write(@fd, tag + " NO [READ-ONLY] cannot expunge in an EXAMINE'd mailbox\r\n")
+      return nil
+    end
+    folder_id = folder["folder_id"]
+    ids = self.sorted_ids(folder_id)
+    set = nil
+    if args.length >= 1
+      set = self.parse_set(args[0], self.set_max_for(ids, folder, uid_mode))
+      if set == nil
+        tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid set: " + args[0] + "\r\n")
+        return nil
+      end
+    end
+    dropped = 0
+    i = 0
+    while i < ids.length
+      node_id = ids[i]
+      node = @store.graph_node(node_id)
+      if node["deleted"] != true
+        i = i + 1
+        next
+      end
+      if set != nil && set[0] != -1
+        want = false
+        j = 0
+        while j < set.length
+          if uid_mode == false
+            if set[j] == i + 1
+              want = true
+              break
+            end
+          else
+            if set[j] == node["uid"]
+              want = true
+              break
+            end
+          end
+          j = j + 1
+        end
+        if want == false
+          i = i + 1
+          next
+        end
+      end
+      @store.graph.drop(node_id)
+      dropped = dropped + 1
+      tcp_write(@fd, "* " + to_s(i + 1) + " EXPUNGE\r\n")
+      i = i + 1
+    end
+    @store.persist()
+    @ids_cache = nil
+    @ids_cache_folder_id = -1
+    tcp_write(@fd, tag + " OK expunged\r\n")
+    return nil
+  end
+
+  def cmd_close(tag, args)
+    folder = self.require_selected(tag)
+    if folder == nil
+      return nil
+    end
+    if @read_only == true
+      tcp_write(@fd, tag + " NO [READ-ONLY] cannot close an EXAMINE'd mailbox\r\n")
+      return nil
+    end
+    # expunge all deleted messages (same rule as EXPUNGE, no set).
+    # PRD §7.3: CLOSE sends no untagged EXPUNGE line.
+    folder_id = folder["folder_id"]
+    ids = self.sorted_ids(folder_id)
+    i = 0
+    while i < ids.length
+      node_id = ids[i]
+      node = @store.graph_node(node_id)
+      if node["deleted"] == true
+        @store.graph.drop(node_id)
+      end
+      i = i + 1
+    end
+    @store.persist()
+    @ids_cache = nil
+    @ids_cache_folder_id = -1
+    @state = "authenticated"
+    @folder = nil
+    @folder_name = nil
+    @read_only = false
+    tcp_write(@fd, tag + " OK closed\r\n")
+    return nil
+  end
+
+  def cmd_check(tag, args)
+    folder = self.require_selected(tag)
+    if folder == nil
+      return nil
+    end
+    tcp_write(@fd, tag + " OK check\r\n")
+    return nil
+  end
+
+  def cmd_unselect(tag, args)
+    folder = self.require_selected(tag)
+    if folder == nil
+      return nil
+    end
+    @state = "authenticated"
+    @folder = nil
+    @folder_name = nil
+    @read_only = false
+    tcp_write(@fd, tag + " OK unselected\r\n")
+    return nil
+  end
+
+  def cmd_id(tag, args)
+    tcp_write(@fd, "* ID (\"name\" \"nimaps\" \"version\" \"0.3\" \"vendor\" \"nimaps-labs\")\r\n")
+    tcp_write(@fd, tag + " OK id\r\n")
+    return nil
+  end
+
+  def cmd_create(tag, args)
+    if @state != "authenticated" && @state != "selected"
+      tcp_write(@fd, tag + " NO [NOTAUTHENTICATED] not authenticated\r\n")
+      return nil
+    end
+    if @read_only == true
+      tcp_write(@fd, tag + " NO [READ-ONLY] cannot create in an EXAMINE'd mailbox\r\n")
+      return nil
+    end
+    if args.length == 0
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] CREATE requires a mailbox name\r\n")
+      return nil
+    end
+    name = args[0]
+    key = "folder:" + @email + ":" + name
+    if @store.property[key] != nil
+      tcp_write(@fd, tag + " NO [ALREADYEXISTS] folder exists: " + name + "\r\n")
+      return nil
+    end
+    folder = @store.ensure_folder(@email, name)
+    if folder == nil
+      tcp_write(@fd, tag + " NO [NOSUCHFOLDER] no mailbox for this user\r\n")
+      return nil
+    end
+    @store.persist()
+    tcp_write(@fd, tag + " OK created\r\n")
+    return nil
+  end
+
+  def cmd_delete(tag, args)
+    if @state != "authenticated" && @state != "selected"
+      tcp_write(@fd, tag + " NO [NOTAUTHENTICATED] not authenticated\r\n")
+      return nil
+    end
+    if @read_only == true
+      tcp_write(@fd, tag + " NO [READ-ONLY] cannot delete in an EXAMINE'd mailbox\r\n")
+      return nil
+    end
+    if args.length == 0
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] DELETE requires a mailbox name\r\n")
+      return nil
+    end
+    name = args[0]
+    meta = @store.folder(@email, name)
+    if meta == nil
+      tcp_write(@fd, tag + " NO [NOSUCHFOLDER] no such mailbox: " + name + "\r\n")
+      return nil
+    end
+    if name == "INBOX"
+      tcp_write(@fd, tag + " NO [INBOX] INBOX cannot be deleted\r\n")
+      return nil
+    end
+    ids = @store.message_ids_in(meta["folder_id"])
+    if ids.length > 0
+      tcp_write(@fd, tag + " NO [NOT EMPTY] mailbox not empty\r\n")
+      return nil
+    end
+    @store.graph.drop(meta["folder_id"])
+    @store.property["folder:" + @email + ":" + name] = nil
+    @store.persist()
+    # deselect if we were on the deleted folder
+    if @folder != nil && @folder["folder_id"] == meta["folder_id"]
+      @state = "authenticated"
+      @folder = nil
+      @folder_name = nil
+      @read_only = false
+    end
+    tcp_write(@fd, tag + " OK deleted\r\n")
+    return nil
+  end
+
+  def cmd_rename(tag, args)
+    if @state != "authenticated" && @state != "selected"
+      tcp_write(@fd, tag + " NO [NOTAUTHENTICATED] not authenticated\r\n")
+      return nil
+    end
+    if @read_only == true
+      tcp_write(@fd, tag + " NO [READ-ONLY] cannot rename in an EXAMINE'd mailbox\r\n")
+      return nil
+    end
+    if args.length < 2
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] RENAME requires old and new names\r\n")
+      return nil
+    end
+    old_name = args[0]
+    new_name = args[1]
+    meta = @store.folder(@email, old_name)
+    if meta == nil
+      tcp_write(@fd, tag + " NO [NOSUCHFOLDER] no such mailbox: " + old_name + "\r\n")
+      return nil
+    end
+    if @store.folder(@email, new_name) != nil
+      tcp_write(@fd, tag + " NO [ALREADYEXISTS] folder exists: " + new_name + "\r\n")
+      return nil
+    end
+    @store.graph.set(meta["folder_id"], "name", new_name)
+    new_meta = {"folder_id" => meta["folder_id"], "mailbox" => meta["mailbox"],
+                "name" => new_name, "uidvalidity" => meta["uidvalidity"],
+                "uidnext" => meta["uidnext"], "active" => true}
+    @store.property["folder:" + @email + ":" + new_name] = new_meta
+    @store.property["folder:" + @email + ":" + old_name] = nil
+    @store.persist()
+    # refresh @folder if needed
+    if @folder != nil && @folder["name"] == old_name
+      @folder = new_meta
+      @folder_name = new_name
+    end
+    tcp_write(@fd, tag + " OK renamed\r\n")
+    return nil
+  end
+
+  def cmd_copy(tag, args, uid_mode)
+    folder = self.require_selected(tag)
+    if folder == nil
+      return nil
+    end
+    if @read_only == true
+      tcp_write(@fd, tag + " NO [READ-ONLY] cannot copy from an EXAMINE'd mailbox\r\n")
+      return nil
+    end
+    if args.length < 2
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] COPY requires a set and a destination\r\n")
+      return nil
+    end
+    set_arg = args[0]
+    dest_name = args[1]
+    folder_id = folder["folder_id"]
+    ids = self.sorted_ids(folder_id)
+    set = self.parse_set(set_arg, self.set_max_for(ids, folder, uid_mode))
+    if set == nil
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid sequence set: " + set_arg + "\r\n")
+      return nil
+    end
+    dest = @store.folder(@email, dest_name)
+    if dest == nil
+      tcp_write(@fd, tag + " NO [NOSUCHFOLDER] no such mailbox: " + dest_name + "\r\n")
+      return nil
+    end
+    if set[0] == -1
+      targets = []
+      j = 0
+      while j < ids.length
+        targets.push(ids[j])
+        j = j + 1
+      end
+    elsif uid_mode == false
+      targets = []
+      i = 0
+      while i < set.length
+        msn = set[i]
+        if msn < 1 || msn > ids.length
+          tcp_write(@fd, tag + " NO [BADPARSE] msn out of range: " + to_s(msn) + "\r\n")
+          return nil
+        end
+        targets.push(ids[msn - 1])
+        i = i + 1
+      end
+    else
+      targets = []
+      i = 0
+      while i < set.length
+        uid = set[i]
+        j = 0
+        while j < ids.length
+          node = @store.graph_node(ids[j])
+          if node["uid"] == uid
+            targets.push(ids[j])
+            break
+          end
+          j = j + 1
+        end
+        i = i + 1
+      end
+    end
+    if targets.length == 0
+      tcp_write(@fd, tag + " OK copied\r\n")
+      return nil
+    end
+    dest_folder_id = dest["folder_id"]
+    dest_uidnext = dest["uidnext"]
+    mailbox = dest["mailbox"]
+    i = 0
+    while i < targets.length
+      node_id = targets[i]
+      src = @store.graph_node(node_id)
+      new_uid = dest_uidnext
+      # new message node in the dest folder
+      new_props = {"folder_id" => dest_folder_id,
+                   "uid" => new_uid,
+                   "seen" => false,
+                   "answered" => false,
+                   "flagged" => false,
+                   "deleted" => false,
+                   "draft" => false,
+                   "recent" => false,
+                   "message_id" => src["message_id"],
+                   "subject" => src["subject"],
+                   "internal_date" => src["internal_date"],
+                   "size" => src["size"],
+                   "envelope_date" => src["envelope_date"],
+                   "envelope_subject" => src["envelope_subject"],
+                   "envelope_from_name" => src["envelope_from_name"],
+                   "envelope_from_adl" => src["envelope_from_adl"],
+                   "envelope_from_mailbox" => src["envelope_from_mailbox"],
+                   "envelope_from_host" => src["envelope_from_host"],
+                   "envelope_sender_name" => src["envelope_sender_name"],
+                   "envelope_sender_adl" => src["envelope_sender_adl"],
+                   "envelope_sender_mailbox" => src["envelope_sender_mailbox"],
+                   "envelope_sender_host" => src["envelope_sender_host"],
+                   "envelope_reply_to_name" => src["envelope_reply_to_name"],
+                   "envelope_reply_to_adl" => src["envelope_reply_to_adl"],
+                   "envelope_reply_to_mailbox" => src["envelope_reply_to_mailbox"],
+                   "envelope_reply_to_host" => src["envelope_reply_to_host"],
+                   "envelope_to_name" => src["envelope_to_name"],
+                   "envelope_to_adl" => src["envelope_to_adl"],
+                   "envelope_to_mailbox" => src["envelope_to_mailbox"],
+                   "envelope_to_host" => src["envelope_to_host"],
+                   "keywords" => "[]"}
+      new_id = @store.graph.add_node("Message", new_props)
+      @store.graph.add_edge(dest_folder_id, new_id, "message", 1.0)
+      dest_uidnext = dest_uidnext + 1
+      i = i + 1
+    end
+    # persist the updated uidnext for the dest folder
+    dest["uidnext"] = dest_uidnext
+    @store.property["folder:" + @email + ":" + dest_name] = dest
+    @store.persist()
+    tcp_write(@fd, tag + " OK copied\r\n")
+    return nil
+  end
+
+  # re-read the graph from disk so IDLE sees cross-actor commits
+  def fresh_exists_count(folder_id)
+    g = Graph.open(@graph_path)
+    msgs = g.find("Message")
+    count = 0
+    i = 0
+    while i < msgs.length
+      m = g.node(msgs[i])
+      if m["folder_id"] == folder_id
+        count = count + 1
+      end
+      i = i + 1
+    end
+    return count
+  end
+
+  def fresh_recent_count(folder_id)
+    g = Graph.open(@graph_path)
+    msgs = g.find("Message")
+    count = 0
+    i = 0
+    while i < msgs.length
+      m = g.node(msgs[i])
+      if m["folder_id"] == folder_id && m["deleted"] != true && m["recent"] == true
+        count = count + 1
+      end
+      i = i + 1
+    end
+    return count
+  end
+
+  def cmd_idle(tag, args)
+    if @state != "selected"
+      tcp_write(@fd, tag + " NO [UNSUPPORTED] not selected\r\n")
+      return nil
+    end
+    tcp_write(@fd, "+ idling\r\n")
+    folder_id = @folder["folder_id"]
+    done = false
+    idle_count = 0
+    stale_checked = false
+    start_ms = clock_ms()
+    last_exists = self.fresh_exists_count(folder_id)
+    last_recent = self.fresh_recent_count(folder_id)
+    while !done
+      idle_count = idle_count + 1
+      # 29-minute server re-poll (PRD §7.8): tagged OK at that cadence so the
+      # client can re-issue IDLE ahead of the §5.4 autologout.
+      elapsed_ms = clock_ms() - start_ms
+      if elapsed_ms >= 1740000
+        tcp_write(@fd, tag + " OK idle\r\n")
+        return nil
+      end
+      if idle_count % 4 == 0
+        stale_checked = true
+      end
+      # check for unsolicited changes — re-open the graph each cycle so this
+      # actor sees messages committed by OTHER actors (SMTP/fetcher)
+      if stale_checked == true
+        stale_checked = false
+        exists = self.fresh_exists_count(folder_id)
+        recent = self.fresh_recent_count(folder_id)
+        if exists != last_exists
+          tcp_write(@fd, "* " + to_s(exists) + " EXISTS\r\n")
+        end
+        if recent != last_recent
+          tcp_write(@fd, "* " + to_s(recent) + " RECENT\r\n")
+        end
+        last_exists = exists
+        last_recent = recent
+      end
+      # check for client bytes (DONE)
+      pret = tcp_poll(@fd, 250)
+      if pret == true
+        chunk = tcp_read(@fd, 4096)
+        @buffer = @buffer + chunk
+        line = self.read_line()
+        # loop: if the line is not DONE, log it and continue
+        # (the run loop handles real commands; DONE terminates IDLE)
+        if line == nil
+          done = true
+          break
+        end
+        parts = line.split(" ")
+        verb = ""
+        if parts.length >= 2
+          verb = parts[1]
+        end
+        if verb == "DONE"
+          done = true
+          tcp_write(@fd, tag + " OK idle\r\n")
+          break
+        end
+        if line.length > 0
+          # a non-DONE command during IDLE: stash it in the buffer for the
+          # run loop to consume after IDLE returns
+          # (read_line consumed it — put it back)
+          @buffer = line + "\n" + @buffer
+        end
+      end
+    end
+    return nil
+  end
+end

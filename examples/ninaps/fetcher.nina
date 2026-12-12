@@ -1,0 +1,214 @@
+# fetcher.nina — N1: upstream IMAP sync actor
+# One one-shot pass per spawn: LOGIN → UIDVALIDITY check → delta UID FETCH → commit.
+# Driven by the `sync` CLI subcommand and, optionally, the serve loop.
+#
+# Protocol is the test-only fake-upstream wire format (see imap_client.nina).
+# Events: N3 adds the IDLE bus; here the folder meta is committed per pass.
+
+class Fetcher
+  def handle
+    msg = actor_receive()
+    @email = msg[0]
+    @graph_path = msg[1]
+    @property_path = msg[2]
+    @host = msg[3]
+    @port = msg[4]
+    @buffer = ""
+    @store = Store.new(@graph_path, @property_path)
+    @client = ImapClient.new()
+    self.sync_once()
+    return nil
+  end
+
+  def sync_once
+    mailbox = @store.mailbox_for(@email)
+    if mailbox == nil
+      puts("sync: unknown mailbox " + @email)
+      return nil
+    end
+    password = mailbox["password"]
+    meta = @store.folder(@email, "INBOX")
+    if meta == nil
+      meta = @store.ensure_inbox(@email)
+    end
+
+    fd = tcp_connect(@host, @port)
+    tcp_read(fd, 4096)
+
+    tcp_write(fd, "A1 LOGIN \"" + @email + "\" \"" + password + "\"\r\n")
+    line = self.read_reply_line(fd)
+    uidvalidity = @client.uidvalidity_of(line)
+    if uidvalidity == nil
+      puts("sync: login failed or unexpected reply: " + line)
+      tcp_close(fd)
+      return nil
+    end
+
+    if meta["uidvalidity"] != uidvalidity
+      puts("sync: UIDVALIDITY changed (" + to_s(meta["uidvalidity"]) + " -> " + to_s(uidvalidity) + "), resetting INBOX")
+      meta = self.reset_folder(meta, uidvalidity)
+    end
+
+    from_fetch = meta["uidnext"]
+    # UID FETCH <from>:* — delta from uidnext
+    tcp_write(fd, "A2 UID FETCH " + to_s(from_fetch) + ":*\r\n")
+    fetched = self.read_and_store(fd, meta, from_fetch)
+    tcp_close(fd)
+    @store.property["folder:" + @email + ":INBOX"] = meta
+    @store.persist()
+    puts("sync: " + to_s(fetched) + " messages fetched, uidnext=" + to_s(meta["uidnext"]))
+    return nil
+  end
+
+  def read_reply_line(fd)
+    while true
+      if @buffer.length > 0
+        parts = @buffer.split("\n")
+        if parts.length >= 2
+          line = parts[0]
+          rest = ""
+          j = 1
+          while j < parts.length
+            if j > 1
+              rest = rest + "\n"
+            end
+            rest = rest + parts[j]
+            j = j + 1
+          end
+          @buffer = rest
+          parts2 = line.split("\r")
+          if parts2.length >= 2 && parts2[parts2.length - 1].length == 0
+            return parts2[0]
+          end
+          return line
+        end
+      end
+      chunk = tcp_read(fd, 4096)
+      if chunk.length == 0
+        return nil
+      end
+      @buffer = @buffer + chunk
+    end
+  end
+
+  # returns total number of messages added
+  def read_and_store(fd, meta, from_fetch)
+    count = 0
+    uidnext = meta["uidnext"]
+    while true
+      line = self.read_reply_line(fd)
+      if line == nil
+        return count
+      end
+      if line.length == 0
+        next
+      end
+      tokens = @client.tokenize(line)
+      if tokens.length >= 1 && tokens[0] == "A2"
+        # tagged OK done — we stop reading
+        meta["uidnext"] = uidnext
+        return count
+      end
+      m = @client.parse_fetch_line(line)
+      if m == nil
+        puts("sync: unparsable reply: " + line)
+        meta["uidnext"] = uidnext
+        return count
+      end
+      if m["uid"] >= from_fetch
+        env = @client.parse_envelope(m["envelope"])
+        props = self.props_for(m, env, meta["folder_id"])
+        node = @store.graph.add_node("Message", props)
+        @store.graph.add_edge(meta["folder_id"], node, "message", 1.0)
+        count = count + 1
+        if m["uid"] >= uidnext
+          uidnext = m["uid"] + 1
+        end
+      end
+    end
+  end
+
+  def reset_folder(meta, uidvalidity)
+    folder_id = meta["folder_id"]
+    ids = @store.message_ids_in(folder_id)
+    i = 0
+    while i < ids.length
+      @store.graph.drop(ids[i])
+      i = i + 1
+    end
+    meta2 = {"folder_id" => folder_id, "mailbox" => meta["mailbox"], "name" => meta["name"],
+             "uidvalidity" => uidvalidity, "uidnext" => 1, "active" => meta["active"]}
+    @store.property["folder:" + @email + ":INBOX"] = meta2
+    return meta2
+  end
+
+  def props_for(m, env, folder_id)
+    subject = ""
+    if env != nil
+      subject = env["envelope_subject"]
+    end
+    if subject.length == 0
+      subject = "(no subject)"
+    end
+    props = {"folder_id" => folder_id,
+             "uid" => m["uid"],
+             "seen" => m["seen"],
+             "answered" => m["answered"],
+             "flagged" => m["flagged"],
+             "deleted" => m["deleted"],
+             "draft" => m["draft"],
+             "recent" => false,
+             "message_id" => "",
+             "subject" => subject,
+             "internal_date" => m["internal_date"],
+             "size" => m["size"],
+             "envelope_date" => "",
+             "envelope_subject" => subject,
+             "envelope_from_name" => "",
+             "envelope_from_adl" => nil,
+             "envelope_from_mailbox" => "",
+             "envelope_from_host" => "",
+             "envelope_sender_name" => "",
+             "envelope_sender_adl" => nil,
+             "envelope_sender_mailbox" => "",
+             "envelope_sender_host" => "",
+             "envelope_reply_to_name" => nil,
+             "envelope_reply_to_adl" => nil,
+             "envelope_reply_to_mailbox" => nil,
+             "envelope_reply_to_host" => nil,
+             "envelope_to_name" => "",
+             "envelope_to_adl" => nil,
+             "envelope_to_mailbox" => "",
+             "envelope_to_host" => "",
+             "envelope_cc_name" => nil,
+             "envelope_cc_adl" => nil,
+             "envelope_cc_mailbox" => nil,
+             "envelope_cc_host" => nil,
+             "envelope_bcc_name" => nil,
+             "envelope_bcc_adl" => nil,
+             "envelope_bcc_mailbox" => nil,
+             "envelope_bcc_host" => nil,
+             "envelope_in_reply_to" => nil,
+             "envelope_message_id" => nil,
+             "keywords" => "[]"}
+    if env != nil
+      props["envelope_date"] = env["envelope_date"]
+      props["envelope_from_name"] = env["envelope_from_name"]
+      props["envelope_from_mailbox"] = env["envelope_from_mailbox"]
+      props["envelope_from_host"] = env["envelope_from_host"]
+      props["envelope_sender_name"] = env["envelope_sender_name"]
+      props["envelope_sender_mailbox"] = env["envelope_sender_mailbox"]
+      props["envelope_sender_host"] = env["envelope_sender_host"]
+      props["envelope_to_name"] = env["envelope_to_name"]
+      props["envelope_to_mailbox"] = env["envelope_to_mailbox"]
+      props["envelope_to_host"] = env["envelope_to_host"]
+      props["envelope_cc_name"] = env["envelope_cc_name"]
+      props["envelope_cc_mailbox"] = env["envelope_cc_mailbox"]
+      props["envelope_cc_host"] = env["envelope_cc_host"]
+      props["envelope_bcc_name"] = env["envelope_bcc_name"]
+      props["envelope_bcc_mailbox"] = env["envelope_bcc_mailbox"]
+      props["envelope_bcc_host"] = env["envelope_bcc_host"]
+    end
+    return props
+  end
+end

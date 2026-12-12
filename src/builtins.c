@@ -6,6 +6,7 @@
 #include "eval.h" /* CP-74 : sp_eval_require + contexte prog */
 #include "graph.h"
 #include "property.h"
+#include "vector.h"
 #include "hash.h"
 #include "masgpack.h"
 
@@ -38,6 +39,12 @@
 #include "object.h"
 #include "scheduler.h"
 
+/* CP-76 : crypto vendored (DISCOVERY.md §44, plans/CRYPTO_CODING_PLAN.md) */
+#include "crypto/aes256gcm.h"
+#include "crypto/pbkdf2.h"
+#include "crypto/rand.h"
+#include "crypto/sha256.h"
+
 /* ---------------------------------------------------------------- */
 /* Contexte passé aux fonctions natives                              */
 /* ---------------------------------------------------------------- */
@@ -64,7 +71,8 @@ typedef enum {
     SP_RECV_ARRAY,
     SP_RECV_HASH,    /* CP-49 */
     SP_RECV_GRAPH,   /* CP-62 */
-    SP_RECV_PROPERTY /* CP-64 */
+    SP_RECV_PROPERTY, /* CP-64 */
+    SP_RECV_VECTOR   /* CP-78 */
 } SpRecvKind;
 
 typedef bool (*SpBuiltinFn)(SpBuiltinCtx *x);
@@ -288,6 +296,34 @@ static bool fn_html_escape(SpBuiltinCtx *x)
     return true;
 }
 
+/* CP-76 : String#[](i) -> String d'un caractère (nil hors bornes). */
+static bool fn_str_index(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    int64_t i = 0;
+
+    if (!sp_value_as_string(x->recv, &s) || s == NULL ||
+        !sp_value_as_int(x->args[0], &i)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "String#[] attend un entier");
+        return false;
+    }
+    if (i < 0 || (size_t)i >= s->len) {
+        *x->out = sp_value_nil();
+        return true;
+    }
+    {
+        SpString *out = NULL;
+        if (!sp_string_from_bytes(x->arena, s->bytes + i, 1, &out)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (String#[])");
+            return false;
+        }
+        *x->out = sp_value_string(out);
+    }
+    return true;
+}
+
 /* CP-75 : String#to_i -> Integer (strtol, 0 si non numérique). */
 static bool fn_str_to_i(SpBuiltinCtx *x)
 {
@@ -472,6 +508,253 @@ static bool fn_array_pop(SpBuiltinCtx *x)
         return true;
     }
     *x->out = v;
+    return true;
+}
+
+/* CP-78 — Vector (DISCOVERY.md §46 Option A) : buffer contigu de
+ * double dans l'arène. `Vector.new(n)` est un builtin sans récepteur
+ * (pseudo-classe sentinelle -5, comme Graph/Property). */
+static bool fn_vector_new(SpBuiltinCtx *x)
+{
+    int64_t n = 0;
+    SpVector *v;
+
+    if (x->argc != 1 || !sp_value_as_int(x->args[0], &n) || n < 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Vector.new attend un entier positif");
+        return false;
+    }
+    if ((uint64_t)n > (uint64_t)SP_MAX_VECTOR_LEN) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "Vector trop grand (max %zu)", SP_MAX_VECTOR_LEN);
+        return false;
+    }
+    v = sp_vector_new(x->arena, (size_t)n);
+    if (v == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (Vector.new)");
+        return false;
+    }
+    *x->out = sp_value_vector(v);
+    return true;
+}
+
+/* Helper : récepteur Vector + arité exacte. */
+static bool vec_recv(SpBuiltinCtx *x, SpVector **out, size_t want_arity)
+{
+    if (!sp_value_as_vector(x->recv, out) || *out == NULL ||
+        x->argc != want_arity) {
+        return false;
+    }
+    return true;
+}
+
+static bool fn_vector_size(SpBuiltinCtx *x)
+{
+    SpVector *v = NULL;
+
+    if (!vec_recv(x, &v, 0)) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "recepteur Vector attendu");
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)v->len);
+    return true;
+}
+
+/* add/sub : opération binaire élément par élément, retourne self.
+ * Contrat : tailles égales. */
+static bool vector_addsub(SpBuiltinCtx *x, bool is_add)
+{
+    SpVector *a = NULL, *b = NULL;
+    size_t i;
+
+    if (!vec_recv(x, &a, 1) || !sp_value_as_vector(x->args[0], &b) ||
+        b == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Vector#%s attend un Vector", is_add ? "add" : "sub");
+        return false;
+    }
+    if (a->len != b->len) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "Vector#%s : tailles differentes (%zu vs %zu)",
+                    is_add ? "add" : "sub", a->len, b->len);
+        return false;
+    }
+    for (i = 0; i < a->len; i++) {
+        a->data[i] = is_add ? a->data[i] + b->data[i]
+                            : a->data[i] - b->data[i];
+    }
+    *x->out = x->recv;
+    return true;
+}
+
+static bool fn_vector_add(SpBuiltinCtx *x)
+{
+    return vector_addsub(x, true);
+}
+
+static bool fn_vector_sub(SpBuiltinCtx *x)
+{
+    return vector_addsub(x, false);
+}
+
+static bool fn_vector_scale(SpBuiltinCtx *x)
+{
+    SpVector *a = NULL;
+    double k = 0.0;
+    size_t i;
+
+    if (!vec_recv(x, &a, 1)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Vector#scale attend un nombre");
+        return false;
+    }
+    if (x->args[0].tag == SP_VAL_FLOAT) {
+        k = x->args[0].as.floating;
+    } else if (x->args[0].tag == SP_VAL_INT) {
+        k = (double)x->args[0].as.integer;
+    } else if (x->args[0].tag == SP_VAL_DECIMAL) { /* CP-48 */
+        k = (double)x->args[0].as.decimal / (double)SP_DEC_SCALE;
+    } else {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Vector#scale attend un Float, Decimal ou Integer");
+        return false;
+    }
+    for (i = 0; i < a->len; i++) {
+        a->data[i] *= k;
+    }
+    *x->out = x->recv;
+    return true;
+}
+
+static bool fn_vector_dot(SpBuiltinCtx *x)
+{
+    SpVector *a = NULL, *b = NULL;
+    double acc = 0.0;
+    size_t i;
+
+    if (!vec_recv(x, &a, 1) || !sp_value_as_vector(x->args[0], &b) ||
+        b == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Vector#dot attend un Vector");
+        return false;
+    }
+    if (a->len != b->len) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "Vector#dot : tailles differentes (%zu vs %zu)",
+                    a->len, b->len);
+        return false;
+    }
+    for (i = 0; i < a->len; i++) {
+        acc += a->data[i] * b->data[i];
+    }
+    *x->out = sp_value_float(acc);
+    return true;
+}
+
+static bool fn_vector_sum(SpBuiltinCtx *x)
+{
+    SpVector *a = NULL;
+    double acc = 0.0;
+    size_t i;
+
+    if (!vec_recv(x, &a, 0)) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "recepteur Vector attendu");
+        return false;
+    }
+    for (i = 0; i < a->len; i++) {
+        acc += a->data[i];
+    }
+    *x->out = sp_value_float(acc);
+    return true;
+}
+
+static bool fn_vector_map_square(SpBuiltinCtx *x)
+{
+    SpVector *a = NULL;
+    size_t i;
+
+    if (!vec_recv(x, &a, 0)) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "recepteur Vector attendu");
+        return false;
+    }
+    for (i = 0; i < a->len; i++) {
+        a->data[i] = a->data[i] * a->data[i];
+    }
+    *x->out = x->recv;
+    return true;
+}
+
+static bool fn_vector_fill(SpBuiltinCtx *x)
+{
+    SpVector *a = NULL;
+    double k = 0.0;
+    size_t i;
+
+    if (!vec_recv(x, &a, 1)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Vector#fill attend un nombre");
+        return false;
+    }
+    if (x->args[0].tag == SP_VAL_FLOAT) {
+        k = x->args[0].as.floating;
+    } else if (x->args[0].tag == SP_VAL_INT) {
+        k = (double)x->args[0].as.integer;
+    } else if (x->args[0].tag == SP_VAL_DECIMAL) { /* CP-48 */
+        k = (double)x->args[0].as.decimal / (double)SP_DEC_SCALE;
+    } else {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Vector#fill attend un Float, Decimal ou Integer");
+        return false;
+    }
+    for (i = 0; i < a->len; i++) {
+        a->data[i] = k;
+    }
+    *x->out = x->recv;
+    return true;
+}
+
+/* CP-78 : Vector#swap_with(other) — échange O(1) des buffers (DP 2 tampons). */
+static bool fn_vector_swap_with(SpBuiltinCtx *x)
+{
+    SpVector *a = NULL, *b = NULL;
+    size_t tlen;
+    double *tdata;
+
+    if (!vec_recv(x, &a, 1) || !sp_value_as_vector(x->args[0], &b) ||
+        b == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Vector#swap_with attend un Vector");
+        return false;
+    }
+    tlen = a->len; tdata = a->data;
+    a->len = b->len; a->data = b->data;
+    b->len = tlen; b->data = tdata;
+    *x->out = x->recv;
+    return true;
+}
+
+/* CP-77 : Array#swap_with(other) — échange les buffers internes O(1).
+ * Contrat : argument Array (tailles quelconques). Retourne self. */
+static bool fn_array_swap_with(SpBuiltinCtx *x)
+{
+    SpArray *a = NULL, *b = NULL;
+    size_t tlen, tcap;
+    SpValue *titems;
+
+    if (!sp_value_as_array(x->recv, &a) || x->argc != 1 ||
+        !sp_value_as_array(x->args[0], &b)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Array#swap_with attend un Array");
+        return false;
+    }
+    tlen = a->len; tcap = a->capacity; titems = a->items;
+    a->len = b->len; a->capacity = b->capacity; a->items = b->items;
+    b->len = tlen; b->capacity = tcap; b->items = titems;
+    *x->out = x->recv;
     return true;
 }
 
@@ -2573,6 +2856,17 @@ static bool fn_to_s(SpBuiltinCtx *x)
     case SP_VAL_STRING:
         *x->out = x->args[0];
         return true;
+    case SP_VAL_VECTOR: { /* CP-78 */
+        int n = snprintf(buf, sizeof(buf), "#<Vector len=%zu>",
+                         x->args[0].as.vector->len);
+
+        if (n < 0 || (size_t)n >= sizeof(buf) ||
+            !sp_string_from_bytes(x->arena, buf, (size_t)n, &s)) {
+            goto oom;
+        }
+        *x->out = sp_value_string(s);
+        return true;
+    }
     default:
         sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
                     "to_s non supporté pour ce type (MVP)");
@@ -3571,6 +3865,388 @@ static bool fn_read_line(SpBuiltinCtx *x)
     return true;
 }
 
+/* ---------------------------------------------------------------- */
+/* CP-76 : builtins crypto vendored (DISCOVERY.md §44)               */
+/* ---------------------------------------------------------------- */
+
+static const char HEXD[] = "0123456789abcdef";
+
+static bool hex_encode(SpArena *a, const uint8_t *in, size_t n, SpString **out)
+{
+    char *buf = sp_arena_alloc(a, n * 2 + 1);
+    size_t i;
+
+    if (buf == NULL) {
+        return false;
+    }
+    for (i = 0; i < n; i++) {
+        buf[i * 2] = HEXD[in[i] >> 4];
+        buf[i * 2 + 1] = HEXD[in[i] & 0x0fu];
+    }
+    return sp_string_from_bytes(a, buf, n * 2, out);
+}
+
+static int hex_val(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* décode n*2 caractères hex -> n octets ; retour 0 = OK */
+static int hex_decode(const char *in, size_t in_len, uint8_t *out, size_t n)
+{
+    size_t i;
+
+    if (in_len != n * 2) {
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        int hi = hex_val(in[i * 2]);
+        int lo = hex_val(in[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            return -1;
+        }
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+static bool arg_string(SpBuiltinCtx *x, size_t i, SpString **out)
+{
+    return sp_value_as_string(x->args[i], out);
+}
+
+/* sha256_hex(s) -> String 64 hex */
+static bool fn_sha256_hex(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    uint8_t d[32];
+
+    if (!arg_string(x, 0, &s)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "sha256_hex attend une String");
+        return false;
+    }
+    sp_sha256((const uint8_t *)s->bytes, s->len, d);
+    if (!hex_encode(x->arena, d, 32, &s)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (sha256_hex)");
+        return false;
+    }
+    *x->out = sp_value_string(s);
+    return true;
+}
+
+/* pbkdf2_sha256_hex(pwd, salt, iterations, dklen) -> String hex */
+static bool fn_pbkdf2_sha256_hex(SpBuiltinCtx *x)
+{
+    SpString *pwd = NULL, *salt = NULL;
+    int64_t iter, dklen;
+    uint8_t *dk = NULL;
+
+    if (!arg_string(x, 0, &pwd) || !arg_string(x, 1, &salt) ||
+        !sp_value_as_int(x->args[2], &iter) ||
+        !sp_value_as_int(x->args[3], &dklen)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "pbkdf2_sha256_hex attend (String, String, int, int)");
+        return false;
+    }
+    if (iter < 1 || iter > 10000000 || dklen < 1 || dklen > 64) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "pbkdf2_sha256_hex: 1 <= iterations <= 10000000, 1 <= dklen <= 64");
+        return false;
+    }
+    dk = sp_arena_alloc(x->arena, (size_t)dklen);
+    if (dk == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (pbkdf2)");
+        return false;
+    }
+    sp_pbkdf2_hmac_sha256((const uint8_t *)pwd->bytes, pwd->len,
+                         (const uint8_t *)salt->bytes, salt->len,
+                         (uint32_t)iter, dk, (size_t)dklen);
+    {
+        SpString *hex = NULL;
+        if (!hex_encode(x->arena, dk, (size_t)dklen, &hex)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (pbkdf2 hex)");
+            return false;
+        }
+        *x->out = sp_value_string(hex);
+    }
+    return true;
+}
+
+#define SP_PBKDF2_ITER_DEFAULT 600000
+#define SP_PBKDF2_SALT_LEN 16
+#define SP_PBKDF2_DK_LEN 32
+
+/* hash_password(pwd) -> "pbkdf2$<iter>$<salt_hex>$<dk_hex>" */
+static bool fn_hash_password(SpBuiltinCtx *x)
+{
+    SpString *pwd = NULL, *out = NULL;
+    uint8_t salt[SP_PBKDF2_SALT_LEN];
+    uint8_t dk[SP_PBKDF2_DK_LEN];
+    SpString *salt_hex = NULL, *dk_hex = NULL;
+    char hdr[32];
+    int hdr_len;
+
+    if (!arg_string(x, 0, &pwd)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "hash_password attend une String");
+        return false;
+    }
+    if (sp_csprng_bytes(salt, sizeof(salt)) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "CSPRNG indisponible (hash_password)");
+        return false;
+    }
+    sp_pbkdf2_hmac_sha256((const uint8_t *)pwd->bytes, pwd->len,
+                         salt, sizeof(salt), SP_PBKDF2_ITER_DEFAULT,
+                         dk, sizeof(dk));
+    if (!hex_encode(x->arena, salt, sizeof(salt), &salt_hex) ||
+        !hex_encode(x->arena, dk, sizeof(dk), &dk_hex)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (hash_password)");
+        return false;
+    }
+    hdr_len = snprintf(hdr, sizeof(hdr), "pbkdf2$%d$", SP_PBKDF2_ITER_DEFAULT);
+    if (hdr_len <= 0 || !sp_string_from_bytes(x->arena, hdr, (size_t)hdr_len, &out)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (hash_password)");
+        return false;
+    }
+    if (!sp_string_append(x->arena, out, salt_hex->bytes, salt_hex->len) ||
+        !sp_string_append(x->arena, out, "$", 1) ||
+        !sp_string_append(x->arena, out, dk_hex->bytes, dk_hex->len)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (hash_password)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+/* verify_password(pwd, stored) -> bool ; comparaison en temps constant */
+static bool fn_verify_password(SpBuiltinCtx *x)
+{
+    SpString *pwd = NULL, *stored = NULL;
+    const char *p;
+    size_t n, pos = 0;
+    long iter;
+    uint8_t salt[64], dk[64];
+    size_t salt_len, dk_len;
+    uint8_t calc[64];
+    uint8_t diff = 0;
+    unsigned i;
+
+    if (!arg_string(x, 0, &pwd) || !arg_string(x, 1, &stored)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "verify_password attend (String, String)");
+        return false;
+    }
+    p = stored->bytes;
+    n = stored->len;
+    if (n < 8 || memcmp(p, "pbkdf2$", 7) != 0) {
+        *x->out = sp_value_bool(false);
+        return true;
+    }
+    pos = 7;
+    {
+        size_t start = pos;
+        iter = 0;
+        while (pos < n && p[pos] >= '0' && p[pos] <= '9') {
+            iter = iter * 10 + (p[pos] - '0');
+            pos++;
+        }
+        if (pos == start || pos >= n || p[pos] != '$') {
+            *x->out = sp_value_bool(false);
+            return true;
+        }
+        pos++;
+    }
+    if (iter < 1 || iter > 10000000) {
+        *x->out = sp_value_bool(false);
+        return true;
+    }
+    {
+        size_t start = pos;
+        while (pos < n && p[pos] != '$') {
+            pos++;
+        }
+        salt_len = (pos - start) / 2;
+        if (pos >= n || salt_len == 0 || salt_len > sizeof(salt) ||
+            hex_decode(p + start, pos - start, salt, salt_len) != 0) {
+            *x->out = sp_value_bool(false);
+            return true;
+        }
+        pos++;
+    }
+    dk_len = n - pos;
+    if (dk_len == 0 || dk_len > sizeof(dk) * 2 || dk_len % 2 != 0 ||
+        hex_decode(p + pos, dk_len, dk, dk_len / 2) != 0) {
+        *x->out = sp_value_bool(false);
+        return true;
+    }
+    sp_pbkdf2_hmac_sha256((const uint8_t *)pwd->bytes, pwd->len,
+                         salt, salt_len, (uint32_t)iter, calc, dk_len / 2);
+    for (i = 0; i < dk_len / 2; i++) {
+        diff |= (uint8_t)(calc[i] ^ dk[i]);
+    }
+    *x->out = sp_value_bool(diff == 0);
+    return true;
+}
+
+/* aes256gcm_encrypt(key_hex, plaintext) -> "v1:<nonce_hex>:<ct+tag_hex>" */
+static bool fn_aes256gcm_encrypt(SpBuiltinCtx *x)
+{
+    SpString *key = NULL, *pt = NULL, *out = NULL;
+    uint8_t k[32], nonce[12];
+    uint8_t *ct = NULL;
+    SpString *nonce_hex = NULL, *body_hex = NULL;
+
+    if (!arg_string(x, 0, &key) || !arg_string(x, 1, &pt)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "aes256gcm_encrypt attend (key_hex, plaintext)");
+        return false;
+    }
+    if (hex_decode(key->bytes, key->len, k, 32) != 0) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "aes256gcm_encrypt: cle = 64 caracteres hex (32 octets)");
+        return false;
+    }
+    if (sp_csprng_bytes(nonce, sizeof(nonce)) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "CSPRNG indisponible (aes256gcm_encrypt)");
+        return false;
+    }
+    ct = sp_arena_alloc(x->arena, pt->len + 16);
+    if (ct == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (aes256gcm_encrypt)");
+        return false;
+    }
+    sp_aes256gcm_encrypt(k, nonce, (const uint8_t *)pt->bytes, pt->len,
+                         ct, ct + pt->len);
+    if (!hex_encode(x->arena, nonce, 12, &nonce_hex) ||
+        !hex_encode(x->arena, ct, pt->len + 16, &body_hex) ||
+        !sp_string_from_bytes(x->arena, "v1:", 3, &out)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (aes256gcm_encrypt)");
+        return false;
+    }
+    if (!sp_string_append(x->arena, out, nonce_hex->bytes, nonce_hex->len) ||
+        !sp_string_append(x->arena, out, ":", 1) ||
+        !sp_string_append(x->arena, out, body_hex->bytes, body_hex->len)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (aes256gcm_encrypt)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+/* aes256gcm_decrypt(key_hex, blob) -> String ou nil (tag invalide) */
+static bool fn_aes256gcm_decrypt(SpBuiltinCtx *x)
+{
+    SpString *key = NULL, *blob = NULL;
+    uint8_t k[32], nonce[12];
+    const char *p;
+    size_t n, pos, colon;
+    uint8_t *body = NULL, *pt = NULL;
+    size_t body_len;
+
+    if (!arg_string(x, 0, &key) || !arg_string(x, 1, &blob)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "aes256gcm_decrypt attend (key_hex, blob)");
+        return false;
+    }
+    if (hex_decode(key->bytes, key->len, k, 32) != 0) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "aes256gcm_decrypt: cle = 64 caracteres hex (32 octets)");
+        return false;
+    }
+    p = blob->bytes;
+    n = blob->len;
+    if (n < 3 + 24 + 1 + 32 || memcmp(p, "v1:", 3) != 0) {
+        *x->out = sp_value_nil();
+        return true;
+    }
+    pos = 3;
+    colon = pos;
+    while (colon < n && p[colon] != ':') {
+        colon++;
+    }
+    if (colon >= n || colon - pos != 24 ||
+        hex_decode(p + pos, 24, nonce, 12) != 0) {
+        *x->out = sp_value_nil();
+        return true;
+    }
+    pos = colon + 1;
+    body_len = (n - pos) / 2;
+    if (body_len < 16 || (n - pos) % 2 != 0) {
+        *x->out = sp_value_nil();
+        return true;
+    }
+    body = sp_arena_alloc(x->arena, body_len);
+    pt = sp_arena_alloc(x->arena, body_len - 16);
+    if (body == NULL || pt == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (aes256gcm_decrypt)");
+        return false;
+    }
+    if (hex_decode(p + pos, n - pos, body, body_len) != 0) {
+        *x->out = sp_value_nil();
+        return true;
+    }
+    if (sp_aes256gcm_decrypt(k, nonce, body, body_len - 16, body + body_len - 16,
+                             pt) != 0) {
+        *x->out = sp_value_nil();
+        return true;
+    }
+    {
+        SpString *s = NULL;
+        if (!sp_string_from_bytes(x->arena, (const char *)pt, body_len - 16, &s)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (aes256gcm_decrypt)");
+            return false;
+        }
+        *x->out = sp_value_string(s);
+    }
+    return true;
+}
+
+/* random_bytes_hex(n) -> String 2n hex ; 1 <= n <= 1024 */
+static bool fn_random_bytes_hex(SpBuiltinCtx *x)
+{
+    int64_t n;
+    uint8_t *buf = NULL;
+
+    if (!sp_value_as_int(x->args[0], &n) || n < 1 || n > 1024) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "random_bytes_hex attend 1 <= n <= 1024");
+        return false;
+    }
+    buf = sp_arena_alloc(x->arena, (size_t)n);
+    if (buf == NULL || sp_csprng_bytes(buf, (size_t)n) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "CSPRNG indisponible (random_bytes_hex)");
+        return false;
+    }
+    {
+        SpString *s = NULL;
+        if (!hex_encode(x->arena, buf, (size_t)n, &s)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (random_bytes_hex)");
+            return false;
+        }
+        *x->out = sp_value_string(s);
+    }
+    return true;
+}
+
 static const SpBuiltinInfo k_builtins[] = {
     /* sans récepteur (CP-08) */
     { "puts",  4, SP_RECV_NONE,   0, SIZE_MAX, fn_puts,  NULL },
@@ -3588,6 +4264,14 @@ static const SpBuiltinInfo k_builtins[] = {
     { "args",      4, SP_RECV_NONE, 0, 0, fn_args,      NULL },
     { "list_dir",  8, SP_RECV_NONE, 1, 1, fn_list_dir,  NULL },
     { "read_line", 9, SP_RECV_NONE, 0, 0, fn_read_line, NULL },
+    /* CP-76 : crypto vendored (DISCOVERY.md §44) */
+    { "sha256_hex", 10, SP_RECV_NONE, 1, 1, fn_sha256_hex, NULL },
+    { "pbkdf2_sha256_hex", 17, SP_RECV_NONE, 4, 4, fn_pbkdf2_sha256_hex, NULL },
+    { "hash_password", 13, SP_RECV_NONE, 1, 1, fn_hash_password, NULL },
+    { "verify_password", 15, SP_RECV_NONE, 2, 2, fn_verify_password, NULL },
+    { "aes256gcm_encrypt", 17, SP_RECV_NONE, 2, 2, fn_aes256gcm_encrypt, NULL },
+    { "aes256gcm_decrypt", 17, SP_RECV_NONE, 2, 2, fn_aes256gcm_decrypt, NULL },
+    { "random_bytes_hex", 16, SP_RECV_NONE, 1, 1, fn_random_bytes_hex, NULL },
     /* CP-59 : écriture binaire (persistance, DISCOVERY.md §29) */
     { "write_file",  10, SP_RECV_NONE, 2, 2, fn_write_file,  NULL },
     { "append_file", 11, SP_RECV_NONE, 2, 2, fn_append_file, NULL },
@@ -3680,6 +4364,7 @@ static const SpBuiltinInfo k_builtins[] = {
     { "split",  5, SP_RECV_STRING, 1, 1, fn_split,   NULL },
     /* CP-75 : CLI — String#to_i, path_kind */
     { "to_i",   4, SP_RECV_STRING, 0, 0, fn_str_to_i, NULL },
+    { "[]",     2, SP_RECV_STRING, 1, 1, fn_str_index, NULL }, /* CP-76 */
     { "path_kind", 9, SP_RECV_NONE, 1, 1, fn_path_kind, NULL },
     { "html_escape", 11, SP_RECV_STRING, 0, 0, fn_html_escape, NULL },
     /* + et == : opérateurs binaires seulement (eval.c : concaténation
@@ -3699,6 +4384,7 @@ static const SpBuiltinInfo k_builtins[] = {
      * (DISCOVERY.md §16.2 point 5) ; sans bloc -> SP_ERR_UNSUPPORTED
      * (fn_each). */
     { "each",   4, SP_RECV_ARRAY, 0, 0, fn_each, NULL },
+    { "swap_with", 9, SP_RECV_ARRAY, 1, 1, fn_array_swap_with, NULL }, /* CP-77 */
 
     /* Hash (CP-49, DISCOVERY.md §23) */
     { "length",  6, SP_RECV_HASH, 0, 0, fn_length, NULL },
@@ -3707,6 +4393,20 @@ static const SpBuiltinInfo k_builtins[] = {
     { "keys",    4, SP_RECV_HASH, 0, 0, fn_hash_keys, NULL },
     { "values",  6, SP_RECV_HASH, 0, 0, fn_hash_values, NULL },
     { "each",    4, SP_RECV_HASH, 0, 0, fn_hash_each, NULL },
+
+    /* CP-78 : Vector (DISCOVERY.md §46 Option A) — Vector.new via
+     * pseudo-classe sentinelle -5 (récepteur nil). */
+    { "Vector", 6, SP_RECV_NONE, 1, 1, fn_vector_new, NULL },
+    { "size",   4, SP_RECV_VECTOR, 0, 0, fn_vector_size, NULL },
+    { "length", 6, SP_RECV_VECTOR, 0, 0, fn_vector_size, NULL },
+    { "add",   3, SP_RECV_VECTOR, 1, 1, fn_vector_add, NULL },
+    { "sub",   3, SP_RECV_VECTOR, 1, 1, fn_vector_sub, NULL },
+    { "scale", 5, SP_RECV_VECTOR, 1, 1, fn_vector_scale, NULL },
+    { "dot",    3, SP_RECV_VECTOR, 1, 1, fn_vector_dot, NULL },
+    { "sum",    3, SP_RECV_VECTOR, 0, 0, fn_vector_sum, NULL },
+    { "map_square", 10, SP_RECV_VECTOR, 0, 0, fn_vector_map_square, NULL },
+    { "fill",  4, SP_RECV_VECTOR, 1, 1, fn_vector_fill, NULL },
+    { "swap_with", 9, SP_RECV_VECTOR, 1, 1, fn_vector_swap_with, NULL },
 };
 
 static const SpBuiltinInfo *lookup(const char *name, size_t name_len,
@@ -3727,6 +4427,8 @@ static const SpBuiltinInfo *lookup(const char *name, size_t name_len,
         want = SP_RECV_GRAPH;
     } else if (recv.tag == SP_VAL_PROPERTY) { /* CP-64 */
         want = SP_RECV_PROPERTY;
+    } else if (recv.tag == SP_VAL_VECTOR) { /* CP-78 */
+        want = SP_RECV_VECTOR;
     } else {
         return NULL; /* entier/bool/objet/classe : pas de builtin */
     }

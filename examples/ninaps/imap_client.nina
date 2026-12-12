@@ -1,0 +1,195 @@
+# imap_client.nina — client-side reply parsing (N1 fetcher)
+# Same token machinery as the server (ImapParser#tokenize), applied to the
+# test-only fake-upstream wire format (see fake_upstream.nina header).
+#
+# Wire format (fake upstream, test-only):
+#   greeting:    "* OK fake_upstream ready"
+#   LOGIN reply: "A1 OK UIDVALIDITY <u>"
+#   UID FETCH:   "* <msn> FETCH (UID <u> FLAGS (<flags>) INTERNALDATE \"<date>\" SIZE <s> ENVELOPE \"<d|s|n|m|h|to_n|to_m|to_h|cc_n|cc_m|cc_h|bc_n|bc_m|bc_h>\")"
+#   final:       "A1 OK done"
+
+class ImapClient
+  def initialize
+    @parser = ImapParser.new()
+  end
+
+  # shared token machinery (same as the server side)
+  def tokenize(line)
+    return @parser.tokenize(line)
+  end
+
+  # parse "A1 OK UIDVALIDITY <u>" -> uidvalidity int, or nil
+  # (tests-only golden wire format: OK then the UIDVALIDITY token then marker)
+  def uidvalidity_of(line)
+    toks = @parser.tokenize(line)
+    i = 0
+    while i < toks.length - 1
+      if toks[i] == "OK" && toks[i + 1] == "UIDVALIDITY" && i + 2 < toks.length
+        return toks[i + 2].to_i
+      end
+      i = i + 1
+    end
+    return nil
+  end
+
+  # parse "* <msn> FETCH (UID <u> FLAGS (<flags>) INTERNALDATE \"<date>\"
+  #               SIZE <s> ENVELOPE \"<pipe-joined>\")" -> Hash
+  def parse_fetch_line(line)
+    toks = @parser.tokenize(line)
+    if toks.length < 6
+      return nil
+    end
+    if toks[0] != "*" && toks[0] != "1" && toks[0] != "2" && toks[0] != "3" && toks[0] != "4" && toks[0] != "5" && toks[0] != "6" && toks[0] != "7" && toks[0] != "8" && toks[0] != "9" && toks[0] != "0"
+      # accept "*" first token; otherwise bail
+      if toks[0] != "*"
+        return nil
+      end
+    end
+    msn = 0
+    if toks[0] == "*"
+      if toks.length < 3 || toks[2] != "FETCH"
+        return nil
+      end
+      msn = toks[1].to_i
+    else
+      return nil
+    end
+    i = 3
+    # skip "(UID" token or "(" then find "UID"
+    uid = 0
+    seen = false
+    internal_date = ""
+    size = 0
+    envelope = ""
+    flags_raw = ""
+    while i < toks.length
+      t = toks[i]
+      if t == "UID" || t == "(UID"
+        if i + 1 < toks.length
+          uid = toks[i + 1].to_i
+        end
+        i = i + 2
+        next
+      end
+      if t == "FLAGS"
+        if i + 1 < toks.length
+          flags_raw = toks[i + 1]
+        end
+        i = i + 2
+        next
+      end
+      if t == "INTERNALDATE"
+        if i + 1 < toks.length
+          internal_date = toks[i + 1]
+        end
+        i = i + 2
+        next
+      end
+      if t == "SIZE"
+        if i + 1 < toks.length
+          size = toks[i + 1].to_i
+        end
+        i = i + 2
+        next
+      end
+      if t == "ENVELOPE"
+        if i + 1 < toks.length
+          envelope = toks[i + 1]
+        end
+        i = i + 2
+        next
+      end
+      if t == ")"
+        i = i + 1
+        next
+      end
+      i = i + 1
+    end
+    # decode the FLAGS group: "(\Seen)" or "(\Seen)" or ""
+    seen = false
+    answered = false
+    flagged = false
+    deleted = false
+    draft = false
+    # fake wire format: bare flags token, e.g. "\Seen \Draft" (space-separated)
+    parts = flags_raw.split(" ")
+    j = 0
+    while j < parts.length
+      f = parts[j]
+      if f == "\\Seen" || f == "Seen"
+        seen = true
+      end
+      if f == "\\Answered" || f == "Answered"
+        answered = true
+      end
+      if f == "\\Flagged" || f == "Flagged"
+        flagged = true
+      end
+      if f == "\\Deleted" || f == "Deleted"
+        deleted = true
+      end
+      if f == "\\Draft" || f == "Draft"
+        draft = true
+      end
+      j = j + 1
+    end
+    return {"msn" => msn, "uid" => uid, "seen" => seen, "answered" => answered,
+            "flagged" => flagged, "deleted" => deleted, "draft" => draft,
+            "internal_date" => internal_date, "size" => size, "envelope" => envelope}
+  end
+
+  # parse a pipe-joined envelope token (6-14 fields) into a Hash
+  def parse_envelope(token)
+    if token == nil || token.length == 0
+      return nil
+    end
+    parts = token.split("|")
+    if parts.length < 6
+      return nil
+    end
+    date = parts[0]
+    subject = parts[1]
+    from_name = parts[2]
+    from_mb = parts[3]
+    from_host = parts[4]
+    to_name = parts[5]
+    to_mb = ""
+    to_host = ""
+    cc_name = ""
+    cc_mb = ""
+    cc_host = ""
+    bcc_name = ""
+    bcc_mb = ""
+    bcc_host = ""
+    if parts.length >= 8
+      to_mb = parts[6]
+      to_host = parts[7]
+    end
+    if parts.length >= 9
+      cc_name = parts[8]
+    end
+    if parts.length >= 11
+      cc_mb = parts[9]
+      cc_host = parts[10]
+    end
+    if parts.length >= 14
+      bcc_name = parts[11]
+      bcc_mb = parts[12]
+      bcc_host = parts[13]
+    end
+    return {"envelope_date" => date, "envelope_subject" => subject,
+            "envelope_from_name" => from_name, "envelope_from_adl" => nil,
+            "envelope_from_mailbox" => from_mb, "envelope_from_host" => from_host,
+            "envelope_sender_name" => from_name, "envelope_sender_adl" => nil,
+            "envelope_sender_mailbox" => from_mb, "envelope_sender_host" => from_host,
+            "envelope_reply_to_name" => nil, "envelope_reply_to_adl" => nil,
+            "envelope_reply_to_mailbox" => nil, "envelope_reply_to_host" => nil,
+            "envelope_to_name" => to_name, "envelope_to_adl" => nil,
+            "envelope_to_mailbox" => to_mb, "envelope_to_host" => to_host,
+            "envelope_cc_name" => cc_name, "envelope_cc_adl" => nil,
+            "envelope_cc_mailbox" => cc_mb, "envelope_cc_host" => cc_host,
+            "envelope_bcc_name" => bcc_name, "envelope_bcc_adl" => nil,
+            "envelope_bcc_mailbox" => bcc_mb, "envelope_bcc_host" => bcc_host,
+            "envelope_in_reply_to" => nil, "envelope_message_id" => nil}
+  end
+end

@@ -7,6 +7,7 @@
 #include "decimal.h"
 #include "hash.h"
 #include "object.h"
+#include "vector.h"
 
 SpValue sp_value_nil(void)
 {
@@ -78,6 +79,15 @@ SpValue sp_value_property(SpProperty *p) /* CP-64 */
     v.tag = SP_VAL_PROPERTY;
     v.as.property = p;
     return v;
+}
+
+SpValue sp_value_vector(SpVector *v) /* CP-78 */
+{
+    SpValue out = sp_value_nil();
+
+    out.tag = SP_VAL_VECTOR;
+    out.as.vector = v;
+    return out;
 }
 
 SpValue sp_value_array(SpArray *a)
@@ -204,6 +214,8 @@ bool sp_value_equal(SpValue x, SpValue y)
         return x.as.graph == y.as.graph;
     case SP_VAL_PROPERTY: /* CP-64 : identité */
         return x.as.property == y.as.property;
+    case SP_VAL_VECTOR: /* CP-78 : identité */
+        return x.as.vector == y.as.vector;
     case SP_VAL_OBJECT:
         return x.as.object == y.as.object;
     case SP_VAL_CLASS:
@@ -266,6 +278,15 @@ bool sp_value_as_property(SpValue v, SpProperty **out) /* CP-64 */
         return false;
     }
     *out = v.as.property;
+    return true;
+}
+
+bool sp_value_as_vector(SpValue v, SpVector **out) /* CP-78 */
+{
+    if (v.tag != SP_VAL_VECTOR || out == NULL) {
+        return false;
+    }
+    *out = v.as.vector;
     return true;
 }
 
@@ -425,6 +446,7 @@ SpCopyStatus sp_value_deep_copy(SpArena *dst, SpValue src, size_t depth,
     }
     case SP_VAL_GRAPH: /* CP-62 : pointeur mutable, jamais partagé */
     case SP_VAL_PROPERTY: /* CP-64 : idem (un propriétaire par fichier) */
+    case SP_VAL_VECTOR: /* CP-78 : idem (buffer mutable, arène privée) */
     case SP_VAL_OBJECT:
     case SP_VAL_CLASS:
     case SP_VAL_BLOCK: /* CP-25 : un bloc ne se copie pas entre arènes */

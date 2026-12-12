@@ -1,0 +1,159 @@
+# checker.nina — generic NINAPS checker (N1 tests)
+# Usage: ./build/NINA-78 checker.nina <port> <exists> <uidvalidity> <uidnext> <unseen>
+# Connects, logs in, SELECTs INBOX, checks EXISTS/UIDVALIDITY/UIDNEXT/UNSEEN,
+# FETCH 3 (seed visibility), STATUS, LOGOUT. Prints "PASS N checks" or "FAIL <msg>".
+
+class NinaCheck
+  def initialize(port, exists, uidvalidity, uidnext, unseen, unseen_count, fetch_uid, subject)
+    @port = port
+    @want_exists = exists
+    @want_uidvalidity = uidvalidity
+    @want_uidnext = uidnext
+    @want_unseen = unseen
+    @want_unseen_count = unseen_count
+    @fetch_uid = fetch_uid
+    @want_subject = subject
+    @buffer = ""
+    @fails = 0
+    @checks = 0
+  end
+
+  def has(line, marker)
+    parts = line.split(marker)
+    return parts.length > 1
+  end
+
+  def read_line_fd(fd)
+    while true
+      if @buffer.length > 0
+        parts = @buffer.split("\n")
+        if parts.length >= 2
+          line = parts[0]
+          rest = ""
+          j = 1
+          while j < parts.length
+            if j > 1
+              rest = rest + "\n"
+            end
+            rest = rest + parts[j]
+            j = j + 1
+          end
+          @buffer = rest
+          parts2 = line.split("\r")
+          if parts2.length >= 2 && parts2[parts2.length - 1].length == 0
+            return parts2[0]
+          end
+          return line
+        end
+      end
+      chunk = tcp_read(fd, 4096)
+      if chunk.length == 0
+        return nil
+      end
+      @buffer = @buffer + chunk
+    end
+  end
+
+  def read_until(fd, marker)
+    collected = ""
+    while true
+      line = self.read_line_fd(fd)
+      if line == nil
+        return collected
+      end
+      collected = collected + line + "\n"
+      if self.has(line, marker)
+        return collected
+      end
+    end
+  end
+
+  def check(label, cond)
+    @checks = @checks + 1
+    if cond
+      return true
+    end
+    puts("FAIL: " + label)
+    @fails = @fails + 1
+    return false
+  end
+
+  def run
+    fd = tcp_connect("127.0.0.1", @port)
+    greeting = self.read_line_fd(fd)
+    self.check("greeting advertises IMAP4rev1", self.has(greeting, "IMAP4rev1"))
+
+    tcp_write(fd, "a1 LOGIN \"ada@example.net\" \"s3cret\"\r\n")
+    l = self.read_line_fd(fd)
+    self.check("LOGIN OK", self.has(l, "logged in"))
+
+    tcp_write(fd, "a2 SELECT INBOX\r\n")
+    sel = self.read_until(fd, "selected")
+    self.check("EXISTS=" + to_s(@want_exists), self.has(sel, " " + to_s(@want_exists) + " EXISTS"))
+    if @want_uidvalidity != 0
+      self.check("UIDVALIDITY=" + to_s(@want_uidvalidity), self.has(sel, "UIDVALIDITY " + to_s(@want_uidvalidity)))
+    end
+    self.check("UIDNEXT=" + to_s(@want_uidnext), self.has(sel, "UIDNEXT " + to_s(@want_uidnext)))
+    self.check("UNSEEN=" + to_s(@want_unseen), self.has(sel, "UNSEEN " + to_s(@want_unseen)))
+    # note: the SELECT block's UNSEEN is the FIRST-unseen MSN (PRD §7.4 pin)
+
+    tcp_write(fd, "a3 FETCH " + to_s(@fetch_uid) + "\r\n")
+    res = self.read_until(fd, "OK fetched")
+    self.check("FETCH carries UID " + to_s(@fetch_uid), self.has(res, "UID " + to_s(@fetch_uid) + " "))
+    if @want_subject != nil && @want_subject.length > 0
+      self.check("FETCH carries subject " + @want_subject, self.has(res, @want_subject))
+    end
+
+    tcp_write(fd, "a4 STATUS INBOX (MESSAGES UNSEEN)\r\n")
+    st = self.read_until(fd, "OK STATUS")
+    self.check("STATUS MESSAGES=" + to_s(@want_exists), self.has(st, "MESSAGES " + to_s(@want_exists)))
+    self.check("STATUS UNSEEN=" + to_s(@want_unseen_count), self.has(st, "UNSEEN " + to_s(@want_unseen_count)))
+
+    tcp_write(fd, "a5 LOGOUT\r\n")
+    self.check("LOGOUT BYE", self.has(self.read_line_fd(fd), "BYE"))
+    tcp_close(fd)
+
+    if @fails == 0
+      puts("PASS " + to_s(@checks) + " checks")
+    else
+      puts("FAIL " + to_s(@fails) + " checks")
+    end
+    return nil
+  end
+end
+
+args_list = args()
+port = 11552
+exists = 12
+uidvalidity = 1727702401
+uidnext = 13
+unseen = 1
+unseen_count = 1
+fetch_uid = 3
+if args_list.length >= 1
+  port = args_list[0].to_i
+end
+if args_list.length >= 2
+  exists = args_list[1].to_i
+end
+if args_list.length >= 3
+  uidvalidity = args_list[2].to_i
+end
+if args_list.length >= 4
+  uidnext = args_list[3].to_i
+end
+if args_list.length >= 5
+  unseen = args_list[4].to_i
+end
+if args_list.length >= 6
+  unseen_count = args_list[5].to_i
+end
+if args_list.length >= 7
+  fetch_uid = args_list[6].to_i
+end
+subject = ""
+if args_list.length >= 8
+  subject = args_list[7]
+end
+checker = NinaCheck.new(port, exists, uidvalidity, uidnext, unseen, unseen_count, fetch_uid, subject)
+checker.run()

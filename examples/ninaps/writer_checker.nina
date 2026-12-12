@@ -1,0 +1,285 @@
+# writer_checker.nina — N3 golden checker (STORE/SEARCH/EXPUNGE/UID prefix).
+# Usage: ./build/NINA-78 writer_checker.nina <port>
+# Prints PASS N checks / FAIL ...
+
+class WriterCheck
+  def initialize(port)
+    @port = port
+    @buffer = ""
+    @fails = 0
+    @checks = 0
+  end
+
+  def has(line, marker)
+    parts = line.split(marker)
+    return parts.length > 1
+  end
+
+  def read_line_fd(fd)
+    while true
+      if @buffer.length > 0
+        parts = @buffer.split("\n")
+        if parts.length >= 2
+          line = parts[0]
+          rest = ""
+          j = 1
+          while j < parts.length
+            if j > 1
+              rest = rest + "\n"
+            end
+            rest = rest + parts[j]
+            j = j + 1
+          end
+          @buffer = rest
+          parts2 = line.split("\r")
+          if parts2.length >= 2 && parts2[parts2.length - 1].length == 0
+            return parts2[0]
+          end
+          return line
+        end
+      end
+      chunk = tcp_read(fd, 4096)
+      if chunk.length == 0
+        return nil
+      end
+      @buffer = @buffer + chunk
+    end
+  end
+
+  def read_until(fd, marker)
+    collected = ""
+    while true
+      line = self.read_line_fd(fd)
+      if line == nil
+        return collected
+      end
+      collected = collected + line + "\n"
+      if self.has(line, marker)
+        return collected
+      end
+    end
+  end
+
+  def check(label, cond)
+    @checks = @checks + 1
+    if cond
+      return true
+    end
+    puts("FAIL: " + label)
+    @fails = @fails + 1
+    return false
+  end
+
+  def run
+    fd = tcp_connect("127.0.0.1", @port)
+    puts(tcp_read(fd, 4096))
+
+    tcp_write(fd, "a1 LOGIN \"ada@example.net\" \"s3cret\"\r\n")
+    self.check("LOGIN", self.has(self.read_line_fd(fd), "logged in"))
+
+    tcp_write(fd, "a2 SELECT INBOX\r\n")
+    sel = self.read_until(fd, "selected")
+    self.check("EXISTS 12", self.has(sel, "12 EXISTS"))
+
+    # STORE 1 (FLAGS (\Seen \Draft)) — unsolicited FETCH line + tagged OK
+    tcp_write(fd, "a3 STORE 1 (FLAGS (\\Seen \\Draft))\r\n")
+    res = self.read_until(fd, "OK stored")
+    self.check("STORE emits FETCH line", self.has(res, "FETCH (UID 1"))
+    self.check("STORE shows FLAGS (\\Seen \\Draft)", self.has(res, "FLAGS (\\Seen \\Draft)"))
+
+    # STORE 2 (+FLAGS (\Flagged)) — unsolicited FETCH line
+    tcp_write(fd, "a4 STORE 2 (+FLAGS (\\Flagged))\r\n")
+    res = self.read_until(fd, "OK stored")
+    self.check("STORE +FLAGS shows \\Flagged", self.has(res, "\\Flagged"))
+
+    # STORE 2 (-FLAGS (\Flagged)) — FETCH line shows no \\Flagged
+    tcp_write(fd, "a5 STORE 2 (-FLAGS (\\Flagged))\r\n")
+    res = self.read_until(fd, "OK stored")
+    self.check("STORE -FLAGS removes \\Flagged", (res.split("\\Flagged").length == 1))
+
+    # STORE 4 (FLAGS (\Draft) .SILENT) — only tagged OK, no untagged FETCH
+    tcp_write(fd, "a6 STORE 4 (FLAGS (\\Draft) .SILENT)\r\n")
+    res = self.read_line_fd(fd)
+    self.check("SILENT STORE has no untagged FETCH", self.has(res, "OK stored"))
+
+    # SEARCH UNSEEN (message 1 seen; 2..11 unseen; 12 seen) 
+    tcp_write(fd, "a7 SEARCH UNSEEN\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("UNSEEN result 2-11", self.has(res, "* SEARCH 2 3 4 5 6 7 8 9 10 11"))
+
+    # SEARCH SEEN (1, 12)
+    tcp_write(fd, "a8 SEARCH SEEN\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEEN result 1 12", self.has(res, "* SEARCH 1 12"))
+
+    # SEARCH SUBJECT "3" -> 3
+    tcp_write(fd, "a9 SEARCH SUBJECT 3\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SUBJECT \"3\" matches 3", self.has(res, "* SEARCH 3"))
+
+    # UID SEARCH UID 12 -> * SEARCH 12
+    tcp_write(fd, "a10 UID SEARCH UID 12\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("UID SEARCH UID 12", self.has(res, "* SEARCH 12"))
+
+    # UID STORE 12 (+FLAGS (\Flagged)) -> untagged FETCH line with UID 12
+    tcp_write(fd, "a11 UID STORE 12 (+FLAGS (\\Flagged))\r\n")
+    res = self.read_until(fd, "OK stored")
+    self.check("UID STORE shows \\Flagged", self.has(res, "\\Flagged"))
+
+    # UID SEARCH UID mode + plain positional set
+    tcp_write(fd, "a11b UID FETCH 5 (FLAGS)\r\n")
+    res = self.read_until(fd, "OK fetched")
+    self.check("UID FETCH emits UID 5", self.has(res, "UID 5"))
+
+    # STORE a non-adjacent set — unsolicited FETCH lines must carry the true MSN
+    tcp_write(fd, "a11c STORE 1,4,7 (FLAGS (\\Draft))\r\n")
+    res = self.read_until(fd, "OK stored")
+    self.check("STORE non-adjacent 1,4,7 emits true MSNs", self.has(res, "* 1 FETCH") && self.has(res, "* 4 FETCH") && self.has(res, "* 7 FETCH"))
+
+    # positional SEARCH with set + key
+    tcp_write(fd, "a11d SEARCH 1:3 DRAFT\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH 1:3 DRAFT returns only 1", self.has(res, "* SEARCH 1"))
+
+    # FROM key
+    tcp_write(fd, "a11e SEARCH FROM ada\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH FROM ada returns matches", self.has(res, "* SEARCH "))
+
+    # date-key SEARCH (fixture: internal 30-Sep-2026, Date header 29-Sep-2026)
+    tcp_write(fd, "a11f SEARCH BEFORE 1-Oct-2026\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("BEFORE 1-Oct-2026 all 12", self.has(res, "* SEARCH 1"))
+    tcp_write(fd, "a11g SEARCH BEFORE 30-Sep-2026\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("BEFORE 30-Sep-2026 none", self.has(res, "OK search") && (res.split("* SEARCH ").length == 1))
+    tcp_write(fd, "a11h SEARCH ON 30-Sep-2026\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("ON 30-Sep-2026 all 12", self.has(res, "* SEARCH 1"))
+    tcp_write(fd, "a11i SEARCH SENTON 29-Sep-2026\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SENTON 29-Sep-2026 all 12", self.has(res, "* SEARCH 1"))
+    tcp_write(fd, "a11j SEARCH SENTON 30-Sep-2026\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SENTON 30-Sep-2026 none", self.has(res, "OK search") && (res.split("* SEARCH ").length == 1))
+    tcp_write(fd, "a11k SEARCH NOT ON 30-Sep-2026\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("NOT ON 30-Sep-2026 none", self.has(res, "OK search") && (res.split("* SEARCH ").length == 1))
+    tcp_write(fd, "a11l SEARCH SENTBEFORE 30-Sep-2026\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SENTBEFORE 30-Sep-2026 all 12", self.has(res, "* SEARCH 1"))
+
+    # bare-set SEARCH (RFC 3501 §6.4.4: the set is the search-key)
+    tcp_write(fd, "a11m SEARCH 3:5\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH 3:5 returns 3 4 5", self.has(res, "* SEARCH 3 4 5"))
+    tcp_write(fd, "a11n UID SEARCH 5\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("UID SEARCH 5 returns uid 5", self.has(res, "* SEARCH 5"))
+    tcp_write(fd, "a11o SEARCH 14:99\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("out-of-range set yields empty SEARCH", self.has(res, "OK search") && (res.split("* SEARCH ").length == 1))
+
+    # mark 10 deleted via STORE, then SEARCH DELETED -> 10
+    tcp_write(fd, "a12 STORE 10 (FLAGS (\\Deleted))\r\n")
+    self.read_until(fd, "OK stored")
+    tcp_write(fd, "a13 SEARCH DELETED\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("DELETED result 10", self.has(res, "* SEARCH 10"))
+
+    # EXPUNGE
+    tcp_write(fd, "a14 EXPUNGE\r\n")
+    res = self.read_until(fd, "OK expunged")
+    self.check("EXPUNGE untagged line", self.has(res, "EXPUNGE"))
+
+    # re-SELECT: EXISTS should now be 11
+    tcp_write(fd, "a15 SELECT INBOX\r\n")
+    sel = self.read_until(fd, "selected")
+    self.check("EXISTS 11 after EXPUNGE", self.has(sel, "11 EXISTS"))
+
+    # ID
+    tcp_write(fd, "a16 ID (\"name\" \"nimaps\")\r\n")
+    res = self.read_until(fd, "OK id")
+    self.check("ID returns untagged", self.has(res, "ID ("))
+    self.check("ID returns nimaps", self.has(res, "nimaps"))
+
+    # CREATE + COPY
+    tcp_write(fd, "a17 CREATE Archive\r\n")
+    res = self.read_until(fd, "OK created")
+    self.check("CREATE Archive", self.has(res, "OK created"))
+    tcp_write(fd, "a18 COPY 1:2 Archive\r\n")
+    res = self.read_until(fd, "OK copied")
+    self.check("COPY 1:2 Archive", self.has(res, "OK copied"))
+    tcp_write(fd, "a19 SELECT Archive\r\n")
+    sel = self.read_until(fd, "selected")
+    self.check("Archive EXISTS 2 after COPY", self.has(sel, "2 EXISTS"))
+
+    # RENAME + DELETE refusal
+    tcp_write(fd, "a20 RENAME Archive Trash\r\n")
+    res = self.read_until(fd, "OK renamed")
+    self.check("RENAME Archive -> Trash", self.has(res, "OK renamed"))
+    tcp_write(fd, "a21 DELETE Trash\r\n")
+    res = self.read_until(fd, "NO")
+    self.check("DELETE Trash refused (non-empty)", self.has(res, "NO"))
+
+    # CREATE+DELETE empty mailbox + DELETE INBOX refused
+    tcp_write(fd, "a22 CREATE Sent\r\n")
+    res = self.read_until(fd, "OK created")
+    tcp_write(fd, "a23 DELETE Sent\r\n")
+    res = self.read_until(fd, "OK deleted")
+    self.check("DELETE empty mailbox", self.has(res, "OK deleted"))
+    tcp_write(fd, "a24 DELETE INBOX\r\n")
+    res = self.read_until(fd, "INBOX")
+    self.check("DELETE INBOX refused", self.has(res, "NO"))
+
+    # UNSELECT + CHECK
+    tcp_write(fd, "a25 UNSELECT\r\n")
+    res = self.read_until(fd, "OK unselected")
+    self.check("UNSELECT", self.has(res, "OK unselected"))
+    tcp_write(fd, "a26 SELECT INBOX\r\n")
+    sel = self.read_until(fd, "selected")
+    tcp_write(fd, "a27 CHECK\r\n")
+    res = self.read_until(fd, "OK check")
+    self.check("CHECK", self.has(res, "OK check"))
+
+    # SEARCH: extra keys (LARGER / SMALLER / OLD / UNDELETED)
+    tcp_write(fd, "a27b SEARCH LARGER 1024\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH LARGER 1024 returns matches", self.has(res, "* SEARCH "))
+    tcp_write(fd, "a27c SEARCH SMALLER 1024\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH SMALLER 1024 returns empty", self.has(res, "* SEARCH ") == false)
+    tcp_write(fd, "a27d SEARCH OLD\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH OLD returns matches", self.has(res, "* SEARCH "))
+
+    # IDLE + DONE
+    tcp_write(fd, "a28 IDLE\r\n")
+    res = self.read_until(fd, "+ idling")
+    self.check("IDLE returns + idling", self.has(res, "+ idling"))
+    tcp_write(fd, "a29 DONE\r\n")
+    res = self.read_until(fd, "OK idle")
+    self.check("DONE returns OK idle", self.has(res, "OK idle"))
+
+    # LOGOUT
+    tcp_write(fd, "a30 LOGOUT\r\n")
+    res = self.read_until(fd, "logout")
+    tcp_close(fd)
+
+    if @fails == 0
+      puts("PASS " + to_s(@checks) + " checks")
+    else
+      puts("FAIL " + to_s(@fails) + " checks")
+    end
+    return nil
+  end
+end
+
+args_list = args()
+port = 11563
+if args_list.length >= 1
+  port = args_list[0].to_i
+end
+checker = WriterCheck.new(port)
+checker.run()

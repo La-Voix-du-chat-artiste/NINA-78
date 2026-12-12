@@ -1,0 +1,91 @@
+# imap_parser.nina — wire parser IMAP (atoms, quoted strings, {n} literals)
+# N0 scope: lines without literals; CRLF split handled by the caller/session.
+# parse_line(line) -> {"tag" => String, "verb" => String, "args" => Array<String>}
+# Returns nil on unparseable input.
+#
+# Quoted-string rule (pinned for this milestone): quoted args carry no spaces
+# inside the quotes (fixture + common RFC 3501 use). Multi-token quoted content
+# is rejected at the caller with NO [BADPARSE].
+
+class ImapParser
+  def parse_line(line)
+    require line_non_empty: line != nil && line.length > 0
+    tokens = line.split(" ")
+    if tokens.length < 2
+      return nil
+    end
+    tag = tokens[0]
+    verb = tokens[1]
+    args = []
+    i = 2
+    while i < tokens.length
+      t = tokens[i]
+      if t.length == 0
+        i = i + 1
+        next
+      end
+      parts = t.split("\"")
+      q = parts.length - 1
+      if q == 0
+        args.push(t)
+      elsif q % 2 == 0
+        content = ""
+        j = 1
+        while j < parts.length
+          if j % 2 == 1
+            content = content + parts[j]
+          end
+          j = j + 1
+        end
+        args.push(content)
+      else
+        return nil
+      end
+      i = i + 1
+    end
+    return {"tag" => tag, "verb" => verb, "args" => args}
+  end
+
+  # Split a line into tokens, handling quoted segments with spaces:
+  # splits on quotes first, then re-splits unquoted runs on spaces.
+  # A quoted segment (odd index) is emitted as one token.
+  def tokenize(line)
+    require line_non_empty: line != nil && line.length > 0
+    parts = line.split("\"")
+    out = []
+    i = 0
+    while i < parts.length
+      if i % 2 == 1
+        if parts[i].length > 0
+          out.push(parts[i])
+        end
+      else
+        if parts[i].length > 0
+          toks = parts[i].split(" ")
+          j = 0
+          while j < toks.length
+            if toks[j].length > 0
+              out.push(toks[j])
+            end
+            j = j + 1
+          end
+        end
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  # token "{n}" -> n (literal length) or nil
+  def literal_info(token)
+    parts = token.split("{")
+    if parts.length == 2
+      tail = parts[1].split("}")
+      if tail.length >= 1 && tail[0].length > 0
+        n = tail[0].to_i
+        return n
+      end
+    end
+    return nil
+  end
+end

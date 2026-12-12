@@ -1,0 +1,324 @@
+# smtp_server.nina — N2: RFC 5321 receive path
+# One actor per connection; greeting on accept; MAIL/RCPT/DATA with dot-stuffing;
+# 25 MB / 1000-byte line caps; 250 only after the message is committed.
+# No TLS (terminated by a proxy, see PRD §7.1); local recipients only (550).
+
+class SmtpSession
+  def handle
+    msg = actor_receive()
+    @fd = msg[0]
+    @graph_path = msg[1]
+    @property_path = msg[2]
+    @buffer = ""
+    @store = Store.new(@graph_path, @property_path)
+    @mail_from = nil
+    @rcpts = []
+    @in_data = false
+    @data_lines = []
+    @data_bytes = 0
+    tcp_write(@fd, "220 nimaps ready\r\n")
+    self.run()
+    tcp_close(@fd)
+    return nil
+  end
+
+  def run
+    while true
+      line = self.read_line()
+      if line == nil
+        return nil
+      end
+      if line.length == 0 && @in_data == false
+        next
+      end
+      if @in_data == true
+        self.data_line(line)
+      else
+        verb = self.verb_of(line)
+        if verb == "QUIT"
+          tcp_write(@fd, "221 Bye\r\n")
+          return nil
+        end
+        self.dispatch_verb(verb, line)
+      end
+    end
+  end
+
+  def verb_of(line)
+    parts = line.split(" ")
+    if parts.length == 0
+      return ""
+    end
+    return parts[0]
+  end
+
+  def dispatch_verb(verb, line)
+    if verb == "EHLO" || verb == "HELO"
+      tcp_write(@fd, "250-nimaps\r\n250-8BITMIME\r\n250 SIZE 26214400\r\n")
+      return nil
+    end
+    if verb == "MAIL"
+      addr = self.after_colon(line)
+      if addr == nil || addr.length == 0
+        tcp_write(@fd, "501 5.5.2 invalid MAIL FROM\r\n")
+        return nil
+      end
+      @mail_from = self.extract_address(addr)
+      tcp_write(@fd, "250 OK\r\n")
+      return nil
+    end
+    if verb == "RCPT"
+      addr = self.after_colon(line)
+      if addr == nil || addr.length == 0
+        tcp_write(@fd, "501 5.5.2 invalid RCPT TO\r\n")
+        return nil
+      end
+      if @mail_from == nil
+        tcp_write(@fd, "503 5.5.1 need MAIL before RCPT\r\n")
+        return nil
+      end
+      to_addr = self.extract_address(addr)
+      mailbox = @store.mailbox_for(to_addr)
+      if mailbox == nil
+        tcp_write(@fd, "550 5.1.1 unknown local recipient: " + to_addr + "\r\n")
+        return nil
+      end
+      @rcpts.push(to_addr)
+      tcp_write(@fd, "250 OK\r\n")
+      return nil
+    end
+    if verb == "DATA"
+      if @mail_from == nil
+        tcp_write(@fd, "503 5.5.1 need MAIL from\r\n")
+        return nil
+      end
+      if @rcpts.length == 0
+        tcp_write(@fd, "503 5.5.1 need RCPT TO\r\n")
+        return nil
+      end
+      @in_data = true
+      @data_lines = []
+      @data_bytes = 0
+      tcp_write(@fd, "354 End data with <CRLF>.<CRLF>\r\n")
+      return nil
+    end
+    if verb == "RSET"
+      @mail_from = nil
+      @rcpts = []
+      tcp_write(@fd, "250 OK\r\n")
+      return nil
+    end
+    if verb == "NOOP"
+      tcp_write(@fd, "250 OK\r\n")
+      return nil
+    end
+    tcp_write(@fd, "502 5.5.2 command not recognized: " + verb + "\r\n")
+    return nil
+  end
+
+  def after_colon(line)
+    parts = line.split(":")
+    if parts.length < 2
+      return nil
+    end
+    rest = ""
+    i = 1
+    while i < parts.length
+      if i > 1
+        rest = rest + ":"
+      end
+      rest = rest + parts[i]
+      i = i + 1
+    end
+    return rest
+  end
+
+  def extract_address(addr)
+    parts = addr.split("<")
+    if parts.length >= 2
+      inner = parts[1]
+      parts2 = inner.split(">")
+      if parts2.length >= 1
+        return parts2[0]
+      end
+    end
+    return addr
+  end
+
+  def read_line
+    while true
+      if @buffer.length > 0
+        parts = @buffer.split("\n")
+        if parts.length >= 2
+          line = parts[0]
+          rest = ""
+          j = 1
+          while j < parts.length
+            if j > 1
+              rest = rest + "\n"
+            end
+            rest = rest + parts[j]
+            j = j + 1
+          end
+          @buffer = rest
+          parts2 = line.split("\r")
+          if parts2.length >= 2 && parts2[parts2.length - 1].length == 0
+            return parts2[0]
+          end
+          return line
+        end
+      end
+      chunk = tcp_read(@fd, 4096)
+      if chunk.length == 0
+        return nil
+      end
+      @buffer = @buffer + chunk
+    end
+  end
+
+  # ---- DATA stream ──────────────────────────────────────────────────────────
+  def data_line(line)
+    if line == "."
+      self.commit_data()
+      @in_data = false
+      @data_lines = []
+      @data_bytes = 0
+      return nil
+    end
+    if line.length > 1000
+      tcp_write(@fd, "451 4.3.2 line too long\r\n")
+      @in_data = false
+      @mail_from = nil
+      @rcpts = []
+      @data_lines = []
+      @data_bytes = 0
+      return nil
+    end
+    unstuffed = self.unstuff(line)
+    @data_lines.push(unstuffed)
+    @data_bytes = @data_bytes + line.length + 2
+    if @data_bytes > 26214400
+      tcp_write(@fd, "451 4.5.4 message too large\r\n")
+      @in_data = false
+      @mail_from = nil
+      @rcpts = []
+      @data_lines = []
+      @data_bytes = 0
+      return nil
+    end
+    return nil
+  end
+
+  # strip one leading dot (RFC 5321 dot-stuffing)
+  def unstuff(line)
+    parts = line.split(".")
+    if parts.length >= 2 && parts[0].length == 0
+      out = ""
+      i = 1
+      while i < parts.length
+        if i > 1
+          out = out + "."
+        end
+        out = out + parts[i]
+        i = i + 1
+      end
+      return out
+    end
+    return line
+  end
+
+  def commit_data
+    parser = MimeParser.new()
+    parsed = parser.parse(@data_lines)
+    date_h = parsed["date"]
+    subject = parsed["subject"]
+    message_id = parsed["message_id"]
+    in_reply_to = parsed["in_reply_to"]
+    body_structure = parsed["content_type"]
+    if parsed["charset"] != nil
+      body_structure = body_structure + "; charset=" + parsed["charset"]
+    end
+    if parsed["boundary"] != nil
+      body_structure = body_structure + "; boundary=" + parsed["boundary"]
+    end
+    body_text = parsed["body_text"]
+    internal_ts = clock_ms() / 1000
+    date_ts = parsed["date_ts"]
+    from_addr = parsed["from"]
+    sender_addr = parsed["sender"]
+    reply_to_addr = parsed["reply_to"]
+    to_addr = parsed["to"]
+    cc_addr = parsed["cc"]
+    bcc_addr = parsed["bcc"]
+    size = @data_bytes
+    recipients = @rcpts
+    n_rcpts = recipients.length
+    i = 0
+    while i < n_rcpts
+      rcpt = recipients[i]
+      folder = @store.ensure_inbox(rcpt)
+      if folder == nil
+        tcp_write(@fd, "550 5.1.1 unknown local recipient: " + rcpt + "\r\n")
+        tcp_close(@fd)
+        return nil
+      end
+      uid = @store.allocate_uid(rcpt, "INBOX")
+      props = {"folder_id" => folder["folder_id"],
+               "uid" => uid,
+               "seen" => false,
+               "answered" => false,
+               "flagged" => false,
+               "deleted" => false,
+               "draft" => false,
+               "recent" => true,
+               "message_id" => message_id,
+               "subject" => subject,
+               "internal_date" => date_h,
+               "internal_ts" => internal_ts,
+               "date_ts" => date_ts,
+               "size" => size,
+               "envelope_date" => date_h,
+               "envelope_subject" => subject,
+               "envelope_from_name" => from_addr["name"],
+               "envelope_from_adl" => nil,
+               "envelope_from_mailbox" => from_addr["mailbox"],
+               "envelope_from_host" => from_addr["host"],
+               "envelope_sender_name" => sender_addr["name"],
+               "envelope_sender_adl" => nil,
+               "envelope_sender_mailbox" => sender_addr["mailbox"],
+               "envelope_sender_host" => sender_addr["host"],
+               "envelope_reply_to_name" => reply_to_addr["name"],
+               "envelope_reply_to_adl" => nil,
+               "envelope_reply_to_mailbox" => reply_to_addr["mailbox"],
+               "envelope_reply_to_host" => reply_to_addr["host"],
+               "envelope_to_name" => to_addr["name"],
+               "envelope_to_adl" => nil,
+               "envelope_to_mailbox" => to_addr["mailbox"],
+               "envelope_to_host" => to_addr["host"],
+               "envelope_cc_name" => cc_addr["name"],
+               "envelope_cc_adl" => nil,
+               "envelope_cc_mailbox" => cc_addr["mailbox"],
+               "envelope_cc_host" => cc_addr["host"],
+               "envelope_bcc_name" => bcc_addr["name"],
+               "envelope_bcc_adl" => nil,
+               "envelope_bcc_mailbox" => bcc_addr["mailbox"],
+               "envelope_bcc_host" => bcc_addr["host"],
+               "envelope_in_reply_to" => in_reply_to,
+               "envelope_message_id" => message_id,
+               "body_structure" => body_structure,
+               "body_raw" => body_text,
+               "keywords" => "[]"}
+      node = @store.graph.add_node("Message", props)
+      @store.graph.add_edge(folder["folder_id"], node, "message", 1.0)
+      i = i + 1
+    end
+    # PRD core pin: 250 only after the message is committed (graph checkpoint
+    # + property save), never before.
+    @store.persist()
+    tcp_write(@fd, "250 OK message queued for delivery\r\n")
+    @mail_from = nil
+    @rcpts = []
+    return nil
+  end
+
+end

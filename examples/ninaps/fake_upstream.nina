@@ -1,0 +1,232 @@
+# fake_upstream.nina — scripted deterministic upstream IMAP server (N1 tests)
+# NOT for production: replays a fixed canned message set over the wire format
+# documented in imap_client.nina / imap_parser.nina. The server renders the
+# same token style as NINAPS (shared ImapParser; one token machinery, both
+# sides), so the fetcher's reply parsing is honest rather than copied.
+#
+# Usage:
+#   ./build/NINA-78 fake_upstream.nina <port> <uidvalidity> <count>
+# Message shape (deterministic, no clock):
+#   uid = i (1..count);  subject = "Weekly status <i>"
+#   internal_date = "30-Sep-2026 12:03:1<i%10> +0000"
+#   size = 1024 * i ;  seen = (i % 3 == 0) ; answered = (i % 4 == 0)
+#   flagged = (i % 5 == 0) ; draft = false ; recent = (i % 2 == 0)
+#   envelope: "2026-09-30 12:03:11|<subject>|Ada Lovelace|ada|example.net|
+#   Ada Lovelace|ada|example.net|Team|team|example.net||.dom|"
+# Slots: date|subject|from_name|from_mb|from_host|to_name|to_mb|to_host
+
+class FakeUpstreamConn
+  def handle
+    msg = actor_receive()
+    @fd = msg[0]
+    @uidvalidity = msg[1]
+    @count = msg[2]
+    @buffer = ""
+    @parser = ImapParser.new()
+    tcp_write(@fd, "* OK fake_upstream ready\r\n")
+    self.run()
+    tcp_close(@fd)
+    return nil
+  end
+
+  def run
+    while true
+      line = self.read_line()
+      if line == nil
+        return nil
+      end
+      if line.length == 0
+        next
+      end
+      tokens = @parser.tokenize(line)
+      if tokens.length == 0
+        next
+      end
+      tag = tokens[0]
+      verb = tokens[1]
+      self.dispatch(tag, verb, tokens)
+      if verb == "LOGOUT"
+        return nil
+      end
+    end
+  end
+
+  def read_line
+    while true
+      if @buffer.length > 0
+        parts = @buffer.split("\n")
+        if parts.length >= 2
+          line = parts[0]
+          rest = ""
+          j = 1
+          while j < parts.length
+            if j > 1
+              rest = rest + "\n"
+            end
+            rest = rest + parts[j]
+            j = j + 1
+          end
+          @buffer = rest
+          # strip trailing CR
+          if line.length > 0 && line == ""
+            return ""
+          end
+          parts2 = line.split("\r")
+          if parts2.length >= 2 && parts2[parts2.length - 1].length == 0
+            return parts2[0]
+          end
+          return line
+        end
+      end
+      chunk = tcp_read(@fd, 4096)
+      if chunk.length == 0
+        return nil
+      end
+      @buffer = @buffer + chunk
+    end
+  end
+
+  def dispatch(tag, verb, tokens)
+    # LOGIN <email> <password> -> OK UIDVALIDITY
+    if verb == "LOGIN"
+      tcp_write(@fd, tag + " OK UIDVALIDITY " + to_s(@uidvalidity) + "\r\n")
+      return nil
+    end
+    # UID FETCH <from>:<to> -> one untagged line per message + tagged OK
+    if verb == "UID" && tokens.length >= 4 && tokens[2] == "FETCH"
+      range = tokens[3]
+      parts = range.split(":")
+      if parts.length != 2
+        tcp_write(@fd, tag + " BAD [BADARGUMENTS] UID FETCH range bad\r\n")
+        return nil
+      end
+      from = parts[0].to_i
+      to_uid = 0
+      if parts[1] == "*"
+        to_uid = @count
+      else
+        to_uid = parts[1].to_i
+        if to_uid > @count
+          to_uid = @count
+        end
+      end
+      i = from
+      while i <= to_uid
+        if i >= 1
+          reply = self.fetch_reply(i)
+          tcp_write(@fd, reply + "\r\n")
+        end
+        i = i + 1
+      end
+      tcp_write(@fd, tag + " OK done\r\n")
+      return nil
+    end
+    if verb == "LOGOUT"
+      tcp_write(@fd, "* BYE fake signing off\r\n")
+      tcp_write(@fd, tag + " OK logout complete\r\n")
+      return nil
+    end
+    tcp_write(@fd, tag + " BAD [UNSUPPORTED] unknown fake command: " + verb + "\r\n")
+    return nil
+  end
+
+  def fetch_reply(uid)
+    m = self.message_for(uid)
+    flags = ""
+    first = true
+    if m["seen"] == true
+      flags = "\\Seen"
+      first = false
+    end
+    if m["answered"] == true
+      if first
+        flags = "\\Answered"
+        first = false
+      else
+        flags = flags + " \\Answered"
+      end
+    end
+    if m["flagged"] == true
+      if first
+        flags = "\\Flagged"
+        first = false
+      else
+        flags = flags + " \\Flagged"
+      end
+    end
+    envelope = m["envelope_date"] + "|" + m["subject"] + "|Ada Lovelace|ada|example.net|Ada Lovelace|ada|example.net"
+    return "* " + to_s(uid) + " FETCH (UID " + to_s(uid) + " FLAGS \"" + flags + "\" INTERNALDATE \"" + m["internal_date"] + "\" SIZE " + to_s(m["size"]) + " ENVELOPE \"" + envelope + "\")"
+  end
+
+  def message_for(uid)
+    subject = "Weekly status " + to_s(uid)
+    last_char = to_s(uid % 10)
+    internal_date = "30-Sep-2026 12:03:1" + last_char + " +0000"
+    return {
+      "uid" => uid,
+      "seen" => uid % 3 == 0,
+      "answered" => uid % 4 == 0,
+      "flagged" => uid % 5 == 0,
+      "deleted" => false,
+      "draft" => false,
+      "recent" => uid % 2 == 0,
+      "internal_date" => internal_date,
+      "size" => 1024 * uid,
+      "subject" => subject,
+      "envelope_date" => "2026-09-30 12:03:11",
+      "envelope_subject" => subject,
+      "envelope_from_name" => "Ada Lovelace",
+      "envelope_from_adl" => nil,
+      "envelope_from_mailbox" => "ada",
+      "envelope_from_host" => "example.net",
+      "envelope_sender_name" => "Ada Lovelace",
+      "envelope_sender_adl" => nil,
+      "envelope_sender_mailbox" => "ada",
+      "envelope_sender_host" => "example.net",
+      "envelope_reply_to_name" => nil,
+      "envelope_reply_to_adl" => nil,
+      "envelope_reply_to_mailbox" => nil,
+      "envelope_reply_to_host" => nil,
+      "envelope_to_name" => "Ada Lovelace",
+      "envelope_to_adl" => nil,
+      "envelope_to_mailbox" => "ada",
+      "envelope_to_host" => "example.net",
+      "envelope_cc_name" => nil,
+      "envelope_cc_adl" => nil,
+      "envelope_cc_mailbox" => nil,
+      "envelope_cc_host" => nil,
+      "envelope_bcc_name" => nil,
+      "envelope_bcc_adl" => nil,
+      "envelope_bcc_mailbox" => nil,
+      "envelope_bcc_host" => nil,
+      "envelope_in_reply_to" => nil,
+      "envelope_message_id" => nil
+    }
+  end
+end
+
+# --- top level: accept loop (same pattern as examples/regal.rb) ───────────
+args_list = args()
+port = 11550
+uidvalidity = 1727702401
+count = 10
+if args_list.length >= 1
+  port = args_list[0].to_i
+end
+if args_list.length >= 2
+  uidvalidity = args_list[1].to_i
+end
+if args_list.length >= 3
+  count = args_list[2].to_i
+end
+listener = tcp_listen(port)
+puts("fake_upstream listening on port " + to_s(port) + " (uidvalidity " + to_s(uidvalidity) + ", count " + to_s(count) + ")")
+while true
+  pret = tcp_poll(listener, 1)
+  if pret == true
+    conn = tcp_accept(listener)
+    h = actor_spawn("FakeUpstreamConn", "handle")
+    actor_send(h, [conn, uidvalidity, count])
+  end
+  actor_drain()
+end

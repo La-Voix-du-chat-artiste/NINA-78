@@ -28,6 +28,18 @@ typedef struct SpResolver {
     bool failed;
 } SpResolver;
 
+/* CP-80 : --infer (DISCOVERY §49) — inférence de types par slot. */
+static bool g_infer = false;
+
+void sp_resolve_set_infer(bool infer)
+{
+    g_infer = infer;
+}
+
+static uint8_t static_type(SpResolver *r, SpNodeId id, const uint8_t *st,
+                           size_t ns);
+static void infer_pass(SpResolver *r, SpNodeId id, uint8_t *st, size_t ns);
+
 static void fail_at(SpResolver *r, SpErrorCode code, uint32_t line,
                     uint32_t col, const char *fmt, ...)
 #if defined(__GNUC__)
@@ -737,7 +749,15 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "require",
                                                /* CP-75 : CLI */
                                                "args", "list_dir",
-                                               "read_line", "path_kind" };
+                                               "read_line", "path_kind",
+                                               /* CP-76 : crypto vendored */
+                                               "sha256_hex",
+                                               "pbkdf2_sha256_hex",
+                                               "hash_password",
+                                               "verify_password",
+                                               "aes256gcm_encrypt",
+                                               "aes256gcm_decrypt",
+                                               "random_bytes_hex" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {
@@ -856,6 +876,13 @@ static bool walk_expr(SpResolver *r, SpNodeId e, const SpScope *sc,
         if (strlen(nb) == 8 && memcmp(nb, "Property", 8) == 0) {
             n->op = (uint32_t)SP_RSLT_CLASS;
             n->ival = -4;
+            return true;
+        }
+        /* CP-78 : pseudo-classe native "Vector" (sentinelle -5,
+         * gérée dans eval.c : Vector.new(n)). */
+        if (strlen(nb) == 6 && memcmp(nb, "Vector", 6) == 0) {
+            n->op = (uint32_t)SP_RSLT_CLASS;
+            n->ival = -5;
             return true;
         }
         ci = sp_resolve_class_by_name(r->prog, sym);
@@ -1516,7 +1543,119 @@ static bool resolve_method_body(SpResolver *r, int32_t owner,
     /* met à jour l'entrée pré-enregistrée (placeholder de la passe 1) */
     r->prog->methods[slot].param_count = mi.param_count;
     r->prog->methods[slot].local_count = mi.local_count;
+    /* CP-80 : inférence de types par slot (--infer) */
+    if (g_infer) {
+        size_t ns = mi.param_count + mi.local_count;
+        uint8_t *st = sp_arena_alloc_array(r->arena, ns > 0 ? ns : 1,
+                                           sizeof(uint8_t));
+
+        if (st == NULL) {
+            fail_node(r, SP_ERR_OUT_OF_MEMORY, mn,
+                      "arene saturee (infer slot_types)");
+            return false;
+        }
+        memset(st, SP_ST_UNK, ns);
+        infer_pass(r, mnode, st, ns);
+        infer_pass(r, mnode, st, ns);
+        r->prog->methods[slot].slot_types = st;
+    }
     return true;
+}
+
+/* CP-80 : type statique d'une expression (inférence locale). */
+static uint8_t static_type(SpResolver *r, SpNodeId id, const uint8_t *st,
+                           size_t ns)
+{
+    SpAstNode *n = node_at(r, id);
+
+    if (n == NULL) {
+        return SP_ST_OTHER;
+    }
+    switch (n->kind) {
+    case SP_NODE_INT_LIT:
+        return SP_ST_INT;
+    case SP_NODE_FLOAT_LIT:
+        return SP_ST_DBL;
+    case SP_NODE_DEC_LIT:
+        return SP_ST_DEC;
+    case SP_NODE_STR_LIT:
+        return SP_ST_STR;
+    case SP_NODE_NAME:
+        if ((n->op == (uint32_t)SP_RSLT_LOCAL ||
+             n->op == (uint32_t)SP_RSLT_PARAM) && (size_t)n->ival < ns) {
+            uint8_t t = st[n->ival];
+
+            return t == SP_ST_UNK ? SP_ST_OTHER : t;
+        }
+        return SP_ST_OTHER;
+    case SP_NODE_UNARY:
+        return static_type(r, n->first_child, st, ns);
+    case SP_NODE_BINARY: {
+        uint8_t a = static_type(r, n->first_child, st, ns);
+        SpNodeId bid = n->first_child;
+        uint8_t b = static_type(r, node_at(r, bid)->next_sibling, st, ns);
+
+        if (a == SP_ST_OTHER || b == SP_ST_OTHER) {
+            return SP_ST_OTHER;
+        }
+        if (a == SP_ST_DEC || b == SP_ST_DEC) {
+            return SP_ST_DEC;
+        }
+        if (a == SP_ST_DBL || b == SP_ST_DBL) {
+            return SP_ST_DBL;
+        }
+        return SP_ST_INT;
+    }
+    case SP_NODE_METHOD_CALL:
+        if ((n->text_len == 6 && memcmp(n->text, "length", 6) == 0) ||
+            (n->text_len == 4 && memcmp(n->text, "size", 4) == 0)) {
+            return SP_ST_INT;
+        }
+        return SP_ST_OTHER;
+    default:
+        return SP_ST_OTHER;
+    }
+}
+
+static void infer_pass(SpResolver *r, SpNodeId id, uint8_t *st, size_t ns)
+{
+    SpAstNode *n = node_at(r, id);
+    SpNodeId k;
+
+    if (n == NULL) {
+        return;
+    }
+    if (n->kind == SP_NODE_ASSIGN) {
+        SpAstNode *t = node_at(r, n->first_child);
+        SpNodeId vid = n->first_child;
+
+        if (t != NULL && t->kind == SP_NODE_NAME &&
+            (t->op == (uint32_t)SP_RSLT_LOCAL ||
+             t->op == (uint32_t)SP_RSLT_PARAM) && (size_t)t->ival < ns) {
+            uint8_t vt = static_type(r, node_at(r, vid)->next_sibling, st,
+                                     ns);
+            uint8_t cur = st[t->ival];
+
+            if (cur == SP_ST_UNK) {
+                st[t->ival] = vt;
+            } else if (cur == SP_ST_OTHER || vt == SP_ST_OTHER) {
+                st[t->ival] = SP_ST_OTHER;
+            } else if (cur != vt) {
+                if (cur == SP_ST_STR || vt == SP_ST_STR) {
+                    st[t->ival] = SP_ST_OTHER;
+                } else {
+                    /* conflit numérique -> promotion la plus large */
+                    uint8_t rank[6] = {0, 1, 3, 4, 0, 0};
+
+                    st[t->ival] = rank[cur] > rank[vt] ? cur : vt;
+                }
+            }
+        }
+    }
+    for (k = n->first_child; k != SP_NODE_INVALID;
+         k = node_at(r, k)->next_sibling) {
+        infer_pass(r, k, st, ns);
+    }
 }
 
 /* ---------------------------------------------------------------- */

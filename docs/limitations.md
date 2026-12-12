@@ -189,3 +189,29 @@ utilisable dans ce document :
 - **LIM-064** (CP-63 : MasgPack, DISCOVERY.md §33) : sérialisation binaire façon MessagePack limitée aux types NINA-78 sérialisables (nil/bool/int64/float/décimal via ext8 0x01/string/array/hash à clés String) ; graph/objet/classe/bloc -> `SP_ERR_UNSUPPORTED`. Pas de compression ni streaming (LIM-048). Voir `src/masgpack.h`, `MASGPACK_CODING_PLAN.md`, `DEVLOG.md` CP-63.
 - **LIM-065** (CP-64 : Property, DISCOVERY.md §34) : `SP_VAL_PROPERTY` est un pointeur mutable de l'arène — **non copiable entre arènes** (`SP_COPY_UNSUPPORTED`, comme Graph CP-62) ; un seul acteur propriétaire par fichier (pas de lock inter-acteurs, la « transaction » est crash-safe via tmp+rename, pas concurrente). `Property#transaction { |t| ... }` exige un bloc attaché : **AST uniquement** (LIM-047 en bytecode). `[]=` et `delete` sauvegardent automatiquement (mode PStore hors transaction) : une valeur non sérialisable (graph/objet/classe/bloc) échoue au save avec `SP_ERR_UNSUPPORTED`. Fichier = `PRP1` + MasgPack (CP-63) : relu entièrement à l'ouverture, pas d'index secondaire. Voir `src/property.h`, `PROPERTY_CODING_PLAN.md`, `DEVLOG.md` CP-64.
 - **LIM-066** (CP-64 : arène à croissance automatique) : par défaut l'arène démarre à 64 Mo et croît automatiquement (×2) jusqu'à 256 Mo (`--heap-max-bytes=N`) ; `--heap-bytes=N` fige le plafond à N (comportement strict). La croissance ne change pas la discipline monotone (aucun free individuel) : le RSS peut atteindre le plafond sur les grosses charges (310k entrées Property ≈ 182 Mo). Arènes d'acteurs : plafond strict (`--actor-heap-bytes`), jamais de croissance auto. Voir `src/arena.h` (`sp_arena_set_max`), `DEVLOG.md` CP-64.
+- **LIM-067** (CP-78 : Vector, DISCOVERY.md §46) : `SP_VAL_VECTOR` est un
+  buffer mutable de l'arène — **non copiable entre arènes**
+  (`SP_COPY_UNSUPPORTED`, comme Graph LIM-063 / Property LIM-065) ; un
+  Vector appartient à un seul acteur. Taille fixe (`v[len] = x` ->
+  `SP_ERR_INDEX`, pas d'append). Sérialisable en MasgPack (ext 0x02) donc
+  persistable via Property. Pas de NEON explicite (CP-79). Voir
+  `src/vector.h`, `plans/VECTOR_CODING_PLAN.md`, `DEVLOG.md` CP-78.
+- **LIM-068** (CP-79 : AOT C partiel, DISCOVERY.md §48) : seules les
+  méthodes « chaudes » eligibles (boucles while, arith/index/appels
+  simples) sont compilées en C natif via `compile --aot` ; tout le reste
+  (acteurs, blocs, hash/property, contrats) retombe sur le VM. Index
+  `String#[]` en AOT retourne l'octet en entier (pas de String 1-car).
+  Voir `src/aot.h`, `plans/AOT_HOT_CODING_PLAN.md`, `DEVLOG.md` CP-79.
+- **LIM-069** (CP-80 : --infer, DISCOVERY.md §49) : l'inférence de types
+  par slot ne spécialise que les opérateurs binaires dont les 2 opérandes
+  sont des slots inférés (INT/DOUBLE) ; index, appels, params non
+  assignés -> OTHER (fallback générique, sémantique identique).
+  Gain mesuré marginal sur les boucles (le dispatch domine) — l'AOT
+  (CP-79) reste la voie perf. Voir `plans/INFER_CODING_PLAN.md`.
+- **LIM-070** (CP-81 : backend LLVM AOT, DISCOVERY.md §50) : build
+  optionnel `make NINA78_LLVM=1` ; `compile --llvm` traduit les méthodes
+  éligibles en IR LLVM (arith I64/F64 inline, index Array inline) avec
+  fallback VM par méthode ; acteurs/blocs/hash/property/NEW non
+  traduits. Sur le bench Levenshtein, --llvm (150 ms) reste sous le
+  bytecode (78 ms) à cause des appels runtime non inlinés — l'AOT C
+  (CP-79, 7 ms) reste la voie perf. Voir `src/llvmaot.h`.

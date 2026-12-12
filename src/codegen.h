@@ -56,6 +56,12 @@ typedef enum {
     OP_PUSH_DEC,       /* CP-48 : u64 mantissa décimale (échelle 10^9) */
     OP_HASH_LIT,       /* CP-49 : u32 n paires (2n valeurs sur la pile) */
     OP_PUSH_FLOAT,     /* CP-60 : u64 bits du double IEEE 754 */
+    /* CP-80 : opcodes spécialisés émis sous --infer quand les 2 opérandes
+     * sont inférés INT (I64) ou DOUBLE (F64) ; le bcvm vérifie quand même
+     * les tags à l'exécution et retombe sur l'opcode générique sinon. */
+    OP_ADD_I64, OP_SUB_I64, OP_MUL_I64,
+    OP_LT_I64, OP_LE_I64, OP_GT_I64, OP_GE_I64, OP_EQ_I64,
+    OP_ADD_F64, OP_SUB_F64, OP_MUL_F64,
     OP_KIND_COUNT
 } SpOp;
 
@@ -82,8 +88,11 @@ typedef struct SpBytecode {
     size_t block_count, block_cap;
 } SpBytecode;
 
-/* Traduit le programme résolu en bytecode. false -> diagnostic. */
+/* Traduit le programme résolu en bytecode. false -> diagnostic.
+ * CP-80 : infer=true -> opcodes spécialisés I64/F64 quand les opérandes
+ * sont inférés (slot_types de SpMethodInfo). */
 bool sp_codegen_emit(SpArena *arena, SpDiag *diag, SpAst *ast,
-                     SpNodeId program, SpProgram *prog, SpBytecode *out);
+                     SpNodeId program, SpProgram *prog, SpBytecode *out,
+                     bool infer);
 
 #endif

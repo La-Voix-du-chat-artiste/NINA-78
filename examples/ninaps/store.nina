@@ -1,0 +1,295 @@
+# store.nina — NINAPS store layer (N0/N1)
+# Property (mailboxes, folders meta) + Graph (dossiers/messages, CP-66 WAL).
+# One construct per concept, per PRD §7.5/§7.6:
+#   ensure_inbox  — single "where does mail for this mailbox land" answer
+#   flag_columns  — single flag→column mapping shared by SMTP/fetcher/STORE
+#   uid_next      — monotone UID allocator (folder → uidnext)
+
+class Store
+  def initialize(graph_path, property_path)
+    require graph_path_non_empty: graph_path != nil && graph_path.length > 0
+    require property_path_non_empty: property_path != nil && property_path.length > 0
+    @graph = Graph.open(graph_path)
+    @property = Property.new(property_path)
+  end
+
+  # arena-owned Graph handle (fetcher/STI use in the SAME actor only)
+  def graph
+    return @graph
+  end
+
+  # arena-owned Property handle
+  def property
+    return @property
+  end
+
+  # ---- inbox --------------------------------------------------------------
+  # ensure_inbox(email) -> {"folder_id" => id, "mailbox" => id,
+  #                          "name" => "INBOX", "uidvalidity" => int,
+  #                          "uidnext" => int, "active" => bool}
+  # Creates the folder node + property meta if missing (idempotent).
+  def ensure_folder(email, name)
+    require email_non_empty: email != nil && email.length > 0
+    require name_non_empty: name != nil && name.length > 0
+    key = "folder:" + email + ":" + name
+    existing = @property[key]
+    if existing != nil
+      return existing
+    end
+    mnode = -1
+    mailboxes = @graph.find("Mailbox")
+    i = 0
+    while i < mailboxes.length
+      n = @graph.node(mailboxes[i])
+      if n["email"] == email
+        mnode = mailboxes[i]
+      end
+      i = i + 1
+    end
+    if mnode < 0
+      return nil
+    end
+    folder = @graph.add_node("Folder", {"email" => email, "name" => name})
+    @graph.add_edge(mnode, folder, "folder", 1.0)
+    # PRD §7.4: UIDVALIDITY is generated at folder creation. NINA-78 has no
+    # CSPRNG; clock_ms() modulo 2^31 is unique enough for a local cache and
+    # is never reused within this installation. (The pinned fixture keeps the
+    # deterministic 1727702401; only newly created folders use this.)
+    uidvalidity = (clock_ms() % 2147483648) + 1
+    uidnext = 1
+    meta = {"folder_id" => folder, "mailbox" => mnode, "name" => name,
+            "uidvalidity" => uidvalidity, "uidnext" => uidnext, "active" => true}
+    @property[key] = meta
+    return meta
+  end
+
+  def ensure_inbox(email)
+    return self.ensure_folder(email, "INBOX")
+  end
+
+  # folder meta by email+name, nil if missing
+  def folder(email, name)
+    key = "folder:" + email + ":" + name
+    return @property[key]
+  end
+
+  # list of active folder metas for a mailbox
+  def folders_for(email)
+    out = []
+    folders = @graph.find("Folder")
+    i = 0
+    while i < folders.length
+      fid = folders[i]
+      node = @graph.node(fid)
+      if node["email"] == email
+        meta = @property["folder:" + email + ":" + node["name"]]
+        if meta != nil && meta["active"] == true
+          out.push(meta)
+        end
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  # ---- durability --------------------------------------------------------
+  # checkpoint the graph (snapshot + WAL truncate) and save the property file.
+  # Called by every write path before the tagged completion response is sent.
+  def persist
+    @graph.checkpoint
+    @property.save
+    return nil
+  end
+
+  # list of SUBSCRIBED (active) folder metas for a mailbox
+  def folders_subscribed(email)
+    out = []
+    folders = @graph.find("Folder")
+    i = 0
+    while i < folders.length
+      fid = folders[i]
+      node = @graph.node(fid)
+      if node["email"] == email
+        meta = @property["folder:" + email + ":" + node["name"]]
+        if meta != nil && meta["active"] == true && @property["subscribed:" + email + ":" + node["name"]] != false
+          out.push(meta)
+        end
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  # ---- flags --------------------------------------------------------------
+  def flag_columns
+    return {"\\Answered" => "answered", "\\Flagged" => "flagged",
+            "\\Deleted" => "deleted", "\\Seen" => "seen",
+            "\\Draft" => "draft"}
+  end
+
+  def columns_for(flags)
+    colmap = self.flag_columns
+    out = []
+    i = 0
+    while i < flags.length
+      col = colmap[flags[i]]
+      if col != nil
+        out.push(col)
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  # ---- uid allocation -----------------------------------------------------
+  def uid_next(email, name)
+    meta = self.folder(email, name)
+    if meta == nil
+      return nil
+    end
+    return meta["uidnext"]
+  end
+
+  def allocate_uid(email, name)
+    meta = self.ensure_folder(email, name)
+    meta2 = meta
+    newnext = meta2["uidnext"]
+    meta2["uidnext"] = newnext + 1
+    @property["folder:" + email + ":" + meta2["name"]] = meta2
+    return newnext
+  end
+
+  def message_count(folder_id)
+    msgs = @graph.find("Message")
+    count = 0
+    i = 0
+    while i < msgs.length
+      m = @graph.node(msgs[i])
+      if m["folder_id"] == folder_id
+        count = count + 1
+      end
+      i = i + 1
+    end
+    return count
+  end
+
+  def message_ids_in(folder_id)
+    msgs = @graph.find("Message")
+    out = []
+    i = 0
+    while i < msgs.length
+      m = @graph.node(msgs[i])
+      if m["folder_id"] == folder_id
+        out.push(msgs[i])
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  # first unseen msn (message number); 0 if none unseen.
+  # Graph order = insertion order = uid ascending for live mailboxes,
+  # so the fast path is one linear pass; bubble sort is the slow path.
+  def first_unseen_msn(folder_id)
+    ids = self.live_ids_in(folder_id)
+    sorted = self.ids_sorted_by_uid(ids)
+    msn = 0
+    i = 0
+    while i < sorted.length
+      msn = msn + 1
+      n = @graph.node(sorted[i])
+      if n["seen"] != true
+        return msn
+      end
+      i = i + 1
+    end
+    return 0
+  end
+
+  def recent_count(folder_id)
+    ids = self.message_ids_in(folder_id)
+    count = 0
+    i = 0
+    while i < ids.length
+      n = @graph.node(ids[i])
+      if n["deleted"] != true && n["recent"] == true
+        count = count + 1
+      end
+      i = i + 1
+    end
+    return count
+  end
+
+  def graph_node(id)
+    require id_non_negative: id >= 0
+    return @graph.node(id)
+  end
+
+  def exists_count(folder_id)
+    return self.message_ids_in(folder_id).length
+  end
+
+  # number of messages without the \Seen flag (RFC 3501 §6.3.10 UNSEEN)
+  def unseen_count(folder_id)
+    ids = self.message_ids_in(folder_id)
+    count = 0
+    i = 0
+    while i < ids.length
+      n = @graph.node(ids[i])
+      if n["seen"] != true
+        count = count + 1
+      end
+      i = i + 1
+    end
+    return count
+  end
+
+  def mailbox_for(email)
+    require email_non_empty: email != nil && email.length > 0
+    key = "mailbox:" + email
+    return @property[key]
+  end
+
+  def live_ids_in(folder_id)
+    require folder_id_non_negative: folder_id >= 0
+    return self.message_ids_in(folder_id)
+  end
+
+  # Return ids in uid-ascending order. Insertion order is usually already
+  # ascending, which is one linear pass; fallback is an insertion sort.
+  def ids_sorted_by_uid(ids)
+    out = []
+    i = 0
+    while i < ids.length
+      out.push(ids[i])
+      i = i + 1
+    end
+    if out.length < 2
+      return out
+    end
+    already_sorted = true
+    i = 0
+    while i < out.length - 1
+      if @graph.node(out[i])["uid"] > @graph.node(out[i + 1])["uid"]
+        already_sorted = false
+        break
+      end
+      i = i + 1
+    end
+    if already_sorted
+      return out
+    end
+    j = 1
+    while j < out.length
+      k = j
+      while k > 0 && @graph.node(out[k - 1])["uid"] > @graph.node(out[k])["uid"]
+        t = out[k - 1]
+        out[k - 1] = out[k]
+        out[k] = t
+        k = k - 1
+      end
+      j = j + 1
+    end
+    return out
+  end
+end

@@ -1,2 +1,1 @@
-s = "ab"
-puts(s[0])
+puts("a".foo)

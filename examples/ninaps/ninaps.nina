@@ -1,0 +1,252 @@
+# ninaps.nina — NINAPS entry point (N0: serve + mailbox add/list/doctor/health)
+# Usage (positional args, CP-75 style):
+#   ./build/NINA-78 ninaps.nina serve <port> <graph> <property>
+#   ./build/NINA-78 ninaps.nina mailbox add <email> <password> <graph> <property>
+#   ./build/NINA-78 ninaps.nina mailbox list <graph> <property>
+#   ./build/NINA-78 ninaps.nina doctor <graph> <property>
+#   ./build/NINA-78 ninaps.nina health <graph> <property>
+
+class NinapsCli
+  def cmd_health(args_list)
+    graph_path = "tmp/ninaps_fixture.ngb"
+    property_path = "tmp/ninaps_fixture.prp"
+    if args_list.length >= 2
+      graph_path = args_list[1]
+    end
+    if args_list.length >= 3
+      property_path = args_list[2]
+    end
+    g = Graph.open(graph_path)
+    p = Property.new(property_path)
+    puts("health: graph=" + graph_path + " (" + to_s(g.size[0]) + " nodes) property=" + property_path + " (" + to_s(p.size) + " keys)")
+    return nil
+  end
+
+  def cmd_doctor(args_list)
+    graph_path = "tmp/ninaps_fixture.ngb"
+    property_path = "tmp/ninaps_fixture.prp"
+    if args_list.length >= 2
+      graph_path = args_list[1]
+    end
+    if args_list.length >= 3
+      property_path = args_list[2]
+    end
+    g = Graph.open(graph_path)
+    p = Property.new(property_path)
+    puts("doctor: nodes=" + to_s(g.size[0]) + " edges=" + to_s(g.size[1]) + " property_keys=" + to_s(p.size))
+    mailboxes = g.find("Mailbox")
+    puts("mailboxes: " + to_s(mailboxes.length))
+    i = 0
+    while i < mailboxes.length
+      node = g.node(mailboxes[i])
+      puts("  - " + node["email"])
+      i = i + 1
+    end
+    return nil
+  end
+
+  def cmd_mailbox(args_list)
+    require args_non_empty: args_list != nil && args_list.length >= 2
+    sub = ""
+    if args_list.length >= 2
+      sub = args_list[1]
+    end
+    if sub == "add"
+      email = ""
+      password = ""
+      graph_path = "tmp/ninaps_fixture.ngb"
+      property_path = "tmp/ninaps_fixture.prp"
+      if args_list.length >= 4
+        email = args_list[2]
+        password = args_list[3]
+      end
+      if args_list.length >= 5
+        graph_path = args_list[4]
+      end
+      if args_list.length >= 6
+        property_path = args_list[5]
+      end
+      if email.length == 0 || password.length == 0
+        puts("usage: mailbox add <email> <password> <graph> <property>")
+        return nil
+      end
+      # One Store instance for the whole operation — the graph handle is
+      # arena-owned and must be consistent within this actor. (The store
+      # handle and any other handle opened at the same time would not see
+      # each other's un-checkpointed mutations.)
+      store = Store.new(graph_path, property_path)
+      mnode = store.graph.add_node("Mailbox", {"email" => email})
+      # Honest limitation: NINA-78 exposes no crypto primitive (no hash, no
+      # CSPRNG, no AES). The plaintext password is stored in the property file
+      # as the documented N0/N1 interim; the real one-way hash + AES-256-GCM
+      # pin lives in the PRD §6.3/§12 (M4 scope) and needs a host-side library.
+      store.property["mailbox:" + email] = {"email" => email, "password" => password}
+      # provision INBOX in the same operation (PRD §7.5) through the shared
+      # store path — idempotent, UIDVALIDITY generated at creation (§7.4)
+      folder = store.ensure_inbox(email)
+      store.persist()
+      puts("mailbox added: " + email)
+      return nil
+    end
+    if sub == "list"
+      graph_path = "tmp/ninaps_fixture.ngb"
+      if args_list.length >= 3
+        graph_path = args_list[2]
+      end
+      g = Graph.open(graph_path)
+      mailboxes = g.find("Mailbox")
+      i = 0
+      while i < mailboxes.length
+        node = g.node(mailboxes[i])
+        puts(node["email"])
+        i = i + 1
+      end
+      return nil
+    end
+    puts("unknown mailbox subcommand: " + sub)
+    return nil
+  end
+
+  def cmd_sync(args_list)
+    email = ""
+    graph_path = "tmp/ninaps_fixture.ngb"
+    property_path = "tmp/ninaps_fixture.prp"
+    host = "127.0.0.1"
+    port = 11550
+    if args_list.length >= 2
+      email = args_list[1]
+    end
+    if args_list.length >= 3
+      graph_path = args_list[2]
+    end
+    if args_list.length >= 4
+      property_path = args_list[3]
+    end
+    if args_list.length >= 5
+      host = args_list[4]
+    end
+    if args_list.length >= 6
+      port = args_list[5].to_i
+    end
+    if email.length == 0
+      puts("usage: sync <email> <graph> <property> <host> <port>")
+      return nil
+    end
+    g = Graph.open(graph_path)
+    found = false
+    mailboxes = g.find("Mailbox")
+    i = 0
+    while i < mailboxes.length
+      node = g.node(mailboxes[i])
+      if node["email"] == email
+        found = true
+        break
+      end
+      i = i + 1
+    end
+    if found == false
+      puts("sync: unknown mailbox " + email)
+      return nil
+    end
+    h = actor_spawn("Fetcher", "handle")
+    actor_send(h, [email, graph_path, property_path, host, port])
+    actor_drain()
+    return nil
+  end
+
+  def cmd_serve(args_list)
+    port = 1143
+    graph_path = "tmp/ninaps_fixture.ngb"
+    property_path = "tmp/ninaps_fixture.prp"
+    if args_list.length >= 2
+      port = args_list[1].to_i
+    end
+    if args_list.length >= 3
+      graph_path = args_list[2]
+    end
+    if args_list.length >= 4
+      property_path = args_list[3]
+    end
+    host = "127.0.0.1"
+    upstream_port = 11550
+    sync_interval = 30000
+    smtp_port = 0
+    if args_list.length >= 5
+      host = args_list[4]
+    end
+    if args_list.length >= 6
+      upstream_port = args_list[5].to_i
+    end
+    if args_list.length >= 7
+      sync_interval = args_list[6].to_i
+    end
+    if args_list.length >= 8
+      smtp_port = args_list[7].to_i
+    end
+    listener = tcp_listen(port)
+    puts("ninaps IMAP listening on port " + to_s(port))
+    smtp_listener = nil
+    if smtp_port > 0
+      smtp_listener = tcp_listen(smtp_port)
+      puts("ninaps SMTP listening on port " + to_s(smtp_port))
+    end
+    last_sync = clock_ms()
+    while true
+      pret = tcp_poll(listener, 1)
+      if pret == true
+        conn = tcp_accept(listener)
+        h = actor_spawn("ImapSession", "handle")
+        actor_send(h, [conn, graph_path, property_path])
+      end
+      if smtp_port > 0
+        pret2 = tcp_poll(smtp_listener, 1)
+        if pret2 == true
+          conn2 = tcp_accept(smtp_listener)
+          h2 = actor_spawn("SmtpSession", "handle")
+          actor_send(h2, [conn2, graph_path, property_path])
+        end
+      end
+      if clock_ms() - last_sync >= sync_interval
+        last_sync = clock_ms()
+        g = Graph.open(graph_path)
+        mailboxes = g.find("Mailbox")
+        i = 0
+        while i < mailboxes.length
+          node = g.node(mailboxes[i])
+          email = node["email"]
+          h = actor_spawn("Fetcher", "handle")
+          actor_send(h, [email, graph_path, property_path, host, upstream_port])
+          i = i + 1
+        end
+      end
+      actor_drain()
+    end
+  end
+end
+
+# --- main -------------------------------------------------------------------
+args_list = args()
+sub = ""
+if args_list.length >= 1
+  sub = args_list[0]
+end
+cli = NinapsCli.new()
+if sub == "serve"
+  cli.cmd_serve(args_list)
+elsif sub == "mailbox"
+  cli.cmd_mailbox(args_list)
+elsif sub == "doctor"
+  cli.cmd_doctor(args_list)
+elsif sub == "sync"
+  cli.cmd_sync(args_list)
+elsif sub == "health"
+  cli.cmd_health(args_list)
+else
+  puts("usage: ninaps.nina <serve|mailbox|doctor|health> ...")
+  puts("  serve <port> <graph> <property>")
+  puts("  mailbox add <email> <password> <graph> <property>")
+  puts("  mailbox list <graph> <property>")
+  puts("  doctor <graph> <property>")
+  puts("  health <graph> <property>")
+  puts("  sync <email> <graph> <property> <host> <port>  (one pass)")
+end

@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "actor.h"
+#include "aot.h"
 #include "builtins.h"
 #include "checked.h"
 #include "decimal.h"
@@ -24,6 +25,7 @@
 #include "object.h"
 #include "parser.h"
 #include "property.h"
+#include "vector.h"
 #include "resolve.h"
 
 /* ---------------------------------------------------------------- */
@@ -616,10 +618,37 @@ static bool eval_index_read(SpEval *ev, const SpAstNode *n,
             return true;
         }
     }
+    if (recv.tag == SP_VAL_VECTOR) { /* CP-78 : v[i] -> Float ou nil */
+        SpVector *vec;
+        int64_t vi;
+        double dv;
+
+        if (!sp_value_as_vector(recv, &vec) ||
+            !value_as_int(ev, n, idx, &vi)) {
+            return false;
+        }
+        if (sp_vector_get(vec, vi, &dv) == SP_INDEX_OUT_OF_BOUNDS) {
+            *out = sp_value_nil();
+        } else {
+            *out = sp_value_float(dv);
+        }
+        return true;
+    }
     if (recv.tag == SP_VAL_STRING) {
-        fail_node(ev, SP_ERR_UNSUPPORTED, n,
-                  "String#[] non supporte (MVP)");
-        return false;
+        /* CP-76 : String#[] -> caractère (1 octet) ou nil hors bornes */
+        SpBuiltinStatus st;
+        bool ok = false;
+
+        st = sp_builtin_dispatch(ev->arena, ev->diag, "[]", 2, true, recv,
+                                 &idx, 1, n->line, n->col, out, &ok,
+                                 ev->actors, ev->current_actor, ev->ast,
+                                 SP_NODE_INVALID);
+        if (st == SP_BUILTIN_NONE) {
+            fail_node(ev, SP_ERR_UNSUPPORTED, n,
+                      "String#[] non supporte (MVP)");
+            return false;
+        }
+        return st == SP_BUILTIN_DONE && ok;
     }
     fail_node(ev, SP_ERR_TYPE, n, "tableau attendu pour l'indexation");
     return false;
@@ -686,6 +715,34 @@ static bool eval_index_write(SpEval *ev, const SpAstNode *n,
             }
             return true;
         }
+    }
+    if (recv.tag == SP_VAL_VECTOR) { /* CP-78 : v[i] = x, taille fixe */
+        SpVector *vec;
+        int64_t vi;
+        double dv;
+
+        if (!sp_value_as_vector(recv, &vec) ||
+            !value_as_int(ev, n, idx, &vi)) {
+            return false;
+        }
+        if (v.tag == SP_VAL_FLOAT) {
+            dv = v.as.floating;
+        } else if (v.tag == SP_VAL_INT) {
+            dv = (double)v.as.integer;
+        } else if (v.tag == SP_VAL_DECIMAL) { /* CP-48 : littéraux 1.5 */
+            dv = (double)v.as.decimal / (double)SP_DEC_SCALE;
+        } else {
+            fail_node(ev, SP_ERR_TYPE, n,
+                      "Vector#[]= attend un Float, Decimal ou Integer");
+            return false;
+        }
+        if (sp_vector_set(vec, vi, dv) != SP_INDEX_OK) {
+            fail_node(ev, SP_ERR_INDEX, n,
+                      "index hors bornes en ecriture (Vector taille %zu)",
+                      vec->len);
+            return false;
+        }
+        return true;
     }
     if (!sp_value_as_array(recv, &arr)) {
         if (recv.tag == SP_VAL_STRING) {
@@ -1148,6 +1205,16 @@ static bool dispatch_object(SpEval *ev, const SpAstNode *n,
                   sym_name(ev, sym), sym_name(ev, self->klass->name));
         return false;
     }
+    /* CP-79 : méthode AOT C enregistrée -> appel direct, sans interpréter */
+    {
+        SpAotFn aot = sp_aot_find(sym_name(ev, self->klass->name),
+                                   sym_name(ev, sym));
+
+        if (aot != NULL) {
+            *out = aot(ev->arena, sp_value_object(self), args, argc);
+            return true;
+        }
+    }
     return call_method(ev, &ev->prog->methods[(size_t)mi_idx], self,
                        args, argc, out, n, false);
 }
@@ -1378,6 +1445,29 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
                       n->text != NULL ? n->text : "");
             return false;
         }
+        /* CP-78 : sentinelle -5 = pseudo-classe "Vector" :
+         * Vector.new(n) -> builtin "Vector" sans récepteur. */
+        if (recv->ival == -5) {
+            SpValue *args = NULL;
+            SpBuiltinStatus st;
+            bool ok = false;
+
+            if (argc > 0 && !eval_args(ev, n, 1, argc, &args)) {
+                return false;
+            }
+            st = sp_builtin_dispatch(ev->arena, ev->diag, "Vector", 6,
+                                     false, sp_value_nil(), args, argc,
+                                     n->line, n->col, out, &ok, ev->actors,
+                                     ev->current_actor, ev->ast, n->block);
+            if (st == SP_BUILTIN_NONE) {
+                fail_node(ev, SP_ERR_NAME, n,
+                          "methode 'Vector.%.*s' inconnue (new seul)",
+                          n->text != NULL ? (int)n->text_len : 0,
+                          n->text != NULL ? n->text : "");
+                return false;
+            }
+            return st == SP_BUILTIN_ARITY ? false : ok;
+        }
         /* CP-62 : sentinelle -2 = pseudo-classe "Graph" (natif C). */
         if (recv->ival == -2) {
             if (n->text_len == 3 && memcmp(n->text, "new", 3) == 0) {
@@ -1505,7 +1595,8 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
             sp_value_as_string(recv_val, &str) ||
             recv_val.tag == SP_VAL_HASH ||
             recv_val.tag == SP_VAL_GRAPH || /* CP-62 */
-            recv_val.tag == SP_VAL_PROPERTY) { /* CP-64 */
+            recv_val.tag == SP_VAL_PROPERTY || /* CP-64 */
+            recv_val.tag == SP_VAL_VECTOR) { /* CP-78 */
             /* méthodes natives String/Array (CP-10) : table unique,
              * arité vérifiée avant tout appel de fn */
             SpValue *args = NULL;

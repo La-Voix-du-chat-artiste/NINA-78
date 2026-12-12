@@ -62,6 +62,14 @@ typedef enum {
     SP_RSLT_OLD         /* OLD   : capture old(expr) */
 } SpResolveKind;
 
+/* CP-80 : types inférés par slot (--infer, DISCOVERY §49). */
+#define SP_ST_UNK   0
+#define SP_ST_INT   1
+#define SP_ST_DBL   2
+#define SP_ST_DEC   3
+#define SP_ST_STR   4
+#define SP_ST_OTHER 5
+
 typedef struct SpMethodInfo {
     uint32_t name;      /* symbole interné */
     int32_t owner;      /* index de classe propriétaire */
@@ -69,6 +77,8 @@ typedef struct SpMethodInfo {
     const SpAst *ast;   /* CP-74 : AST d'où vient la méthode (require) */
     size_t param_count;
     size_t local_count; /* slots de locales (hors paramètres) */
+    uint8_t *slot_types; /* CP-80 : param_count+local_count entrées,
+                          * NULL si --infer inactif */
 } SpMethodInfo;
 
 typedef struct SpClassInfo {
@@ -121,6 +131,10 @@ typedef struct SpProgram {
  * false : diagnostic enregistré dans diag, *out inchangé. */
 bool sp_resolve(SpArena *arena, SpDiag *diag, SpAst *ast,
                 SpNodeId program, SpProgram *out);
+
+/* CP-80 : active l'inférence de types par slot (--infer) pour les
+ * prochains appels à sp_resolve/sp_resolve_into. */
+void sp_resolve_set_infer(bool infer);
 
 /* CP-74 (require) : résout un programme SUPPLÉMENTAIRE dans un SpProgram
  * existant (table d'internage partagée, classes/méthodes ajoutées en

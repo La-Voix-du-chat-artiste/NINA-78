@@ -11,6 +11,7 @@
 #include <stdlib.h>
 
 #include "actor.h"
+#include "aot.h"
 #include "bcvm.h"
 #include "codegen.h"
 #include "embed.h"
@@ -20,6 +21,15 @@
 int sp_run_source(const char *source, const char *name,
                   const SpVmOptions *opts, bool dump_ast)
 {
+    return sp_run_source_mode(source, name, opts, dump_ast, false);
+}
+
+/* CP-79 : idem + enregistre la table AOT avant le run (DISCOVERY §48). */
+int sp_run_source_aot(const char *source, const char *name,
+                       const SpVmOptions *opts, bool dump_ast,
+                       const SpAotMethod *aot_table, size_t aot_count)
+{
+    sp_aot_register(aot_table, aot_count);
     return sp_run_source_mode(source, name, opts, dump_ast, false);
 }
 
@@ -99,7 +109,7 @@ int sp_run_source_native(const char *source, const char *name,
         bool ok;
 
         if (!sp_codegen_emit(&vm.arena, &vm.diag, &ast, program,
-                             &prog_table, &bc)) {
+                             &prog_table, &bc, opts->infer)) {
             code = vm.diag.code;
             (void)fflush(stdout);
             sp_diag_print(stderr, name, &vm.diag);

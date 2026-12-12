@@ -2062,3 +2062,494 @@ Classe `Cli` (parse argv, dispatch) :
    stdin ; sinon lecture ligne via `read_file("/dev/stdin")` ou builtin
    à ajouter, à scoping dans le plan de codage).
 4. `checkout` de branche (duplication de nœuds Line, §39.3).
+
+## 43 — NINAPS (ex-NIMAPS) : un serveur mail « SMTP-in, IMAP-out » en NINA-78 (depuis plans/NINAPS_PRD.md)
+
+### 43.0 Source et intention
+
+`plans/NINAPS_PRD.md` (1047 lignes) est un PRD complet — rédigé pour un
+binaire **Nim** « façon JZyr » — d'un serveur mail qui fusionne Postfix
+(réception SMTP, RFC 5321) et Dovecot (service IMAP, RFC 3501) en un seul
+processus sur un seul fichier SQLite. Cette discovery ne réécrit pas le PRD :
+elle se demande **ce que NINAPS devient porté sur NINA-78**, c'est-à-dire
+quels pans du PRD sont déjà couverts par le langage, lesquels sont des
+briques neuves à écrire *en NINA-78*, et lesquels restent hors de portée
+(TLS, hash bcrypt, etc.). Rappel du PRD : deux portes d'entrée (SMTP :25 en
+MX direct, ou fetcher IMAP qui tire depuis un upstream), un stockage
+unique, une porte de sortie IMAP4rev1 (993/143) servie aux clients — et
+**jamais d'envoi** (pas de SMTP sortant, pas de relais).
+
+### 43.1 Ce que NINA-78 couvre déjà (mapping PRD → langage)
+
+| Exigence PRD | Couverture NINA-78 |
+|---|---|
+| Un process, boucle événementielle, un port par protocole | `tcp_listen/accept/read/write/close`, `tcp_poll`, `--io=reactor` (IO non bloquantes façon Node) |
+| « Un acteur par connexion » (le modèle GCOS 8) | Natif : REGAL pose déjà **un acteur par connexion TCP** ; `actor_spawn/send/receive`, fork-per-actor + supervision pour la parallélisation puma-style |
+| Stockage « un seul fichier », backup = copier un fichier | `Property` (CP-64) : persistance clé-valeur transactionnelle adossée à MasgPack, WAL implicite — 276 ms / 310k entrées vs ~295 ms PStore CRuby. Le « mail.sqlite » devient un fichier `Property` (ou un `Graph` persistant CP-66 pour les dossiers/messages avec historique `.ghist`) |
+| Sérialisation binaire des messages | `MasgPack` (CP-63) : encode/decode des types NINA-78, poseur direct du blob RFC 5322 + métadonnées |
+| Recherche plein texte (SEARCH → SQL) | Pas de SQL en NINA-78 : SEARCH se compile en balayage sur les colonnes dénormalisées de `Property`/`Graph` (coût acceptable à l'échelle « cache », comme le PRD le prévoit pour BODY/TEXT) |
+| Bus d'événements fetcher → sessions (EXISTS/EXPUNGE/FETCH) | Le scheduler acteurs *est* le bus : `actor_send` vers les acteurs session SELECTed ; IDLE = `actor_receive` bloquant sur la mailbox de la session |
+| CLI admin (`mailbox add/list/remove`, `doctor`, `health`) | `args()`, `read_line()`, `list_dir()`, `path_kind()` (CP-75) + `require` (CP-74) : CLI complète faisable en pur NINA-78, façon `examples/ruckblick.nina` |
+| Déploiement « un binaire » | `NINA-78 compile` (C, 184 Ko) ou `--bytecode` (`.nbc` < 1 Ko) + `--native-arm64` |
+
+### 43.2 Ce qu'il faut écrire en NINA-78 (briques neuves, en pur .rb)
+
+1. **Parser IMAP/SMTP** (le cœur du produit, §5.1 du PRD) : atoms,
+   quoted, littéraux `{n}`, listes, discipline CRLF — un seul parser
+   dogfoodé serveur *et* client fetcher, exactement comme le PRD.
+2. **FSM de session** (not-authenticated → authenticated → selected) :
+   une classe `ImapSession` par acteur, état en mémoire, rien en base.
+3. **Commandes** §7.3 : une méthode par commande (`select`, `fetch`,
+   `store`, `search`, `idle`…), contrats DbC par méthode — le pattern
+   éprouvé de Ruckblick CLI (CP-75) s'applique verbatim.
+4. **MIME/RFC 5322 minimal** : envelope + arbre MIME + RFC 2047 pour le
+   sujet — parser pur NINA-78, corpus de fixtures `.eml` en golden tests.
+5. **Fetcher** : client IMAP upstream, sync incrémental par UID, backoff
+   exponentiel — un acteur par mailbox, poll `tcp_poll` + timers.
+6. **REGAL-like pour le admin** : le PRD prévoit une HTTP admin séparée ;
+   NINA-78 la fait nativement avec REGAL (un acteur par connexion).
+
+### 43.3 Hors de portée NINA-78 (et assumé comme tel)
+
+- **TLS** (993 implicite, STARTTLS) : pas de `std/openssl` en NINA-78.
+  Options : proxy TLS en frontal (topologie supportée par le PRD §7.1),
+  ou brique C externe. Pin PRD à garder : jamais de dégradation silencieuse.
+- **hashPassword bcrypt/PBKDF2 600k itérations** : le pin §12 (hash hors
+  boucle d'événements, ~2,1 s mesuré) n'a pas d'équivalent ; en NINA-78 le
+  hash serait un builtin C ou un acteur dédié (le scheduler coopératif
+  isole déjà le coût).
+- **SQLite** : remplacé par `Property`/`Graph` — le PRD lui-même dit que le
+  stockage est un cache, pas un SGBD ; la recherche SQL devient un balayage
+  dénormalisé (cohérent avec §7.7 BODY/TEXT).
+- **Rate limiting fail2ban** : faisable en NINA-78 (acteur LRU keyed par
+  adresse source, refus avant hash — le pin §12 reste vrai).
+
+### 43.4 Différences de design assumées (NINAPS ≠ nimaps)
+
+- **Stockage** : `Property` (clé-valeur MasgPack) pour mailboxes/flags/
+  writeback queue ; `Graph` persistant (CP-66) pour l'arbre
+  mailbox → dossier → message, avec `.ghist` = historique des flags façon
+  Glyphes. Un seul fichier de backup, comme le PRD.
+- **Concurrence** : un acteur par connexion IMAP/SMTP (comme REGAL),
+  un acteur par mailbox fetcher — le « one thread » du PRD §5.2 devient
+  « un acteur par tâche », avec la supervision fork-per-actor pour le
+  parallélisme.
+- **Déterminisme** : transcripts golden façon famille (C:/S:), fixtures
+  épinglées — même discipline que `tests/imap/*.txt` du PRD.
+
+### 43.5 Ordre de dev proposé (milestones NINAPS-NINA)
+
+1. **N0** : parser IMAP + golden transcripts + `ImapSession` acteur (LOGIN,
+   SELECT, FETCH, LIST, LOGOUT) sur `Property` seedée — le M1 du PRD.
+2. **N1** : fetcher (sync initial + incrémental, fake upstream en NINA-78)
+   + bus EXISTS — le M2 du PRD.
+3. **N2** : réception SMTP :25 (EHLO/MAIL/RCPT/DATA, dot-stuffing, `250`
+   après commit Property) — le M2.5 du PRD.
+4. **N3** : STORE/EXPUNGE/SEARCH/IDLE/APPEND + writeback — M3/M4 du PRD.
+5. **N4** : CLI admin complète + REGAL admin + supervision — M4/M5 du PRD.
+
+## 44 — Builtins crypto pour NINAPS : hash de mots de passe + AES-256-GCM at-rest (CP-76)
+
+### 44.0 Pourquoi
+
+Le review de `examples/ninaps` (test/ninaps_report.md item 1) a épinglé le
+point bloquant : `mailbox add` stocke le mot de passe **en clair** dans la
+`Property`, et `LOGIN` compare en clair. Le PRD NINAPS (§6.3, §12) exige :
+hash one-way façon `hashPassword` (PBKDF2-HMAC-SHA256, ~600k itérations) pour
+les mots de passe client, et AES-256-GCM (`v1:<nonce>:<ct>`, nonce 96 bits,
+clé 32 octets depuis `NIMAPS_SECRET_KEY`) pour les credentials upstream.
+NINA-78 n'a aujourd'hui **aucun** builtin crypto — d'où cette discovery.
+
+### 44.1 Options analysées
+
+| Option | Avantage | Inconvénient | Verdict |
+|---|---|---|---|
+| A. Implémenter SHA-256/PBKDF2/AES en pur NINA-78 | zéro C, déterministe | lent (interprété), ~600k itérations irréalistes, code crypto maison = risque | ❌ rejeté (crypto maison) |
+| B. Builtins C dans `builtins.c`, implémentation vendored minimaliste (SHA-256 + HMAC + PBKDF2 ; AES-256-GCM) | un seul endroit, testable, arena-géré | ~600 lignes de C à auditer | ✅ retenu |
+| C. Lier OpenSSL/libcrypto | robuste | dépendance externe, pas dans l'esprit « one binary » | ❌ rejeté (sauf fallback) |
+| D. Hash via acteur dédié (hors scheduler) | isole le coût CPU (pin PRD §12 : ~2,1 s/hash) | un hash lent bloque quand même la file de l'acteur | ⚠️ complément, pas la base |
+
+### 44.2 Builtins proposés (table unique builtins.c, style CP-08/CP-10)
+
+- `sha256_hex(str)` -> String (64 hex) : hash one-shot, testable contre des
+  vecteurs RFC 6234.
+- `pbkdf2_sha256_hex(password, salt, iterations, dklen)` -> String hex :
+  hash de mot de passe façon PRD §12 (600k itérations par défaut côté NINAPS).
+- `hash_password(password)` -> `"pbkdf2$<iter>$<salt_hex>$<dk_hex>"` avec
+  salt aléatoire 16 octets (CSPRNG : `getrandom`/`arc4random`/`/dev/urandom`).
+- `verify_password(password, stored)` -> bool : parse la forme ci-dessus,
+  recompute, comparaison en temps constant.
+- `aes256gcm_encrypt(key_hex, plaintext)` -> `"v1:<nonce_hex>:<ct_hex>"`.
+- `aes256gcm_decrypt(key_hex, blob)` -> String ou nil (auth tag vérifié).
+- `random_bytes_hex(n)` -> String hex (CSPRNG).
+
+Contrats : `require` côté C (SP_ERR_ARGUMENT), longueurs bornées
+(`dklen <= 64`, `iterations <= 10_000_000`, nonce 12 octets fixe GCM).
+
+### 44.3 Le pin « hash hors boucle d'événements » (PRD §12)
+
+PBKDF2 à 600k itérations = ~2,1 s CPU mesuré : synchrone sur le thread
+principal, il bloque toutes les sessions (DoS par LOGIN). Deux parades :
+1. **Court terme** : NINAPS appelle `verify_password` dans un acteur
+   one-shot dédié (`actor_spawn("AuthWorker","check")`), le scheduler
+   coopératif isole le coût ; rate limiting par source en amont (5 échecs/60 s,
+   refus **avant** le hash — pin PRD §12).
+2. **Moyen terme** : builtin `verify_password_async` qui fork un worker C
+   (pattern `actor_fork*`) — à scoping dans le plan de codage.
+
+### 44.4 Intégration NINAPS
+
+- `mailbox add` : `prop["mailbox:"+email] = {"password_hash" =>
+  hash_password(password)}` ; `cmd_login` -> `verify_password`.
+- Upstream creds : `aes256gcm_encrypt(NIMAPS_SECRET_KEY, pwd)` stocké,
+  `mailbox rekey` = déchiffrer/rechiffrer dans une transaction Property.
+- `doctor` vérifie la présence de la clé (32 octets hex) et les perms 0600.
+
+### 44.5 Tests
+
+- Vecteurs SHA-256 (RFC 6234), PBKDF2 (RFC 7914/6070), AES-GCM (NIST
+  vectors) en golden ; round-trip encrypt/decrypt ; `verify_password` OK/KO ;
+  rate-limit : 5 mauvais LOGIN -> refus avant hash (compteur par source).
+
+### 44.6 Hors scope
+
+- Pas de TLS dans le process (proxy frontal, PRD §7.1).
+- Pas de bcrypt (PBKDF2-SHA256 suffit au pin PRD, itérations configurables).
+
+## 45 — Optimiser l'algo « hard » Levenshtein dans NINA-78 : ce qui est simple et accessible (CP-77)
+
+Contexte : `examples/levenshtein.nina` (Wagner–Fischer coûts décalés +
+préfixe-min, ref pastebin 8mRh8GDp) tourne à 104 ms en `--bytecode` vs 59 ms
+CRuby 4.0.10. Question : quelles optimisations sont **simples et
+accessibles** côté NINA-78, et lesquelles profiteraient au reste du code.
+
+### 45.1 Ce qui est simple et accessible (par ordre de ROI)
+
+1. **Builtin `Array#min`/min-cumulatif ? Non — mais `min3` inline.** Le
+   hot loop fait 3 comparaisons + 1 écriture par cellule. Un builtin
+   `min2(a,b)`/branchements évités ne change rien : le coût est le dispatch
+   opcode + l'allocation. **Garder le code plat** (pas de fonction `min3`
+   appelée par cellule — l'appel de méthode coûte plus cher que 3 `if`).
+2. **Éviter la copie de ligne `prev[i] = curr[i]`** : swap de deux
+   références (déjà fait en Ruby via `prev, curr = curr, prev` ; en
+   NINA-78 on copie — un builtin `Array#swap_with` ou réutiliser deux
+   buffers sans copie serait un gain direct, ~m écritures en moins par
+   ligne).
+3. **String#[] par octet** : déjà ajouté (CP-76) ; en bytecode il passe
+   par `sp_builtin_dispatch` à chaque accès — un opcode dédié `OP_STR_GET`
+   éviterait le lookup de nom. Simple à faire dans codegen/bcvm.
+4. **Constantes locales** : `m`, `left`, `before` en locales de méthode
+   sont déjà rapides ; s'assurer que le compilateur bytecode garde les
+   hot vars en slots (vérifier, pas supposé).
+5. **Batch actors** : la version acteurs (9000 spawns) ≈ version while —
+   le coût spawn (~0,7 µs) domine ; rien à gagner ici sans changer le
+   scheduler, hors scope « simple ».
+
+### 45.2 Ce qui profiterait au reste du code (généralisations)
+
+- **Template DP deux-lignes + préfixe-min** = pattern général (alignement
+  de séquences, sliding-window min, files monotones). Un builtin
+  `Array#prefix_min` / `prefix_max` couvrirait toute la famille.
+- **Opcodes dédiés pour `a[i]` (array/string) et `a[i] = v`** : hot dans
+  toute boucle numérique, pas que Levenshtein.
+- **Swap de buffers sans copie** : utile pour tout algo in-place à deux
+  tampons (tri, convolution, DP).
+
+### 45.3 Ce qui n'est PAS simple (à ne pas tenter)
+
+- SIMD (largeur 32 lanes) : NINA-78 n'a pas de vectorisation ; le gain Zig
+  vient de là, inaccessible sans backend vectoriel.
+- JIT natif du hot loop : le backend arm64 existe (CP-68) mais ne compile
+  pas les acteurs/boucles internes — hors scope.
+
+### 45.4 Plan proposé (si on le fait)
+
+1. `OP_STR_GET`/`OP_ARR_GET` dédiés (codegen + bcvm) — gain global.
+2. `Array#swap_with(other)` builtin — gain DP.
+3. Re-bench `tests/run_levenshtein_bench.sh`, figures dans README/DEVLOG.
+
+## 46 — Vector : adresser « pas de vectorisation SIMD dans NINA-78 » (CP-78)
+
+Contexte : DISCOVERY §45.3 a acté que le gain SIMD de Zig était « inaccessible
+sans backend vectoriel ». Cette découverte explore ce qu'un type **Vector**
+first-class apporterait, et jusqu'où on peut aller sans casser les trois
+piliers (acteurs, contrats, arène).
+
+### 46.1 Diagnostic : pourquoi il n'y a pas de SIMD aujourd'hui
+
+- Le VM est un tree-walker / stack-VM scalaire : chaque opcode traite une
+  valeur à la fois (`SP_VAL_FLOAT` = un `double` C). Aucune représentation
+  contiguë de N floats n'existe côté runtime.
+- Les boucles `while`/`each` sur `Array` de Float passent par le dispatch
+  d'opcodes + allocation de `SpValue` par élément : la localité mémoire est
+  celle d'un tableau de structs (16 octets/valeur), pas d'un buffer de
+  doubles (8 octets/élément) — le CPU ne peut pas remplir ses registres
+  vectoriels.
+- Le backend natif arm64 (CP-68) compile des opcodes entiers, pas des boucles
+  entières : pas de vectorisation automatique de boucle possible.
+
+### 46.2 Option A — Vector logiciel (recommandée, accessible)
+
+Un type `SP_VAL_VECTOR` : buffer contigu de `double` alloué **dans l'arène**
+(comme Array, mais brut — pas de `SpValue` par élément).
+
+- `Vector.new(n)`, `v[i]`, `v[i] = x`, `v.size`
+- Opérations élémentaires en builtins C : `v.add!(w)`, `v.scale!(k)`,
+  `v.dot(w)`, `v.map! { |x| ... }` (le bloc n'est appelé que si on reste en
+  AST ; en bytecode on fournit des formes fermées : `map_square!`, etc.)
+- **Le compilateur C auto-vectorise les builtins** (`-O3 -ftree-vectorize`,
+  et NEON sur arm64 via `-mcpu=native`) : on obtient du SIMD réel sans écrire
+  une seule intrinsèque, portable x86-64/arm64.
+- Coût mémoire : 8 octets/élément vs 16 pour `Array` de Float — 2× moins de
+  RSS sur les grosses données (arena monotone, pas de GC à prévoir).
+- Contrats : `require v.size == w.size` sur les ops binaires, `ensure
+  result.size == size` — DbC s'applique naturellement.
+- Acteurs : comme Graph/Property, `SP_COPY_UNSUPPORTED` entre arènes ;
+  partage read-only possible (CP-51) pour un Vector immuable après
+  construction.
+
+### 46.3 Option B — Vector + SIMD explicite (arm64 NEON / SVE)
+
+Sur la cible M1, un builtin `v.add_neon!(w)` câblé en intrinsics
+`<arm_neon.h>` (4 doubles par `float64x2_t`). Gain ~4× sur add/mul par
+rapport à l'auto-vectorisation scalaire sur les grosses tailles, mais :
+code spécifique à la plateforme, à garder derrière `#ifdef __aarch64__` avec
+repli sur l'option A. À n'envisager que si le bench option A ne suffit pas.
+
+### 46.4 Option C — Vectoriser le bytecode (rejetée pour l'instant)
+
+Ajouter des opcodes `OP_VADD` etc. au bytecode : possible (le bytecode
+supporte déjà des opcodes numériques), mais le bcvm reste scalaire — aucun
+gain SIMD, juste un sucre. L'option A gagne parce que le travail est fait
+en C, pas dans le VM.
+
+### 46.5 Ce qui reste hors scope
+
+- Vectorisation automatique des boucles `while` du langage : nécessiterait
+  une analyse de boucle dans le compilateur — hors scope CP-78.
+- GPU : hors sujet (mono-process, arène).
+- `Vector` de Decimal (COBOL) : non — Decimal reste scalaire par design
+  (CP-48), Vector ne cible que Float (binary64).
+
+### 46.6 Plan proposé (si on le fait)
+
+1. `src/vector.h/.c` : `SpVector` (double *data, int64 len, arène) +
+   builtins `Vector.new`, `[]`, `[]=`, `add!`, `scale!`, `dot`, `sum`,
+   `map_square!` ; sérialisation MasgPack (ext ou array de floats).
+2. Enregistrement builtins + `is_builtin_name` + dispatch AST (eval.c) et
+   bytecode (bcvm.c OP_CALL_BUILTIN existant).
+3. Golden tests + bench : produit scalaire 1M floats, AST vs bytecode vs
+   compile-C vs CRuby (CRuby n'a pas de Vector natif — comparer à
+   `Array#each` Ruby et à une boucle NINA sur Array).
+4. Figures README/DEVLOG ; LIM-067 si on shipped l'option A seule (NEON = CP-79).
+
+## 47 — Un AOT C pour NINA-78 est-il imaginable ? (réponse à « Spinel 3 ms vs NINA 78 ms »)
+
+Contexte : le bench Levenshtein (§45, recap CP-77) montre Spinel (matz,
+AOT Ruby -> C avec inférence de types whole-program) à **3 ms** contre
+NINA-78 --bytecode **78 ms**. Question : NINA-78 peut-il un jour émettre du
+C natif AOT façon Spinel ?
+
+### 47.1 Ce que fait Spinel et pourquoi il gagne
+
+- Parse via libprism, **inférence de types whole-program** (fixpoint sur
+  params/retours/ivars), puis émission de **C spécialisé** : les appels de
+  méthodes deviennent des appels de fonctions C directes, les entiers
+  restent des `long` C, plus de dispatch par tag.
+- Notre mode `compile` (CP-32) embarque l'interpréteur + bytecode dans un
+  binaire C : **zéro gain de perf** (145 ms, pire que le bytecode 78 ms à
+  cause du startup). Le backend natif arm64 (CP-68) compile des opcodes
+  entiers en ASM mais reste une VM scalaire.
+
+### 47.2 Ce qui bloque côté NINA-78 aujourd'hui
+
+1. **Types dynamiques partout** : `SpValue` taguée, dispatch runtime —
+   sans inférence, le C émis contiendrait les mêmes `switch(tag)`.
+2. **Pas d'inférence de types** dans resolve.c (seulement noms/slots).
+3. **Acteurs et blocs** : sémantique message-passing incompatible avec
+   du C statique simple (il faudrait spécialiser par acteur, façon SCOOP).
+4. **Contrats DbC** : à désactiver en AOT (comme `--contracts=off`),
+   sinon chaque appel garde ses checks.
+
+### 47.3 Voies réalistes (par ordre de ROI)
+
+- **A. AOT partiel « hot method »** : émettre du C pour les méthodes
+  denses en boucles (comme Levenshtein) avec types inférés localement
+  (entiers/float uniquement), fallback VM pour le reste. C'est 80 % du gain
+  de Spinel sur les benchs numériques.
+- **B. Inférence de types optionnelle** (`--infer`): resolve.c propage
+  les types littéraux/params ; le codegen émet des opcodes spécialisés
+  (`OP_ADD_I64` existe déjà côté checked.c) — gain même en bytecode.
+- **C. AOT C complet façon Spinel** : refonte du frontend (libprism-like),
+  inférence whole-program, génération C — un projet à part entière,
+  pas une évolution incrémentale de NINA-78.
+- **D. Backend LLVM** : émettre de l'IR LLVM depuis le bytecode (option C
+  de §37) — réutilise l'optimiseur LLVM (vectorisation auto incluse,
+  cf. CP-78 Vector) sans écrire d'inférence.
+
+### 47.4 Recommandation
+
+B d'abord (inférence locale + opcodes spécialisés, réutilisable en
+bytecode), puis A (AOT C des méthodes chaudes), D en alternative si LLVM
+est acceptable comme dépendance. C reste hors scope : NINA-78 vise la
+simplicité (arène, acteurs, contrats), pas la perf maximale — le Vector
+(CP-78) couvre déjà le gros des cas numériques vectoriels.
+
+## 48 — AOT C partiel des « hot methods » denses en boucles (CP-79, voie A de §47.3)
+
+Objectif : capturer l'essentiel du gain Spinel (3 ms vs 78 ms sur
+Levenshtein) **sans** inférence whole-program ni refonte du frontend.
+Idée : le mode `compile` (CP-32) émet déjà un `.gen.c` embarquant la
+source ; on y ajoute des **fonctions C natives pour les méthodes
+« chaudes »**, appelées par le VM via un pont `SpValue`, avec repli
+interprété pour tout le reste.
+
+### 48.1 Définition d'une méthode « hot » (heuristique MVP)
+
+Une méthode de classe dont le corps contient au moins une boucle
+`while` et uniquement des constructions « compilables en C scalaire » :
+locaux entiers/float, `while`, `if`, opérateurs arithmétiques/comparaisons,
+accès `a[i]` sur Array/Vector/String, appels à d'autres méthodes hot.
+Tout le reste (hash, property, acteurs, blocs, contrats) -> repli VM.
+
+### 48.2 Pont C <-> VM
+
+- Signature générée : `SpValue sp_aot_<Class>_<method>(SpVm *vm, SpValue self, SpValue *args, size_t argc)`.
+- Les `SpValue` restent taguées aux frontières (un seul check par appel,
+  pas par opération) ; à l'intérieur, les locaux typés (`int64_t`,
+  `double`) sont extraits une fois et la boucle tourne en C pur.
+- Enregistrement : table `method -> fn ptr` dans le VM ; `dispatch_object`
+  (eval.c) et `OP_SEND` (bcvm.c) consultent cette table avant le
+  dispatch interprété. Contrats OFF en AOT (comme CP-35).
+
+### 48.3 Génération
+
+- Nouveau fichier `src/aot.c` : walk de l'AST résolu -> émission C dans
+  le `.gen.c` de `compile --aot` (main.c), puis `cc` sur le tout
+  (comme CP-32). Pas de lib externe.
+- Heuristique de détection : `--aot=hot` (méthodes avec boucle while
+  numérique) ou `--aot=all` (toutes les méthodes compilables).
+
+### 48.4 Gains attendus et risques
+
+- Attendu : Levenshtein `Lev#distance` en C natif ~2–5 ms (proche
+  Spinel/Rust), le reste du programme reste interprété.
+- Risques : divergence de sémantique entre C émis et VM (tests golden
+  rejoués en mode AOT) ; arène toujours utilisée pour les allocations
+  (strings/arrays) — `check-alloc` doit rester vert.
+- Hors scope MVP : acteurs dans une méthode AOT, blocs, hash/property,
+  contrats (OFF), inheritance dynamique.
+
+### 48.5 Plan
+
+Voir `plans/AOT_HOT_CODING_PLAN.md`.
+
+## 49 — Inférence de types optionnelle (`--infer`) + opcodes spécialisés (CP-80, voie B de §47.3)
+
+Contexte : CP-79 (AOT hot methods) gagne sur les méthodes entières. La voie
+B vise le **gain général en bytecode/AST** : si le resolver propage des
+types locaux, le codegen peut émettre des opcodes spécialisés qui sautent
+le dispatch par tag du VM.
+
+### 49.1 Ce qui est déjà là
+
+- `checked.c` a les arithmétiques spécialisées (`sp_checked_add_i64`…) ;
+  le bcvm a déjà des chemins rapides float/décimal/int dans OP_ADD…OP_MOD,
+  mais chaque opérateur fait encore 2 pops de `SpValue` + tests de tag.
+- CP-79 a l'inférence **locale de méthode** (slots int64/double) dans
+  aot.c — réutilisable ici.
+
+### 49.2 Design proposé
+
+1. **Inférence dans resolve.c** (`--infer`) : par méthode, union des types
+   d'affectation par slot (comme aot.c `infer_pass`), stockée dans
+   `SpMethodInfo` (`uint8_t *slot_types`). Propagation simple :
+   littéral -> type ; binaire -> promotion int<double<decimal ; index ->
+   unknown ; appel -> unknown (sauf length/size -> int).
+2. **Nouveaux opcodes** (codegen.h/bcvm.c) émis quand les 2 opérandes
+   sont inférés INT : `OP_ADD_I64`, `OP_SUB_I64`, `OP_MUL_I64`,
+   `OP_LT_I64`, `OP_LE_I64`, `OP_GT_I64`, `OP_GE_I64`, `OP_EQ_I64` —
+   le bcvm fait `sp_checked_add_i64` direct sur les `as.integer`,
+   sans re-tester les tags. Idem `OP_ADD_F64` pour double.
+3. **AST** : eval.c applique la même spécialisation quand
+   `--infer` est actif (mêmes helpers checked.c).
+4. **Sémantique identique** : un slot inféré INT qui reçoit une valeur
+   non entière à l'exécution -> fallback sur l'opcode générique (le bcvm
+   vérifie quand même le tag, mais le chemin rapide est pris quand
+   conforme ; sinon SP_ERR_TYPE comme aujourd'hui). Aucun changement de
+   comportement observable.
+
+### 49.3 Gains attendus
+
+- Boucles numériques en bytecode : suppression du double test de tag +
+  branche par opérateur -> estimé 1,5–2× sur le hot loop Levenshtein
+  (78 ms -> ~40–50 ms), sans toucher à l'AOT.
+- Réutilisable en AST (même inférence), et composable avec CP-79.
+
+### 49.4 Hors scope
+
+- Inférence inter-procédurale (types de retour de méthodes) ;
+- spécialisation de `OP_SEND` (dispatch de méthodes) — voie C/AOT ;
+- Vector (CP-78) déjà couvert par ses builtins C.
+
+### 49.5 Plan
+
+Voir `plans/INFER_CODING_PLAN.md`.
+
+## 50 — Backend LLVM depuis le bytecode (CP-81, voie D de §47.3)
+
+Contexte : §47.3 option D. LLVM 23.1.6 est disponible (homebrew
+`/opt/homebrew/opt/llvm`). Objectif : traduire le `SpBytecode` en IR LLVM,
+JIT-exécuter via ORC, avec **fallback systématique sur le bcvm** pour tout
+ce que le sous-ensemble ne couvre pas — même discipline que le backend
+natif arm64 (CP-68).
+
+### 50.1 Pourquoi LLVM plutôt qu'un autre émetteur C
+
+- L'optimiseur LLVM fait la **vectorisation auto** (SLP/loop-vectorizer,
+  NEON sur arm64) et l'inlining — exactement ce que §45.3/§46 disaient
+  inaccessibles « sans backend vectoriel ».
+- Un seul backend couvre x86-64 + arm64 + riscv64 (cf. §37), là que le
+  JIT arm64 (CP-68) est mono-cible.
+- Coût : dépendance externe (libLLVM), compilation C++ — d'où un build
+  optionnel (`make llvm` / `--llvm` actif seulement si linké).
+
+### 50.2 Sous-ensemble traduit (MVP, même esprit que CP-68)
+
+- Constantes (int/float/str/nil), LOAD/STORE_LOCAL, arith/comparaisons
+  (génériques + spécialisés I64/F64 de CP-80), IF/WHILE (JMP*), RETURN,
+  POP, DUP, INDEX sur Array/Vector, OP_SEND sur builtins numériques
+  (length/push…).
+- Tout le reste (acteurs, hash/property/graph, blocs, contrats, classes)
+  -> fallback bcvm pour la méthode entière (granularité = méthode,
+  comme CP-68).
+
+### 50.3 Architecture
+
+- `src/llvm_backend.c` (C++ ou C via l'API C LLVM) : `sp_llvm_translate(
+  bc, prog) -> LLVMModuleRef` ; JIT ORC (`LLJIT`) ; les appels VM
+  (builtins, allocations arène) passent par des fonctions C exportées
+  (`sp_llvm_rt_*`) — l'arène reste la seule source de mémoire
+  (`check-alloc` inchangé).
+- CLI : `--llvm` (implique bytecode) ; fallback bcvm si traduction
+  partielle (retour 2 = fallback, comme CP-68).
+- Build : `make NINA78_LLVM=1` link `-lLLVM` via `llvm-config`.
+
+### 50.4 Gains attendus
+
+- Boucles numériques vectorisées auto : Levenshtein ~5–15 ms estimé
+  (entre AOT 7 ms et Spinel 3 ms), **sans écrire de C spécialisé**.
+- Vector CP-78 : les builtins restent C, mais les boucles `while` sur
+  Vector#[] pourraient être vectorisées par LLVM.
+
+### 50.5 Risques
+
+- Taille/coût du link LLVM (binaire +~15 Mo) -> build optionnel.
+- ORC JIT = complexité ; MVP peut passer par `llvm-run`-style :
+  émettre .ll, appeler `clang -O2` en AOT (plus simple, pas de JIT).
+  **AOT via clang est la voie MVP recommandée** : `NINA-78 compile
+  --llvm` émet IR + `clang -O3` -> natif, réutilise tout l'optimiseur.
+
+### 50.6 Plan
+
+Voir `plans/LLVM_CODING_PLAN.md`.

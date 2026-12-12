@@ -23,6 +23,8 @@ typedef struct {
     size_t break_count, break_cap;
     size_t *next_fix;
     size_t next_count, next_cap;
+    bool infer;                 /* CP-80 : --infer */
+    const SpMethodInfo *cur_method; /* méthode en cours d'émission */
 } Cg;
 
 static void cg_fail(Cg *g, SpErrorCode code, const SpAstNode *n,
@@ -273,6 +275,54 @@ static bool cg_expr(Cg *g, SpNodeId id)
             if (map[i].tok == n->op) {
                 op = map[i].op;
                 break;
+            }
+        }
+        /* CP-80 : opcodes spécialisés si --infer et les 2 opérandes
+         * sont des slots inférés INT (I64) ou DOUBLE (F64). */
+        if (op != 0xFFFFFFFFu && g->infer && g->cur_method != NULL &&
+            g->cur_method->slot_types != NULL) {
+            SpAstNode *l = cg_node(g, cg_child(g, n, 0));
+            SpAstNode *rr = cg_node(g, cg_child(g, n, 1));
+            uint8_t lt = SP_ST_OTHER, rt = SP_ST_OTHER;
+
+            if (l != NULL && l->kind == SP_NODE_NAME &&
+                (l->op == (uint32_t)SP_RSLT_LOCAL ||
+                 l->op == (uint32_t)SP_RSLT_PARAM) &&
+                (size_t)l->ival < g->cur_method->param_count +
+                                     g->cur_method->local_count) {
+                lt = g->cur_method->slot_types[l->ival];
+            }
+            if (rr != NULL && rr->kind == SP_NODE_NAME &&
+                (rr->op == (uint32_t)SP_RSLT_LOCAL ||
+                 rr->op == (uint32_t)SP_RSLT_PARAM) &&
+                (size_t)rr->ival < g->cur_method->param_count +
+                                      g->cur_method->local_count) {
+                rt = g->cur_method->slot_types[rr->ival];
+            }
+            if (lt != SP_ST_OTHER && lt == rt) {
+                static const struct { uint32_t gen; uint32_t i64; uint32_t f64; }
+                spec[] = {
+                    { OP_ADD, OP_ADD_I64, OP_ADD_F64 },
+                    { OP_SUB, OP_SUB_I64, OP_SUB_F64 },
+                    { OP_MUL, OP_MUL_I64, OP_MUL_F64 },
+                    { OP_LT, OP_LT_I64, 0 }, { OP_LE, OP_LE_I64, 0 },
+                    { OP_GT, OP_GT_I64, 0 }, { OP_GE, OP_GE_I64, 0 },
+                    { OP_EQ, OP_EQ_I64, 0 },
+                };
+                size_t si;
+
+                for (si = 0; si < sizeof(spec) / sizeof(spec[0]); si++) {
+                    if (spec[si].gen == op) {
+                        uint32_t sop = lt == SP_ST_INT
+                                           ? spec[si].i64
+                                           : (lt == SP_ST_DBL ? spec[si].f64 : 0);
+
+                        if (sop != 0) {
+                            op = sop;
+                        }
+                        break;
+                    }
+                }
             }
         }
         if (op == 0xFFFFFFFFu) {
@@ -590,6 +640,35 @@ static bool cg_expr(Cg *g, SpNodeId id)
                     return false;
                 }
                 if (!sp_intern(&g->prog->names, g->arena, "Property", 8,
+                               &sym)) {
+                    cg_fail(g, SP_ERR_OUT_OF_MEMORY, n,
+                            "arene (codegen sym)");
+                    return false;
+                }
+                if (!cg_op(g, OP_PUSH_NIL, n)) {
+                    return false;
+                }
+                for (c = rn->next_sibling; c != SP_NODE_INVALID;
+                     c = sp_ast_get(g->ast, c)->next_sibling) {
+                    if (!cg_expr(g, c)) {
+                        return false;
+                    }
+                    argc++;
+                }
+                return cg_op(g, OP_SEND, n) && cg_u32(g, sym) &&
+                       cg_u32(g, (uint32_t)argc);
+            }
+            if (rn->ival == -5) {
+                /* CP-78 : Vector.new(n) -> builtin "Vector" */
+                uint32_t sym;
+
+                if (n->text_len != 3 || memcmp(n->text, "new", 3) != 0) {
+                    cg_fail(g, SP_ERR_NAME, n,
+                            "methode de classe 'Vector' inconnue (new "
+                            "seul)");
+                    return false;
+                }
+                if (!sp_intern(&g->prog->names, g->arena, "Vector", 6,
                                &sym)) {
                     cg_fail(g, SP_ERR_OUT_OF_MEMORY, n,
                             "arene (codegen sym)");
@@ -1009,6 +1088,7 @@ static bool cg_emit_class(Cg *g, SpAst *rast, SpProgram *prog, SpNodeId c)
                     cg_fail(g, SP_ERR_INTERNAL, mn, "méthode non résolue");
                     return false;
                 }
+                g->cur_method = mi; /* CP-80 : slot_types pour --infer */
                 if (g->bc->method_pc_count <= k) {
                     size_t ncap = prog->method_count;
                     uint32_t *np = sp_arena_alloc(g->arena,
@@ -1093,6 +1173,7 @@ static bool cg_emit_class(Cg *g, SpAst *rast, SpProgram *prog, SpNodeId c)
                     }
                     g->bc->method_pc[k] = (uint32_t)body_pc;
                     cg_patch(g, jmp_pos, cg_pc(g));
+                    g->cur_method = NULL;
                 }
             }
 
@@ -1101,7 +1182,8 @@ static bool cg_emit_class(Cg *g, SpAst *rast, SpProgram *prog, SpNodeId c)
 }
 
 bool sp_codegen_emit(SpArena *arena, SpDiag *diag, SpAst *ast,
-                     SpNodeId program, SpProgram *prog, SpBytecode *out)
+                     SpNodeId program, SpProgram *prog, SpBytecode *out,
+                     bool infer)
 {
     Cg g;
     SpAstNode *pn = sp_ast_get(ast, program);
@@ -1119,6 +1201,7 @@ bool sp_codegen_emit(SpArena *arena, SpDiag *diag, SpAst *ast,
     g.prog = prog;
     g.bc = out;
     g.ok = true;
+    g.infer = infer; /* CP-80 */
 
     for (c = pn->first_child; c != SP_NODE_INVALID;
          c = sp_ast_get(ast, c)->next_sibling) {

@@ -200,6 +200,37 @@ Marshal **54.8 ms/round** (10 rounds: 149 ms vs 548 ms; 100 rounds via
 5 619 ms) — the serialization format, not the in-memory hash, is what
 separates the two.
 
+**Levenshtein « hard » (CP-77, `examples/levenshtein.nina`, 200×45
+pairs, total=50200)**: NINA-78 `--bytecode` **79 ms** (was 104 ms before
+CP-77: `String#[]` inline in the VM + `Array#swap_with` O(1) buffer swap)
+vs CRuby 4.0.10 52 ms; actor-per-pair version 86 ms. AST 146 ms,
+compile-C 160 ms.
+
+**Vector (CP-78, `examples/vector_bench.nina`)**: a first-class contiguous
+`double` buffer in the arena (8 B/element, half an Array of Float) whose
+builtins (`dot`, `add`, `scale`, `sum`…) are auto-vectorized by the C
+compiler — **1M-element dot product in 1 ms** vs 69–110 ms for a `while`
+loop over an Array in NINA-78, vs 62 ms in CRuby 4.0.10. Serializable via
+MasgPack, persistable via Property.
+
+**AOT hot methods (CP-79, `compile --aot=hot`)**: eligible methods
+(dense `while` loops) are emitted as native C functions called through a
+`SpValue` bridge, everything else stays interpreted — Levenshtein
+bench: **7–8 ms** vs 78 ms bytecode, 53 ms CRuby, 3 ms Spinel, 0–2 ms Rust.
+
+**Type inference + specialized opcodes (CP-80, `--infer`)**: per-slot type
+inference in the resolver feeds specialized `OP_*_I64/F64` opcodes in the
+bytecode VM (runtime tag check + generic fallback, identical semantics).
+Measured gain is marginal on loops (dispatch dominates, not tag checks) —
+kept as infrastructure for future backends.
+
+**LLVM backend (CP-81, `compile --llvm`, optional build
+`make NINA78_LLVM=1`)**: eligible bytecode methods are translated to LLVM
+IR and compiled with `clang -O3 -mcpu=native` (auto-vectorization included),
+with per-method fallback to the VM. Levenshtein: 150 ms — correct, but
+below bytecode (78 ms) on this DP loop because `length`/`push` stay
+runtime calls; AOT C remains the perf path.
+
 ## Web: REGAL (Rack-like, MVC à la Camping)
 
 ```ruby

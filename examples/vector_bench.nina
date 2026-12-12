@@ -1,0 +1,47 @@
+# examples/vector_bench.nina — CP-78 : Vector vs boucle while sur Array.
+# NON déterministe (clock_ms) : jamais en fixture golden.
+# Usage : ./build/NINA-78 examples/vector_bench.nina
+
+n = 1000000
+
+# --- Vector : produit scalaire + add (builtins C auto-vectorisés) -----------
+a = Vector.new(n)
+b = Vector.new(n)
+i = 0
+while i < n
+  a[i] = i % 7
+  b[i] = (i % 5) + 1
+  i += 1
+end
+
+t0 = clock_ms()
+d = a.dot(b)
+t1 = clock_ms()
+a.add(b)
+s = a.sum
+t2 = clock_ms()
+puts("vector dot : " + to_s(t1 - t0) + " ms, add+sum : " + to_s(t2 - t1) + " ms, dot=" + to_s(d))
+
+# --- Array de Float, boucle while scalaire (référence) ----------------------
+arr = []
+i = 0
+while i < n
+  arr.push(i % 7)
+  i += 1
+end
+arr2 = []
+i = 0
+while i < n
+  arr2.push((i % 5) + 1)
+  i += 1
+end
+
+t3 = clock_ms()
+acc = 0.0
+i = 0
+while i < n
+  acc = acc + arr[i] * arr2[i]
+  i += 1
+end
+t4 = clock_ms()
+puts("array while dot : " + to_s(t4 - t3) + " ms, acc=" + to_s(acc))

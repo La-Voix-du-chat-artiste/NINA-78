@@ -8,8 +8,10 @@
 #include "decimal.h"
 #include "hash.h"
 #include "object.h"
+#include "vector.h"
 
 #define SP_MP_EXT_DECIMAL 0x01
+#define SP_MP_EXT_VECTOR  0x02 /* CP-78 : u32 len + len float64 (big-endian) */
 
 typedef struct {
     SpArena *a;
@@ -204,6 +206,30 @@ static SpMpStatus enc_value(Enc *e, SpValue v, size_t depth)
         }
         return e->err;
     }
+    case SP_VAL_VECTOR: { /* CP-78 : ext8/ext16/ext32, type 0x02 */
+        size_t i, n = v.as.vector->len;
+        uint64_t payload = 4u + 8u * (uint64_t)n;
+
+        if (payload <= 0xFFu) {
+            enc_u8(e, 0xd8); /* ext8 */
+            enc_u8(e, (uint8_t)payload);
+        } else if (payload <= 0xFFFFu) {
+            enc_u8(e, 0xc8); /* ext16 */
+            enc_u16(e, (uint16_t)payload);
+        } else {
+            enc_u8(e, 0xc9); /* ext32 */
+            enc_u32(e, (uint32_t)payload);
+        }
+        enc_u8(e, SP_MP_EXT_VECTOR);
+        enc_u32(e, (uint32_t)n);
+        for (i = 0; i < n; i++) {
+            uint64_t bits;
+
+            memcpy(&bits, &v.as.vector->data[i], sizeof(bits));
+            enc_u64(e, bits);
+        }
+        return e->err;
+    }
     default:
         return SP_MP_UNSUPPORTED; /* graph/objet/classe/bloc */
     }
@@ -304,6 +330,42 @@ static uint64_t dec_u64(Dec *d, bool *ok)
     d->p += 8;
     d->left -= 8;
     return v;
+}
+
+/* CP-78 : décode un payload ext Vector (u32 len + len float64 BE). */
+static SpMpStatus dec_vector(SpArena *a, Dec *d, uint32_t payload,
+                              SpValue *out)
+{
+    bool ok = true; /* dec_u32/dec_u64 ne posent *ok=true qu'en échec */
+    uint32_t n, i;
+    SpVector *v;
+
+    if (payload < 4u || (payload - 4u) % 8u != 0u) {
+        return SP_MP_IO;
+    }
+    n = dec_u32(d, &ok);
+    if (!ok || !dec_need(d, 8u * (size_t)n)) {
+        return SP_MP_IO;
+    }
+    if ((uint64_t)n * 8u + 4u != (uint64_t)payload) {
+        return SP_MP_IO;
+    }
+    v = sp_vector_new(a, n);
+    if (v == NULL) {
+        return SP_MP_OOM;
+    }
+    for (i = 0; i < n; i++) {
+        uint64_t bits = dec_u64(d, &ok);
+        double f;
+
+        if (!ok) {
+            return SP_MP_IO;
+        }
+        memcpy(&f, &bits, sizeof(f));
+        v->data[i] = f;
+    }
+    *out = sp_value_vector(v);
+    return SP_MP_OK;
 }
 
 static SpMpStatus dec_value(Dec *d, SpArena *a, size_t depth, SpValue *out)
@@ -421,6 +483,9 @@ static SpMpStatus dec_value(Dec *d, SpArena *a, size_t depth, SpValue *out)
             *out = sp_value_decimal((int64_t)dec_u64(d, &ok));
             return ok ? SP_MP_OK : SP_MP_IO;
         }
+        if (type == SP_MP_EXT_VECTOR) { /* CP-78 */
+            return dec_vector(a, d, len, out);
+        }
         /* ext inconnu : on saute les données */
         if (!dec_need(d, len)) {
             return SP_MP_IO;
@@ -428,6 +493,48 @@ static SpMpStatus dec_value(Dec *d, SpArena *a, size_t depth, SpValue *out)
         d->p += len;
         d->left -= len;
         return SP_MP_IO; /* type ext non supporté -> io/corrompu */
+    }
+    case 0xc8: { /* ext16 */
+        uint16_t len = dec_u16(d, &ok);
+        uint8_t type;
+
+        if (!ok) {
+            return SP_MP_IO;
+        }
+        type = dec_u8(d, &ok);
+        if (!ok) {
+            return SP_MP_IO;
+        }
+        if (type == SP_MP_EXT_VECTOR) {
+            return dec_vector(a, d, len, out);
+        }
+        if (!dec_need(d, len)) {
+            return SP_MP_IO;
+        }
+        d->p += len;
+        d->left -= len;
+        return SP_MP_IO;
+    }
+    case 0xc9: { /* ext32 */
+        uint32_t len = dec_u32(d, &ok);
+        uint8_t type;
+
+        if (!ok) {
+            return SP_MP_IO;
+        }
+        type = dec_u8(d, &ok);
+        if (!ok) {
+            return SP_MP_IO;
+        }
+        if (type == SP_MP_EXT_VECTOR) {
+            return dec_vector(a, d, len, out);
+        }
+        if (!dec_need(d, len)) {
+            return SP_MP_IO;
+        }
+        d->p += len;
+        d->left -= len;
+        return SP_MP_IO;
     }
     case 0xd9: { /* str8 */
         uint8_t n = dec_u8(d, &ok);

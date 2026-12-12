@@ -1,0 +1,130 @@
+# examples/levenshtein.nina — version « hard » de Levenshtein en NINA-78 :
+# Wagner–Fischer à coûts décalés D(i,j)-j avec préfixe-min (ref pastebin
+# 8mRh8GDp, commit bddicken/languages cc1bd1d). Deux versions : (a) while,
+# (b) un acteur par paire. Space O(min(m,n)).
+#
+# NON déterministe (clock_ms) : jamais en fixture golden.
+# Usage : ./build/NINA-78 examples/levenshtein.nina
+
+class Lev
+  # coûts décalés : row[k] = D(i,k) - k ; réponse = m + prev[m-1]
+  def distance(x, y)
+    if x.length > y.length
+      t = x
+      x = y
+      y = t
+    end
+    m = x.length
+    if m == 0
+      return y.length
+    end
+    prev = []
+    i = 0
+    while i < m
+      prev.push(0)
+      i += 1
+    end
+    curr = []
+    i = 0
+    while i < m
+      curr.push(0)
+      i += 1
+    end
+    j = 0
+    while j < y.length
+      ch = y[j]
+      before = j
+      left = j + 1
+      k = 0
+      while k < m
+        above = prev[k]
+        diagonal = before
+        if x[k] == ch
+          diagonal = before - 1
+        end
+        v = above + 1
+        if diagonal < v
+          v = diagonal
+        end
+        if left < v
+          v = left
+        end
+        curr[k] = v
+        if v < left
+          left = v
+        end
+        before = above
+        k += 1
+      end
+      prev.swap_with(curr) # CP-77 : échange O(1) au lieu de la copie
+      j += 1
+    end
+    return m + prev[m - 1]
+  end
+
+  def all_pairs_while(strings, repeat)
+    total = 0
+    r = 0
+    while r < repeat
+      i = 0
+      while i < strings.length
+        j = i + 1
+        while j < strings.length
+          total = total + self.distance(strings[i], strings[j])
+          j += 1
+        end
+        i += 1
+      end
+      r += 1
+    end
+    return total
+  end
+end
+
+# Un acteur par paire (one-shot : calcule sans renvoyer).
+class LevWorker
+  def compute
+    msg = actor_receive()
+    lev = Lev.new()
+    d = lev.distance(msg[0], msg[1])
+    if d < 0
+      puts("impossible")
+    end
+  end
+end
+
+# --- main -------------------------------------------------------------------
+strings = ["kitten", "sitting", "flaw", "lawn", "gumbo", "book", "back", "saturday", "sunday", "kitchen"]
+repeat = 200
+npairs = strings.length * (strings.length - 1) / 2
+
+lev = Lev.new()
+
+t0 = clock_ms()
+total_while = lev.all_pairs_while(strings, repeat)
+t1 = clock_ms()
+puts("while  : " + to_s(t1 - t0) + " ms, total=" + to_s(total_while))
+
+t2 = clock_ms()
+i = 0
+spawned = 0
+while i < strings.length
+  j = i + 1
+  while j < strings.length
+    r = 0
+    while r < repeat
+      w = actor_spawn("LevWorker", "compute")
+      actor_send(w, [strings[i], strings[j]])
+      spawned += 1
+      if spawned % 64 == 0
+        actor_drain()
+      end
+      r += 1
+    end
+    j += 1
+  end
+  i += 1
+end
+actor_drain()
+t3 = clock_ms()
+puts("actors : " + to_s(t3 - t2) + " ms (" + to_s(spawned) + " acteurs)")

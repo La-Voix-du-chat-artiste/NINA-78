@@ -1,0 +1,107 @@
+# fixture.nina — seeds a deterministic fixture DB for the N0 IMAP test.
+# 12 messages in INBOX of ada@example.net, uids 1..12, uidvalidity 1727702401,
+# uidnext 13, message 12 "seen", recent 2 (messages 11 and 12).
+# Usage: ./build/NINA-78 examples/ninaps/fixture.nina <graph_path> <property_path>
+# Writes: <graph_path> (NGB1), <graph_path>.wal (rolled off later), <property_path>
+
+args_list = args()
+graph_path = "tmp/ninaps_fixture.ngb"
+property_path = "tmp/ninaps_fixture.prp"
+if args_list.length > 0
+  graph_path = args_list[0]
+end
+if args_list.length > 1
+  property_path = args_list[1]
+end
+
+mailbox = "ada@example.net"
+password = "s3cret"
+uidvalidity = 1727702401
+
+mailbox_props = {"email" => mailbox}
+graph = Graph.open(graph_path)
+mnode = graph.add_node("Mailbox", mailbox_props)
+folder_props = {"email" => mailbox, "name" => "INBOX"}
+folder_id = graph.add_node("Folder", folder_props)
+graph.add_edge(mnode, folder_id, "folder", 1.0)
+
+uidnext = 13
+
+# 12 messages
+i = 1
+while i <= 12
+  uid = i
+  recent = false
+  if i == 11 || i == 12
+    recent = true
+  end
+  seen = false
+  if i == 12
+    seen = true
+  end
+  msg_props = {
+    "folder_id" => folder_id,
+    "uid" => uid,
+    "seen" => seen,
+    "answered" => false,
+    "flagged" => false,
+    "deleted" => false,
+    "draft" => false,
+    "recent" => recent,
+    "message_id" => "<m" + to_s(uid) + "@example.net>",
+    "subject" => "Weekly status " + to_s(uid),
+    "internal_date" => "30-Sep-2026 12:03:11 +0000",
+    "internal_ts" => 1790769791,
+    "date_ts" => 1790640000,
+    "size" => 2048,
+    "envelope_date" => "Tue, 29 Sep 2026 22:03:10 -0400",
+    "envelope_subject" => "Weekly status",
+    "envelope_from_name" => "Ada Lovelace",
+    "envelope_from_adl" => nil,
+    "envelope_from_mailbox" => "ada",
+    "envelope_from_host" => "example.net",
+    "envelope_sender_name" => "Ada Lovelace",
+    "envelope_sender_adl" => nil,
+    "envelope_sender_mailbox" => "ada",
+    "envelope_sender_host" => "example.net",
+    "envelope_reply_to_name" => nil,
+    "envelope_reply_to_adl" => nil,
+    "envelope_reply_to_mailbox" => nil,
+    "envelope_reply_to_host" => nil,
+    "envelope_to_name" => "Ada Lovelace",
+    "envelope_to_adl" => nil,
+    "envelope_to_mailbox" => "ada",
+    "envelope_to_host" => "example.net",
+    "envelope_cc_name" => "Team",
+    "envelope_cc_adl" => nil,
+    "envelope_cc_mailbox" => "team",
+    "envelope_cc_host" => "example.net",
+    "envelope_bcc_name" => nil,
+    "envelope_bcc_adl" => nil,
+    "envelope_bcc_mailbox" => nil,
+    "envelope_bcc_host" => nil,
+    "envelope_in_reply_to" => nil,
+    "envelope_message_id" => "<m" + to_s(uid) + "@example.net>",
+    "keywords" => "[]"
+  }
+  mid = graph.add_node("Message", msg_props)
+  graph.add_edge(folder_id, mid, "message", 1.0)
+  i = i + 1
+end
+
+# close graph (checkpoint)
+graph.checkpoint
+
+# property: mailbox + folder meta
+prop = Property.new(property_path)
+prop["mailbox:" + mailbox] = {"email" => mailbox, "password" => password}
+prop["folder:" + mailbox + ":INBOX"] = {
+  "folder_id" => folder_id,
+  "mailbox" => mnode,
+  "name" => "INBOX",
+  "uidvalidity" => uidvalidity,
+  "uidnext" => uidnext,
+  "active" => true
+}
+prop.save
+puts("fixture seeded: graph=" + graph_path + " property=" + property_path)

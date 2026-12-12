@@ -434,6 +434,7 @@ bool sp_vm_resolve(SpVm *vm, SpAst *ast, SpNodeId node,
                                  program)) {
         return false;
     }
+    sp_resolve_set_infer(vm->opts.infer); /* CP-80 */
     return sp_resolve_into(&vm->arena, &vm->diag, ast, node, program);
 }
 /* CP-08 : exécution du programme résolu. */

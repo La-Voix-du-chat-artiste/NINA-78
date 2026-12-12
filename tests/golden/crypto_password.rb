@@ -1,0 +1,13 @@
+# CP-76 : hash_password / verify_password / random_bytes_hex
+h = hash_password("s3cret")
+parts = h.split("$")
+puts(parts[0])
+puts(parts[1])
+puts(parts[2].length)
+puts(verify_password("s3cret", h))
+puts(verify_password("wrong", h))
+puts(verify_password("s3cret", "garbage"))
+r1 = random_bytes_hex(16)
+r2 = random_bytes_hex(16)
+puts(r1.length)
+puts(r1 == r2)

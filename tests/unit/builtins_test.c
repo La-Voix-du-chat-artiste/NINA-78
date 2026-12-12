@@ -140,7 +140,8 @@ static void test_string_errors(void)
 {
     expect_error("string plus non chaine", "\"a\" + 1", SP_ERR_TYPE);
     expect_error("string ordre", "\"a\" < \"b\"", SP_ERR_UNSUPPORTED);
-    expect_error("string index read", "\"ab\"[0]", SP_ERR_UNSUPPORTED);
+    /* CP-76 : String#[] est supporté (caractère ou nil hors bornes) */
+    expect_true("string index read", "", "\"ab\"[0] == \"a\" && \"ab\"[5] == nil");
     expect_error("string methode inconnue", "\"ab\".foo", SP_ERR_NAME);
     expect_error("string push", "\"ab\".push(1)", SP_ERR_NAME);
     expect_error("string length arite", "\"ab\".length(1)",

@@ -66,6 +66,9 @@ static void expect_error(const char *what, const char *src,
     sp_arena_destroy(&a);
 }
 
+static void expect_true(const char *what, const char *setup,
+                        const char *expr);
+
 static void expect_ok(const char *what, const char *src)
 {
     SpArena a;
@@ -286,13 +289,9 @@ static void test_error_programs(void)
               "a[1] = 2\n"
               "puts(a.length)\n"
               "puts(a[1])\n");
-    /* hors MVP à ce stade : String#+ est supporté depuis CP-10, la
-     * concaténation est couverte par builtins_test ; String#[] reste
-     * refusé (voir aussi golden core_unsupported) */
-    expect_error("string-index",
-                 "s = \"ab\"\n"
-                 "puts(s[0])\n",
-                 SP_ERR_UNSUPPORTED);
+    /* CP-76 : String#[] est supporté (caractère ou nil hors bornes) */
+    expect_true("string-index", "s = \"ab\"\n",
+                "(s[0] == \"a\") && (s[9] == nil)");
     /* CP-09 : un appel de méthode inconnue est SP_ERR_NAME (méthode
      * absente du type du récepteur, ici un entier) */
     expect_error("method-call",

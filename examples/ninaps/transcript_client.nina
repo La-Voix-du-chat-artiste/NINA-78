@@ -1,0 +1,158 @@
+# transcript_client.nina — replays a C:/S: transcript against a running server.
+# Usage: ./build/NINA-78 transcript_client.nina --port <port> --transcript <file>
+# Format (PRD annexe B):
+#   S: <server line>    — greeting + tagged lines asserted byte-for-byte
+#   C: <client line>    — a client command, then its S: response lines
+# 0x0 exit: runner checks output for FAIL (client exits 0 either way, prints result).
+
+class NinapsClient
+  def initialize(port, transcript_path)
+    @port = port
+    @transcript_path = transcript_path
+  end
+
+  def strip_cr(line)
+    parts = line.split("\r")
+    if parts.length >= 2 && parts[parts.length - 1].length == 0
+      return parts[0]
+    end
+    return line
+  end
+
+  def join_rest(parts)
+    s = ""
+    i = 1
+    while i < parts.length
+      if i > 1
+        s = s + " "
+      end
+      s = s + parts[i]
+      i = i + 1
+    end
+    return s
+  end
+
+  def read_line_fd(fd)
+    while true
+      if @buffer.length > 0
+        parts = @buffer.split("\n")
+        if parts.length >= 2
+          line = parts[0]
+          rest = ""
+          j = 1
+          while j < parts.length
+            if j > 1
+              rest = rest + "\n"
+            end
+            rest = rest + parts[j]
+            j = j + 1
+          end
+          @buffer = rest
+          return self.strip_cr(line)
+        end
+      end
+      chunk = tcp_read(fd, 4096)
+      if chunk.length == 0
+        return nil
+      end
+      @buffer = @buffer + chunk
+    end
+  end
+
+  def run
+    text = read_file(@transcript_path)
+    lines = text.split("\n")
+    i = 0
+    greeting = []
+    while i < lines.length
+      line = lines[i]
+      if line.length == 0
+        i = i + 1
+        next
+      end
+      h = line.split(" ")
+      if h[0] == "S:"
+        greeting.push(self.join_rest(h))
+        i = i + 1
+        next
+      end
+      if h[0] == "C:"
+        break
+      end
+      i = i + 1
+    end
+    fd = tcp_connect("127.0.0.1", @port)
+    @fd = fd
+    @buffer = ""
+    # greeting
+    k = 0
+    while k < greeting.length
+      got = self.read_line_fd(fd)
+      if got == nil || got != greeting[k]
+        puts("FAIL greeting line " + to_s(k + 1) + ": expected [" + greeting[k] + "] got [" + to_s(got) + "]")
+        return false
+      end
+      k = k + 1
+    end
+    # commands
+    command_count = 0
+    while i < lines.length
+      line = lines[i]
+      if line.length == 0
+        i = i + 1
+        next
+      end
+      h = line.split(" ")
+      if h[0] != "C:"
+        i = i + 1
+        next
+      end
+      content = self.join_rest(h)
+      expected = []
+      j = i + 1
+      while j < lines.length
+        l2 = lines[j]
+        if l2.length == 0
+          j = j + 1
+          next
+        end
+        h2 = l2.split(" ")
+        if h2[0] == "S:"
+          expected.push(self.join_rest(h2))
+          j = j + 1
+          next
+        end
+        if h2[0] == "C:"
+          break
+        end
+        j = j + 1
+      end
+      command_count = command_count + 1
+      tcp_write(fd, content + "\r\n")
+      m = 0
+      while m < expected.length
+        got = self.read_line_fd(fd)
+        if got == nil || got != expected[m]
+          puts("FAIL after command [" + content + "] expected line " + to_s(m + 1) + ": [" + expected[m] + "] got [" + to_s(got) + "]")
+          return false
+        end
+        m = m + 1
+      end
+      i = j
+    end
+    puts("PASS " + to_s(command_count) + " commands")
+    return true
+  end
+end
+
+args_list = args()
+port = 1143
+transcript_path = "tests/transcripts/select_fetch.txt"
+if args_list.length >= 1
+  port = args_list[0].to_i
+end
+if args_list.length >= 2
+  transcript_path = args_list[1]
+end
+client = NinapsClient.new(port, transcript_path)
+client.run()

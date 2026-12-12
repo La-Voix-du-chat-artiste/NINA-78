@@ -1,0 +1,24 @@
+S: * OK [CAPABILITY IMAP4rev1 SASL-IR UIDPLUS IDLE] nimaps 0.3 ready
+C: a1 LOGIN "ada@example.net" "s3cret"
+S: a1 OK [CAPABILITY IMAP4rev1 SASL-IR UIDPLUS IDLE] logged in
+C: a2 SELECT INBOX
+S: * FLAGS (\Answered \Flagged \Deleted \Seen \Draft)
+S: * OK [PERMANENTFLAGS (\Answered \Flagged \Deleted \Seen \Draft \*)] flags
+S: * 12 EXISTS
+S: * 2 RECENT
+S: * OK [UNSEEN 1] first unseen
+S: * OK [UIDVALIDITY 1727702401] uidvalidity
+S: * OK [UIDNEXT 13] next uid
+S: a2 OK [READ-WRITE] selected
+C: a3 LIST "" "*"
+S: * LIST (\HasNoChildren) "/" "INBOX"
+S: a3 OK LIST done
+C: a4 FETCH 12
+S: * 12 FETCH (UID 12 FLAGS (\Seen) INTERNALDATE "30-Sep-2026 12:03:11 +0000" ENVELOPE ("Tue, 29 Sep 2026 22:03:10 -0400" "Weekly status" ("Ada Lovelace" NIL "ada" "example.net") ("Ada Lovelace" NIL "ada" "example.net") (NIL NIL NIL NIL) ("Ada Lovelace" NIL "ada" "example.net") ("Team" NIL "team" "example.net") (NIL NIL NIL NIL) NIL "<m12@example.net>"))
+S: a4 OK fetched
+C: a5 STATUS INBOX (MESSAGES UNSEEN)
+S: * STATUS INBOX (MESSAGES 12 UNSEEN 11)
+S: a5 OK STATUS
+C: a6 LOGOUT
+S: * BYE nimaps signing off
+S: a6 OK logout complete
