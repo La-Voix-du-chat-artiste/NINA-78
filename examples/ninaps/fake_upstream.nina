@@ -1,8 +1,7 @@
 # fake_upstream.nina — scripted deterministic upstream IMAP server (N1 tests)
-# NOT for production: replays a fixed canned message set over the wire format
-# documented in imap_client.nina / imap_parser.nina. The server renders the
-# same token style as NINAPS (shared ImapParser; one token machinery, both
-# sides), so the fetcher's reply parsing is honest rather than copied.
+# NOT for production: replays a fixed canned message set over the real RFC 3501
+# wire format (greeting / LOGIN / SELECT / UID FETCH / LOGOUT). The client
+# (imap_client.nina) parses what the server emits — one format, both sides.
 #
 # Usage:
 #   ./build/NINA-78 fake_upstream.nina <port> <uidvalidity> <count>
@@ -11,9 +10,11 @@
 #   internal_date = "30-Sep-2026 12:03:1<i%10> +0000"
 #   size = 1024 * i ;  seen = (i % 3 == 0) ; answered = (i % 4 == 0)
 #   flagged = (i % 5 == 0) ; draft = false ; recent = (i % 2 == 0)
-#   envelope: "2026-09-30 12:03:11|<subject>|Ada Lovelace|ada|example.net|
-#   Ada Lovelace|ada|example.net|Team|team|example.net||.dom|"
-# Slots: date|subject|from_name|from_mb|from_host|to_name|to_mb|to_host
+#   envelope: date "2026-09-30 12:03:11 +0000", subject "Weekly status <i>",
+#     from/to: ("Ada Lovelace" NIL "ada" "example.net"),
+#     cc: ("Team" NIL "team" "example.net"),
+#     bcc: ("Bob" NIL "bob" "example.net"),
+#     in-reply-to: NIL, message-id: NIL
 
 class FakeUpstreamConn
   def handle
@@ -23,7 +24,7 @@ class FakeUpstreamConn
     @count = msg[2]
     @buffer = ""
     @parser = ImapParser.new()
-    tcp_write(@fd, "* OK fake_upstream ready\r\n")
+    tcp_write(@fd, "* OK [CAPABILITY IMAP4rev1] fake_upstream ready\r\n")
     self.run()
     tcp_close(@fd)
     return nil
@@ -67,10 +68,6 @@ class FakeUpstreamConn
             j = j + 1
           end
           @buffer = rest
-          # strip trailing CR
-          if line.length > 0 && line == ""
-            return ""
-          end
           parts2 = line.split("\r")
           if parts2.length >= 2 && parts2[parts2.length - 1].length == 0
             return parts2[0]
@@ -87,9 +84,27 @@ class FakeUpstreamConn
   end
 
   def dispatch(tag, verb, tokens)
-    # LOGIN <email> <password> -> OK UIDVALIDITY
+    # LOGIN <email> <password> -> OK [CAPABILITY IMAP4rev1]
     if verb == "LOGIN"
-      tcp_write(@fd, tag + " OK UIDVALIDITY " + to_s(@uidvalidity) + "\r\n")
+      tcp_write(@fd, tag + " OK [CAPABILITY IMAP4rev1] logged in\r\n")
+      return nil
+    end
+    # SELECT <mailbox> -> FLAGS/EXISTS/RECENT/UIDVALIDITY/UIDNEXT + OK
+    if verb == "SELECT"
+      recent = 0
+      i = 1
+      while i <= @count
+        if i % 2 == 0
+          recent = recent + 1
+        end
+        i = i + 1
+      end
+      tcp_write(@fd, "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)\r\n")
+      tcp_write(@fd, "* " + to_s(@count) + " EXISTS\r\n")
+      tcp_write(@fd, "* " + to_s(recent) + " RECENT\r\n")
+      tcp_write(@fd, "* OK [UIDVALIDITY " + to_s(@uidvalidity) + "]\r\n")
+      tcp_write(@fd, "* OK [UIDNEXT " + to_s(@count + 1) + "]\r\n")
+      tcp_write(@fd, tag + " OK [READ-WRITE] SELECT completed\r\n")
       return nil
     end
     # UID FETCH <from>:<to> -> one untagged line per message + tagged OK
@@ -121,8 +136,18 @@ class FakeUpstreamConn
       tcp_write(@fd, tag + " OK done\r\n")
       return nil
     end
+    # UID STORE <uid> FLAGS.SILENT (<flags>) -> OK (writeback drain probe)
+    if verb == "UID" && tokens.length >= 4 && tokens[2] == "STORE"
+      uid = tokens[3].to_i
+      if uid < 1 || uid > @count
+        tcp_write(@fd, tag + " NO [BADARGUMENTS] uid out of range\r\n")
+        return nil
+      end
+      tcp_write(@fd, tag + " OK STORE complete\r\n")
+      return nil
+    end
     if verb == "LOGOUT"
-      tcp_write(@fd, "* BYE fake signing off\r\n")
+      tcp_write(@fd, "* BYE signing off\r\n")
       tcp_write(@fd, tag + " OK logout complete\r\n")
       return nil
     end
@@ -154,8 +179,9 @@ class FakeUpstreamConn
         flags = flags + " \\Flagged"
       end
     end
-    envelope = m["envelope_date"] + "|" + m["subject"] + "|Ada Lovelace|ada|example.net|Ada Lovelace|ada|example.net"
-    return "* " + to_s(uid) + " FETCH (UID " + to_s(uid) + " FLAGS \"" + flags + "\" INTERNALDATE \"" + m["internal_date"] + "\" SIZE " + to_s(m["size"]) + " ENVELOPE \"" + envelope + "\")"
+    subject = m["subject"]
+    envelope = "\"" + m["envelope_date"] + "\" \"" + subject + "\"" + " ((\"Ada Lovelace\" NIL \"ada\" \"example.net\")) ((\"Ada Lovelace\" NIL \"ada\" \"example.net\")) ((\"Team\" NIL \"team\" \"example.net\")) ((\"Bob\" NIL \"bob\" \"example.net\")) NIL NIL"
+    return "* " + to_s(uid) + " FETCH (UID " + to_s(uid) + " FLAGS (" + flags + ") INTERNALDATE \"" + m["internal_date"] + "\" SIZE " + to_s(m["size"]) + " ENVELOPE (" + envelope + "))"
   end
 
   def message_for(uid)
@@ -173,7 +199,7 @@ class FakeUpstreamConn
       "internal_date" => internal_date,
       "size" => 1024 * uid,
       "subject" => subject,
-      "envelope_date" => "2026-09-30 12:03:11",
+      "envelope_date" => "2026-09-30 12:03:11 +0000",
       "envelope_subject" => subject,
       "envelope_from_name" => "Ada Lovelace",
       "envelope_from_adl" => nil,
@@ -191,14 +217,14 @@ class FakeUpstreamConn
       "envelope_to_adl" => nil,
       "envelope_to_mailbox" => "ada",
       "envelope_to_host" => "example.net",
-      "envelope_cc_name" => nil,
+      "envelope_cc_name" => "Team",
       "envelope_cc_adl" => nil,
-      "envelope_cc_mailbox" => nil,
-      "envelope_cc_host" => nil,
-      "envelope_bcc_name" => nil,
+      "envelope_cc_mailbox" => "team",
+      "envelope_cc_host" => "example.net",
+      "envelope_bcc_name" => "Bob",
       "envelope_bcc_adl" => nil,
-      "envelope_bcc_mailbox" => nil,
-      "envelope_bcc_host" => nil,
+      "envelope_bcc_mailbox" => "bob",
+      "envelope_bcc_host" => "example.net",
       "envelope_in_reply_to" => nil,
       "envelope_message_id" => nil
     }

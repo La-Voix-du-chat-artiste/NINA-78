@@ -79,6 +79,13 @@ class ImapSession
         i = i + 1
       end
       if lit_len != nil
+        # APPEND consumes the literal (RFC 3501 §6.4.9) — no language change
+        # is needed, just a read loop + MIME parse + insert. Every other
+        # command that takes a literal is refused (drain + BAD).
+        if verb == "APPEND"
+          self.cmd_append(tag, args, lit_len)
+          next
+        end
         tcp_write(@fd, "+ continuation\r\n")
         self.drain_literal(lit_len)
         tcp_write(@fd, tag + " BAD [UNSUPPORTED] literals not supported in this milestone\r\n")
@@ -242,19 +249,24 @@ class ImapSession
     end
     inner = args[0]
     if inner == "FETCH"
-      return self.cmd_fetch(tag, self.args_after(args, 1), true)
+      sub = self.args_after(args, 1)
+      return self.cmd_fetch(tag, sub, true)
     end
     if inner == "SEARCH"
-      return self.cmd_search(tag, self.args_after(args, 1), true)
+      sub = self.args_after(args, 1)
+      return self.cmd_search(tag, sub, true)
     end
     if inner == "STORE"
-      return self.cmd_store(tag, self.args_after(args, 1), true)
+      sub = self.args_after(args, 1)
+      return self.cmd_store(tag, sub, true)
     end
     if inner == "EXPUNGE"
-      return self.cmd_expunge(tag, self.args_after(args, 1), true)
+      sub = self.args_after(args, 1)
+      return self.cmd_expunge(tag, sub, true)
     end
     if inner == "COPY"
-      return self.cmd_copy(tag, self.args_after(args, 1), true)
+      sub = self.args_after(args, 1)
+      return self.cmd_copy(tag, sub, true)
     end
     tcp_write(@fd, tag + " BAD [UNSUPPORTED] UID " + inner + " not supported\r\n")
     return nil
@@ -430,10 +442,50 @@ class ImapSession
     end
     email = args[0]
     pass = args[1]
+    # PRD §12: rate limiting by SOURCE ADDRESS (not username), refusal before
+    # the hash runs, bounded LRU state in the property file. 5 failures / 60 s.
+    source_ip = tcp_peer_addr(@fd)
+    # PRD §12: rate limiting keyed by source address (IP, not username)
+    rl_key = "rl:" + source_ip
+    rl_meta = @store.property[rl_key]
+    now = clock_ms()
+    if rl_meta != nil
+      if rl_meta["window_start"] + 60000 > now && rl_meta["count"] >= 5
+        tcp_write(@fd, tag + " NO [TOOMANYAUTHFAILURES] too many login failures, retry later\r\n")
+        return nil
+      end
+    end
     mailbox = @store.mailbox_for(email)
-    if mailbox == nil || mailbox["password"] != pass
+    ok = false
+    if mailbox != nil
+      stored = mailbox["password"]
+      if stored != nil && stored.length > 0
+        if verify_password(pass, stored)
+          ok = true
+        else
+          # legacy: plaintext fixture passwords (pre-N4 interim)
+          if stored == pass
+            ok = true
+          end
+        end
+      end
+    end
+    if ok == false
+      # record failure against the source address
+      if rl_meta == nil || rl_meta["window_start"] + 60000 <= now
+        rl_meta = {"count" => 1, "window_start" => now}
+      else
+        rl_meta["count"] = rl_meta["count"] + 1
+      end
+      @store.property[rl_key] = rl_meta
+      @store.property.save
+      # NOTE: rl entry persisted in the property file (bounded per source address)
       tcp_write(@fd, tag + " NO [AUTHENTICATIONFAILED] login failed\r\n")
       return nil
+    end
+    # success — clear the failure counter
+    if rl_meta != nil
+      @store.property.delete(rl_key)
     end
     @email = email
     @state = "authenticated"
@@ -504,7 +556,8 @@ class ImapSession
     end
     folder_id = folder["folder_id"]
     ids = self.sorted_ids(folder_id)
-    set = self.parse_set(args[0], self.set_max_for(ids, folder, uid_mode))
+    max_call = self.set_max_for(ids, folder, uid_mode)
+    set = self.parse_set(args[0], max_call)
     if set == nil
       tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid sequence set: " + args[0] + "\r\n")
       return nil
@@ -741,7 +794,9 @@ class ImapSession
     if option.split(".SILENT").length > 1
       silent = true
     end
-    set = self.parse_set(set_arg, self.set_max_for(self.sorted_ids(folder["folder_id"]), folder, uid_mode))
+    ids_for_set = self.sorted_ids(folder["folder_id"])
+    max_call = self.set_max_for(ids_for_set, folder, uid_mode)
+    set = self.parse_set(set_arg, max_call)
     if set == nil
       tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid sequence set: " + set_arg + "\r\n")
       return nil
@@ -819,6 +874,9 @@ class ImapSession
         i = i + 1
       end
     end
+    # load the mailbox (once) for the writeback check — mailbox meta carries
+    # the opt-in upstream_writeback flag (PRD §8.4)
+    mailbox_meta = @store.mailbox_for(@email)
     # apply flags to each target
     i = 0
     while i < targets.length
@@ -929,6 +987,41 @@ class ImapSession
       new_msg = @store.graph_node(node_id)
       if silent == false
         tcp_write(@fd, @responder.fetch_response(msn, new_msg) + "\r\n")
+      end
+      if mailbox_meta != nil && mailbox_meta["upstream_writeback"] == true
+        flag_snapshot = ""
+        if new_msg["seen"] == true
+          flag_snapshot = "\\Seen"
+        end
+        if new_msg["answered"] == true
+          if flag_snapshot.length > 0
+            flag_snapshot = flag_snapshot + " \\Answered"
+          else
+            flag_snapshot = "\\Answered"
+          end
+        end
+        if new_msg["flagged"] == true
+          if flag_snapshot.length > 0
+            flag_snapshot = flag_snapshot + " \\Flagged"
+          else
+            flag_snapshot = "\\Flagged"
+          end
+        end
+        if new_msg["deleted"] == true
+          if flag_snapshot.length > 0
+            flag_snapshot = flag_snapshot + " \\Deleted"
+          else
+            flag_snapshot = "\\Deleted"
+          end
+        end
+        if new_msg["draft"] == true
+          if flag_snapshot.length > 0
+            flag_snapshot = flag_snapshot + " \\Draft"
+          else
+            flag_snapshot = "\\Draft"
+          end
+        end
+        @store.flag_write_enqueue(@email, folder["name"], folder_id, new_msg["uid"], flag_snapshot)
       end
       i = i + 1
     end
@@ -1082,7 +1175,8 @@ class ImapSession
       end
       if first_char == "*" || (first_char != nil && first_char.to_i >= 1 && first_char.to_i <= 9)
         # looks like a set
-        set = self.parse_set(first, self.set_max_for(ids, folder, uid_mode))
+        max_call = self.set_max_for(ids, folder, uid_mode)
+        set = self.parse_set(first, max_call)
         if set == nil
           tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid set: " + first + "\r\n")
           return nil
@@ -1144,6 +1238,34 @@ class ImapSession
           return nil
         end
         keys.push({"op" => "uid", "value" => args[i + 1].to_i})
+        i = i + 2
+      elsif k == "BODY"
+        if i + 1 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] BODY requires a value\r\n")
+          return nil
+        end
+        keys.push({"op" => "body", "value" => args[i + 1]})
+        i = i + 2
+      elsif k == "TEXT"
+        if i + 1 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] TEXT requires a value\r\n")
+          return nil
+        end
+        keys.push({"op" => "text", "value" => args[i + 1]})
+        i = i + 2
+      elsif k == "HEADER"
+        if i + 2 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] HEADER requires a field and a value\r\n")
+          return nil
+        end
+        keys.push({"op" => "header", "field" => args[i + 1], "value" => args[i + 2]})
+        i = i + 3
+      elsif k == "KEYWORD"
+        if i + 1 >= args.length
+          tcp_write(@fd, tag + " BAD [BADARGUMENTS] KEYWORD requires a flag name\r\n")
+          return nil
+        end
+        keys.push({"op" => "keyword", "value" => args[i + 1]})
         i = i + 2
       elsif k == "UNANSWERED"
         keys.push({"op" => "unanswered"})
@@ -1244,6 +1366,34 @@ class ImapSession
         elsif next_k == "OLD"
           keys.push({"op" => "recent"})
           i = i + 2
+        elsif next_k == "BODY"
+          if i + 2 >= args.length
+            tcp_write(@fd, tag + " BAD [BADARGUMENTS] NOT BODY requires a value\r\n")
+            return nil
+          end
+          keys.push({"op" => "not_body", "value" => args[i + 2]})
+          i = i + 3
+        elsif next_k == "TEXT"
+          if i + 2 >= args.length
+            tcp_write(@fd, tag + " BAD [BADARGUMENTS] NOT TEXT requires a value\r\n")
+            return nil
+          end
+          keys.push({"op" => "not_text", "value" => args[i + 2]})
+          i = i + 3
+        elsif next_k == "HEADER"
+          if i + 3 >= args.length
+            tcp_write(@fd, tag + " BAD [BADARGUMENTS] NOT HEADER requires a field and a value\r\n")
+            return nil
+          end
+          keys.push({"op" => "not_header", "field" => args[i + 2], "value" => args[i + 3]})
+          i = i + 4
+        elsif next_k == "KEYWORD"
+          if i + 2 >= args.length
+            tcp_write(@fd, tag + " BAD [BADARGUMENTS] NOT KEYWORD requires a flag name\r\n")
+            return nil
+          end
+          keys.push({"op" => "not_keyword", "value" => args[i + 2]})
+          i = i + 3
         elsif next_k == "BEFORE" || next_k == "ON" || next_k == "SINCE" || next_k == "SENTBEFORE" || next_k == "SENTON" || next_k == "SENTSINCE"
           if i + 2 >= args.length
             tcp_write(@fd, tag + " BAD [BADARGUMENTS] NOT " + next_k + " requires a date\r\n")
@@ -1348,6 +1498,256 @@ class ImapSession
     return nil
   end
 
+  # APPEND <mailbox> [(\flag) ...] {n} — RFC 3501 §6.4.9.
+  # Reads exactly lit_len bytes, parses them with MimeParser, inserts the
+  # message, persists, and replies OK [APPENDUID <mailbox> <uid>].
+  def cmd_append(tag, args, lit_len)
+    if @state == "not_authenticated"
+      tcp_write(@fd, tag + " NO [NOTAUTHENTICATED] not authenticated\r\n")
+      return nil
+    end
+    if @read_only == true
+      tcp_write(@fd, tag + " NO [READ-ONLY] cannot append in an EXAMINE'd mailbox\r\n")
+      return nil
+    end
+    if args.length < 1
+      tcp_write(@fd, tag + " BAD [BADARGUMENTS] APPEND requires a mailbox name\r\n")
+      return nil
+    end
+    mailbox_name = args[0]
+    folder = @store.folder(@email, mailbox_name)
+    if folder == nil
+      tcp_write(@fd, tag + " NO [NOSUCH] unknown mailbox: " + mailbox_name + "\r\n")
+      return nil
+    end
+    # flag group: identifiers like (\Seen) — same paren-token handling as STORE
+    flags = []
+    i = 1
+    while i < args.length
+      t = args[i]
+      core = self.strip_paren_token(t)
+      if core == "\\Seen"
+        flags.push("\\Seen")
+        i = i + 1
+      elsif core == "\\Answered"
+        flags.push("\\Answered")
+        i = i + 1
+      elsif core == "\\Flagged"
+        flags.push("\\Flagged")
+        i = i + 1
+      elsif core == "\\Deleted"
+        flags.push("\\Deleted")
+        i = i + 1
+      elsif core == "\\Draft"
+        flags.push("\\Draft")
+        i = i + 1
+      else
+        tcp_write(@fd, tag + " BAD [BADARGUMENTS] unknown flag: " + t + "\r\n")
+        return nil
+      end
+    end
+    # read the literal payload (buffered eager-client bytes count too)
+    payload = ""
+    left = lit_len
+    if @buffer.length > 0
+      if @buffer.length >= left
+        payload = @buffer
+        left = 0
+      else
+        payload = @buffer
+        left = left - @buffer.length
+      end
+      @buffer = ""
+    end
+    while left > 0
+      chunk = tcp_read(@fd, left)
+      if chunk.length == 0
+        tcp_write(@fd, tag + " NO [ABORTED] connection lost during append\r\n")
+        return nil
+      end
+      payload = payload + chunk
+      left = left - chunk.length
+    end
+    # split on LF; the literal may carry CRLF (SMTP DATA uses CRLF) — strip CR
+    lines = []
+    raw_parts = payload.split("\n")
+    j = 0
+    while j < raw_parts.length
+      part = raw_parts[j]
+      parts2 = part.split("\r")
+      if parts2.length >= 2 && parts2[parts2.length - 1].length == 0
+        lines.push(parts2[0])
+      else
+        lines.push(part)
+      end
+      j = j + 1
+    end
+    parser = MimeParser.new()
+    parsed = parser.parse(lines)
+    size = payload.length
+    uid = @store.insert_message(folder, parsed, size, false)
+    # apply requested flag(s) to the inserted message
+    node_id = self._find_message_node(folder, uid)
+    # flags are best-effort: if the lookup fails (corrupt graph), the message
+    # is still appended — return the uid with flags unapplied
+    new_seen = false
+    new_answered = false
+    new_flagged = false
+    new_deleted = false
+    new_draft = false
+    k = 0
+    while k < flags.length
+      f = flags[k]
+      if f == "\\Seen"
+        new_seen = true
+      end
+      if f == "\\Answered"
+        new_answered = true
+      end
+      if f == "\\Flagged"
+        new_flagged = true
+      end
+      if f == "\\Deleted"
+        new_deleted = true
+      end
+      if f == "\\Draft"
+        new_draft = true
+      end
+      k = k + 1
+    end
+    if node_id != nil
+      if new_seen == true
+        @store.graph.set(node_id, "seen", true)
+      end
+      if new_answered == true
+        @store.graph.set(node_id, "answered", true)
+      end
+      if new_flagged == true
+        @store.graph.set(node_id, "flagged", true)
+      end
+      if new_deleted == true
+        @store.graph.set(node_id, "deleted", true)
+      end
+      if new_draft == true
+        @store.graph.set(node_id, "draft", true)
+      end
+    end
+    @store.persist()
+    tcp_write(@fd, tag + " OK [APPENDUID " + mailbox_name + " " + to_s(uid) + "] appended\r\n")
+    return nil
+  end
+
+  # find the Message node inserted for the given uid in a folder
+  def _find_message_node(folder, uid)
+    ids = @store.message_ids_in(folder["folder_id"])
+    i = 0
+    while i < ids.length
+      node = @store.graph_node(ids[i])
+      if node["uid"] == uid
+        return ids[i]
+      end
+      i = i + 1
+    end
+    return nil
+  end
+
+  # case-insensitive substring match (RFC 3501 §6.4.4: BODY/TEXT/HEADER
+  # searches are case-insensitive); nil haystack/needle treated as ""
+  def contains_ci(haystack, needle)
+    if needle == nil || needle.length == 0
+      return true
+    end
+    h = haystack
+    if h == nil
+      h = ""
+    end
+    return to_upper(h).split(to_upper(needle)).length > 1
+  end
+
+  def raw_body(node)
+    if node["body_raw"] == nil
+      return ""
+    end
+    return node["body_raw"]
+  end
+
+  def raw_headers(node)
+    if node["headers_raw"] == nil
+      return ""
+    end
+    return node["headers_raw"]
+  end
+
+  # case-insensitive substring match on ONE header field's value
+  def header_ci_contains(node, field, needle)
+    raw = self.raw_headers(node)
+    if raw.length == 0
+      return false
+    end
+    want = to_upper(field)
+    lines = raw.split("\n")
+    i = 0
+    while i < lines.length
+      line = lines[i]
+      colon = line.split(":")
+      if colon.length >= 2 && to_upper(colon[0]) == want
+        value = ""
+        j = 1
+        while j < colon.length
+          if j > 1
+            value = value + ":"
+          end
+          value = value + colon[j]
+          j = j + 1
+        end
+        return self.contains_ci(value, needle)
+      end
+      i = i + 1
+    end
+    return false
+  end
+
+  # KEYWORD → flag mapping (NINAPS stores system flags only; no
+  # user-defined keywords). Accepts "\\Seen" or "Seen".
+  def keyword_matches(node, flag)
+    f = flag
+    if f != nil && f.length > 0 && f[0] == "\\"
+      f = self.drop_prefix1(f)
+    end
+    f_up = to_upper(f)
+    if f_up == "SEEN"
+      return node["seen"] == true
+    end
+    if f_up == "ANSWERED"
+      return node["answered"] == true
+    end
+    if f_up == "FLAGGED"
+      return node["flagged"] == true
+    end
+    if f_up == "DELETED"
+      return node["deleted"] == true
+    end
+    if f_up == "DRAFT"
+      return node["draft"] == true
+    end
+    if f_up == "RECENT"
+      return node["recent"] == true
+    end
+    return false
+  end
+
+  def drop_prefix1(s)
+    out = ""
+    i = 0
+    while i < s.length
+      if i >= 1
+        out = out + s[i]
+      end
+      i = i + 1
+    end
+    return out
+  end
+
   def message_matches(node, keys)
     i = 0
     while i < keys.length
@@ -1378,6 +1778,26 @@ class ImapSession
         ok = node["envelope_to_mailbox"].split(k["value"]).length > 1
       elsif op == "uid"
         ok = node["uid"] == k["value"]
+      elsif op == "body"
+        ok = self.contains_ci(node["body_raw"], k["value"])
+      elsif op == "not_body"
+        ok = !self.contains_ci(node["body_raw"], k["value"])
+      elsif op == "text"
+        body = self.raw_body(node)
+        headers = self.raw_headers(node)
+        ok = self.contains_ci(node["subject"], k["value"]) || self.contains_ci(body, k["value"]) || self.contains_ci(headers, k["value"])
+      elsif op == "not_text"
+        body = self.raw_body(node)
+        headers = self.raw_headers(node)
+        ok = !(self.contains_ci(node["subject"], k["value"]) || self.contains_ci(body, k["value"]) || self.contains_ci(headers, k["value"]))
+      elsif op == "header"
+        ok = self.header_ci_contains(node, k["field"], k["value"])
+      elsif op == "not_header"
+        ok = !self.header_ci_contains(node, k["field"], k["value"])
+      elsif op == "keyword"
+        ok = self.keyword_matches(node, k["value"])
+      elsif op == "not_keyword"
+        ok = !self.keyword_matches(node, k["value"])
       elsif op == "unanswered"
         ok = node["answered"] != true
       elsif op == "unflagged"
@@ -1457,7 +1877,8 @@ class ImapSession
     ids = self.sorted_ids(folder_id)
     set = nil
     if args.length >= 1
-      set = self.parse_set(args[0], self.set_max_for(ids, folder, uid_mode))
+      max_call = self.set_max_for(ids, folder, uid_mode)
+      set = self.parse_set(args[0], max_call)
       if set == nil
         tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid set: " + args[0] + "\r\n")
         return nil
@@ -1695,7 +2116,8 @@ class ImapSession
     dest_name = args[1]
     folder_id = folder["folder_id"]
     ids = self.sorted_ids(folder_id)
-    set = self.parse_set(set_arg, self.set_max_for(ids, folder, uid_mode))
+    max_call = self.set_max_for(ids, folder, uid_mode)
+    set = self.parse_set(set_arg, max_call)
     if set == nil
       tcp_write(@fd, tag + " BAD [BADARGUMENTS] invalid sequence set: " + set_arg + "\r\n")
       return nil

@@ -1,17 +1,21 @@
 # mime_parse.nina — RFC 5322 (+ RFC 2047/2046 subset) envelope parser.
 #
-# Used at insert time by the SMTP commit path (PRD §6.2): produces the
-# envelope JSON blocks + search columns from the raw DATA stream, once.
+# Used at insert time by the SMTP commit path (PRD §6.2) and by IMAP APPEND:
+# produces the envelope JSON blocks + search columns from the raw DATA stream,
+# once.
 #
-# Known limitations (honest, documented):
-#   - header-name matching is exact-case (no to_upper builtin)
-#   - RFC 2047: only the Q-word wrapper is stripped and "_" -> " " is
-#     applied; hex sequences and B (base64) words are NOT decoded (no
-#     indexing/base64 builtin in NINA-78)
-#   - addresses: first address of the list only (no quoted-name/list
-#     unfolding); display names with embedded commas are not unfolded
+# Current scope:
+#   - header-name matching is case-insensitive (RFC 5322 §3.6)
+#   - RFC 2047: Q-word decode (_ -> " " + =XX hex) and B (base64) word decode
+#   - addresses: full address list (quote-aware comma split, quoted-name
+#     unfolding); parse_address keeps the first address for the legacy keys
 #   - RFC 2046 tree: only a flat summary (content_type/charset/boundary),
 #     not a full nested MIME tree walk
+#
+# Documented limits (honest):
+#   - quoted names do not unescape embedded \" / \\ (RFC 5322 quoted-string
+#     rules are not fully honored; names are kept as trimmed text)
+#   - only the flat body structure is kept; no nested multipart walk
 
 class MimeParser
   def initialize
@@ -127,12 +131,75 @@ class MimeParser
     return out
   end
 
+  # substring [pos, pos+len) — NINA-78 has no slice builtin
+  def substr(s, pos, len)
+    if pos < 0
+      pos = 0
+    end
+    if pos >= s.length
+      return ""
+    end
+    out = ""
+    i = 0
+    while i < len && pos + i < s.length
+      out = out + s[pos + i]
+      i = i + 1
+    end
+    return out
+  end
+
+  def drop_prefix(s, n)
+    out = ""
+    i = 0
+    while i < s.length
+      if i >= n
+        out = out + s[i]
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  def drop_suffix(s, n)
+    out = ""
+    i = 0
+    while i < s.length - n
+      out = out + s[i]
+      i = i + 1
+    end
+    return out
+  end
+
+  def strip_quotes(s)
+    out = s
+    if out.length >= 2 && out[0] == "\"" && out[out.length - 1] == "\""
+      out = self.drop_prefix(out, 1)
+      out = self.drop_suffix(out, 1)
+    end
+    return out
+  end
+
+  def join_lines(lines)
+    out = ""
+    i = 0
+    while i < lines.length
+      if i > 0
+        out = out + "\n"
+      end
+      out = out + lines[i]
+      i = i + 1
+    end
+    return out
+  end
+
   def header_value(lines, name)
+    # RFC 5322 §3.6: header names are case-insensitive
+    want = to_upper(name)
     i = 0
     while i < lines.length
       line = lines[i]
       parts = line.split(":")
-      if parts.length >= 2 && parts[0] == name
+      if parts.length >= 2 && to_upper(parts[0]) == want
         value = ""
         j = 1
         while j < parts.length
@@ -243,11 +310,13 @@ class MimeParser
   end
 
   def header_present(lines, name)
+    # RFC 5322 §3.6 — case-insensitive
+    want = to_upper(name)
     i = 0
     while i < lines.length
       line = lines[i]
       parts = line.split(":")
-      if parts.length >= 2 && parts[0] == name
+      if parts.length >= 2 && to_upper(parts[0]) == want
         return true
       end
       i = i + 1
@@ -255,86 +324,192 @@ class MimeParser
     return false
   end
 
-  # strip the RFC 2047 wrapper and un-escape the Q-word "_" -> " " only.
-  # Base64/B payloads are kept as-is (hex/idx builtin missing).
-  def decode_2047(s)
-    parts = s.split("=?")
-    if parts.length <= 1
-      return s
+  # ---- RFC 2047 -----------------------------------------------------------
+  # hex char -> value (upper-case)
+  def hex_char_value(c)
+    if c == "0"
+      return 0
     end
+    if c == "1"
+      return 1
+    end
+    if c == "2"
+      return 2
+    end
+    if c == "3"
+      return 3
+    end
+    if c == "4"
+      return 4
+    end
+    if c == "5"
+      return 5
+    end
+    if c == "6"
+      return 6
+    end
+    if c == "7"
+      return 7
+    end
+    if c == "8"
+      return 8
+    end
+    if c == "9"
+      return 9
+    end
+    if c == "A"
+      return 10
+    end
+    if c == "B"
+      return 11
+    end
+    if c == "C"
+      return 12
+    end
+    if c == "D"
+      return 13
+    end
+    if c == "E"
+      return 14
+    end
+    if c == "F"
+      return 15
+    end
+    return nil
+  end
+
+  def hex_byte(hex2)
+    if hex2.length != 2
+      return nil
+    end
+    hi = self.hex_char_value(hex2[0])
+    lo = self.hex_char_value(hex2[1])
+    if hi == nil || lo == nil
+      return nil
+    end
+    return hi * 16 + lo
+  end
+
+  # Q-word: '_' -> ' ', "=XX" hex escapes -> byte
+  def decode_q_word(s)
     out = ""
     i = 0
-    while i < parts.length
-      part = parts[i]
-      if i == 0
-        out = out + part
+    while i < s.length
+      c = s[i]
+      if c == "_"
+        out = out + " "
         i = i + 1
         next
       end
-      seg = part.split("?=")
-      enc = seg[0]
-      literal = ""
-      if seg.length >= 2
-        j = 1
-        while j < seg.length
-          if j > 1
-            literal = literal + "?="
-          end
-          literal = literal + seg[j]
-          j = j + 1
+      if c == "=" && i + 2 < s.length
+        hex = to_upper(s[i + 1]) + to_upper(s[i + 2])
+        v = self.hex_byte(hex)
+        if v != nil
+          out = out + char_by_code(v)
+          i = i + 3
+          next
         end
       end
-      fields = enc.split("?")
-      if fields.length >= 3
-        enc_name = fields[1]
-        text = ""
-        j = 2
-        while j < fields.length
-          if j > 2
-            text = text + "?"
-          end
-          text = text + fields[j]
-          j = j + 1
-        end
-        if enc_name == "Q"
-          words = text.split("_")
-          decoded = ""
-          m = 0
-          while m < words.length
-            if m > 0
-              decoded = decoded + " "
-            end
-            decoded = decoded + words[m]
-            m = m + 1
-          end
-          out = out + decoded + literal
-        else
-          out = out + text + literal
-        end
-      else
-        out = out + part
-      end
+      out = out + c
       i = i + 1
     end
     return out
   end
 
-  # first address of an RFC 5322 list; name/mailbox/host.
-  # Display names may contain commas inside quotes — not unfolded (honest).
-  def parse_address(raw)
-    # take first address item from the list (no quoted-name unfolding)
-    parts = raw.split(",")
-    first = ""
-    if parts.length >= 1
-      first = parts[0]
+  # RFC 2047: decode any =?charset?enc?word?= wrapper in the string
+  # (Q = underscore space + =XX hex; B = base64 ; others left as text).
+  def decode_2047(s)
+    out = ""
+    i = 0
+    while i < s.length
+      if i + 1 < s.length && s[i] == "=" && s[i + 1] == "?"
+        j = i + 2
+        while j + 1 < s.length && !(s[j] == "?" && s[j + 1] == "=")
+          j = j + 1
+        end
+        if j + 1 < s.length && s[j] == "?" && s[j + 1] == "="
+          word_part = self.substr(s, i + 2, j - i - 2)
+          fields = word_part.split("?")
+          if fields.length >= 3
+            enc = fields[1]
+            text = ""
+            k = 2
+            while k < fields.length
+              if k > 2
+                text = text + "?"
+              end
+              text = text + fields[k]
+              k = k + 1
+            end
+            enc_up = to_upper(enc)
+            if enc_up == "Q"
+              text = self.decode_q_word(text)
+            elsif enc_up == "B"
+              text = base64_decode(text)
+            end
+            out = out + text
+            i = j + 2
+            next
+          end
+        end
+      end
+      out = out + s[i]
+      i = i + 1
     end
-    first = self.trim_value(first)
+    return out
+  end
+
+  # ---- addresses (RFC 5322 §3.4) -------------------------------------------
+  # Quote-aware split on commas (escaped \" inside quotes does not split)
+  def split_address_pieces(raw)
+    pieces = []
+    cur = ""
+    in_q = false
+    i = 0
+    while i < raw.length
+      c = raw[i]
+      if in_q == true
+        cur = cur + c
+        if c == "\\" && i + 1 < raw.length
+          cur = cur + raw[i + 1]
+          i = i + 2
+          next
+        end
+        if c == "\""
+          in_q = false
+        end
+        i = i + 1
+        next
+      end
+      if c == "\""
+        in_q = true
+        cur = cur + c
+        i = i + 1
+        next
+      end
+      if c == ","
+        pieces.push(cur)
+        cur = ""
+        i = i + 1
+        next
+      end
+      cur = cur + c
+      i = i + 1
+    end
+    if cur.length > 0
+      pieces.push(cur)
+    end
+    return pieces
+  end
+
+  # one `name <mailbox@host>` piece -> {name, mailbox, host}
+  def parse_addr_piece(piece)
     name = nil
-    addr = first
-    inner = first.split("<")
+    addr = piece
+    inner = piece.split("<")
     if inner.length >= 2
-      # name, then address in angle brackets
       name = self.trim_value(inner[0])
+      name = self.strip_quotes(name)
       if name.length == 0
         name = nil
       end
@@ -344,18 +519,73 @@ class MimeParser
         addr = ip[0]
       end
     end
+    if name != nil
+      name = self.decode_2047(name)
+    end
     mailbox = ""
     host = ""
     if addr.length > 0
       at = addr.split("@")
       if at.length >= 2
-        mailbox = at[0]
-        host = at[1]
+        mailbox = self.trim_value(at[0])
+        host = self.trim_value(at[1])
       else
         host = addr
       end
     end
     return {"name" => name, "mailbox" => mailbox, "host" => host}
+  end
+
+  # full address list (RFC 5322 §3.4) — quote-aware comma split
+  def parse_address_list(raw)
+    raw = self.trim_value(raw)
+    if raw.length == 0
+      return {"addresses" => []}
+    end
+    pieces = self.split_address_pieces(raw)
+    addresses = []
+    i = 0
+    while i < pieces.length
+      piece = self.trim_value(pieces[i])
+      if piece.length > 0
+        addresses.push(self.parse_addr_piece(piece))
+      end
+      i = i + 1
+    end
+    return {"addresses" => addresses}
+  end
+
+  # legacy single-address entry point (first address of the list)
+  def parse_address(raw)
+    list = self.parse_address_list(raw)
+    addresses = list["addresses"]
+    if addresses.length > 0
+      return addresses[0]
+    end
+    return {"name" => nil, "mailbox" => "", "host" => ""}
+  end
+
+  # render a full address list as a comma-joined display string
+  def render_addresses(addresses)
+    out = ""
+    i = 0
+    while i < addresses.length
+      a = addresses[i]
+      if i > 0
+        out = out + ", "
+      end
+      name = a["name"]
+      mailbox = a["mailbox"]
+      host = a["host"]
+      addr = mailbox + "@" + host
+      if name != nil && name.length > 0
+        out = out + name + " <" + addr + ">"
+      else
+        out = out + addr
+      end
+      i = i + 1
+    end
+    return out
   end
 
   # The full result: envelope JSON + body structure + denormalized search columns.
@@ -384,22 +614,28 @@ class MimeParser
     end
     subject = self.decode_2047(subject)
 
-    from = self.parse_address(from_h)
-    to = self.parse_address(to_h)
-    sender = self.parse_address(sender_h)
-    if sender["mailbox"].length == 0 && sender["host"].length == 0
+    from_list = self.parse_address_list(from_h)
+    to_list = self.parse_address_list(to_h)
+    sender_list = self.parse_address_list(sender_h)
+    reply_to_list = self.parse_address_list(reply_to_h)
+    cc_list = self.parse_address_list(cc_h)
+    bcc_list = self.parse_address_list(bcc_h)
+
+    from = self.first_address(from_list)
+    sender = self.first_address(sender_list)
+    if sender["mailbox"].length == 0 && sender["host"].length == 0 && sender["name"] == nil
       # no Sender header: sender mirrors From (same convention as before)
       sender = {"name" => from["name"], "mailbox" => from["mailbox"], "host" => from["host"]}
     end
-    reply_to = self.parse_address(reply_to_h)
+    reply_to = self.first_address(reply_to_list)
     if reply_to["mailbox"].length == 0 && reply_to["host"].length == 0 && reply_to["name"] == nil
       reply_to = {"name" => nil, "mailbox" => nil, "host" => nil}
     end
-    cc = self.parse_address(cc_h)
+    cc = self.first_address(cc_list)
     if cc["mailbox"].length == 0 && cc["host"].length == 0 && cc["name"] == nil
       cc = {"name" => nil, "mailbox" => nil, "host" => nil}
     end
-    bcc = self.parse_address(bcc_h)
+    bcc = self.first_address(bcc_list)
     if bcc["mailbox"].length == 0 && bcc["host"].length == 0 && bcc["name"] == nil
       bcc = {"name" => nil, "mailbox" => nil, "host" => nil}
     end
@@ -451,7 +687,7 @@ class MimeParser
            "from" => from,
            "sender" => sender,
            "reply_to" => reply_to,
-           "to" => to,
+           "to" => self.first_address(to_list),
            "cc" => cc,
            "bcc" => bcc,
            "content_type" => content_type,
@@ -460,7 +696,22 @@ class MimeParser
            "multipart" => multipart,
            "body_lines" => body,
            "body_text" => body_text,
-           "content_transfer_encoding" => nil}
+           "content_transfer_encoding" => nil,
+           "from_all" => self.render_addresses(from_list["addresses"]),
+           "sender_all" => self.render_addresses(sender_list["addresses"]),
+           "to_all" => self.render_addresses(to_list["addresses"]),
+           "cc_all" => self.render_addresses(cc_list["addresses"]),
+           "bcc_all" => self.render_addresses(bcc_list["addresses"]),
+           "headers_raw" => self.join_lines(unfolded)}
     return out
+  end
+
+  # first address of a parsed list (or nil-ish shape when empty)
+  def first_address(list)
+    addresses = list["addresses"]
+    if addresses.length > 0
+      return addresses[0]
+    end
+    return {"name" => nil, "mailbox" => "", "host" => ""}
   end
 end

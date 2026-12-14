@@ -230,26 +230,6 @@ class SmtpSession
   def commit_data
     parser = MimeParser.new()
     parsed = parser.parse(@data_lines)
-    date_h = parsed["date"]
-    subject = parsed["subject"]
-    message_id = parsed["message_id"]
-    in_reply_to = parsed["in_reply_to"]
-    body_structure = parsed["content_type"]
-    if parsed["charset"] != nil
-      body_structure = body_structure + "; charset=" + parsed["charset"]
-    end
-    if parsed["boundary"] != nil
-      body_structure = body_structure + "; boundary=" + parsed["boundary"]
-    end
-    body_text = parsed["body_text"]
-    internal_ts = clock_ms() / 1000
-    date_ts = parsed["date_ts"]
-    from_addr = parsed["from"]
-    sender_addr = parsed["sender"]
-    reply_to_addr = parsed["reply_to"]
-    to_addr = parsed["to"]
-    cc_addr = parsed["cc"]
-    bcc_addr = parsed["bcc"]
     size = @data_bytes
     recipients = @rcpts
     n_rcpts = recipients.length
@@ -262,54 +242,7 @@ class SmtpSession
         tcp_close(@fd)
         return nil
       end
-      uid = @store.allocate_uid(rcpt, "INBOX")
-      props = {"folder_id" => folder["folder_id"],
-               "uid" => uid,
-               "seen" => false,
-               "answered" => false,
-               "flagged" => false,
-               "deleted" => false,
-               "draft" => false,
-               "recent" => true,
-               "message_id" => message_id,
-               "subject" => subject,
-               "internal_date" => date_h,
-               "internal_ts" => internal_ts,
-               "date_ts" => date_ts,
-               "size" => size,
-               "envelope_date" => date_h,
-               "envelope_subject" => subject,
-               "envelope_from_name" => from_addr["name"],
-               "envelope_from_adl" => nil,
-               "envelope_from_mailbox" => from_addr["mailbox"],
-               "envelope_from_host" => from_addr["host"],
-               "envelope_sender_name" => sender_addr["name"],
-               "envelope_sender_adl" => nil,
-               "envelope_sender_mailbox" => sender_addr["mailbox"],
-               "envelope_sender_host" => sender_addr["host"],
-               "envelope_reply_to_name" => reply_to_addr["name"],
-               "envelope_reply_to_adl" => nil,
-               "envelope_reply_to_mailbox" => reply_to_addr["mailbox"],
-               "envelope_reply_to_host" => reply_to_addr["host"],
-               "envelope_to_name" => to_addr["name"],
-               "envelope_to_adl" => nil,
-               "envelope_to_mailbox" => to_addr["mailbox"],
-               "envelope_to_host" => to_addr["host"],
-               "envelope_cc_name" => cc_addr["name"],
-               "envelope_cc_adl" => nil,
-               "envelope_cc_mailbox" => cc_addr["mailbox"],
-               "envelope_cc_host" => cc_addr["host"],
-               "envelope_bcc_name" => bcc_addr["name"],
-               "envelope_bcc_adl" => nil,
-               "envelope_bcc_mailbox" => bcc_addr["mailbox"],
-               "envelope_bcc_host" => bcc_addr["host"],
-               "envelope_in_reply_to" => in_reply_to,
-               "envelope_message_id" => message_id,
-               "body_structure" => body_structure,
-               "body_raw" => body_text,
-               "keywords" => "[]"}
-      node = @store.graph.add_node("Message", props)
-      @store.graph.add_edge(folder["folder_id"], node, "message", 1.0)
+      @store.insert_message(folder, parsed, size, false)
       i = i + 1
     end
     # PRD core pin: 250 only after the message is committed (graph checkpoint

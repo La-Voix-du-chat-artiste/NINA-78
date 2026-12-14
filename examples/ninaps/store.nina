@@ -159,6 +159,193 @@ class Store
     return newnext
   end
 
+  # ---- FlagWrite writeback FIFO (PRD §8.4, M4) -------------------------------
+  # One row per (folder, upstream_uid), keyed "flag_write:<email>:<name>:<uid>".
+  # A per-folder FIFO index ("flag_write_ids:<email>:<name>") lists the row
+  # uids in insertion order. Latest snapshot wins: re-enqueue overwrites the
+  # row but keeps the FIFO position. Rows are drained by the fetcher pass
+  # (flags op -> upstream UID STORE FLAGS.SILENT).
+  def flag_write_key(email, name, uid)
+    return "flag_write:" + email + ":" + name + ":" + to_s(uid)
+  end
+
+  def flag_writes(email, name)
+    raw = @property["flag_write_ids:" + email + ":" + name]
+    if raw == nil || raw.length == 0
+      return []
+    end
+    parts = raw.split(",")
+    out = []
+    i = 0
+    while i < parts.length
+      uid = parts[i].to_i
+      row = @property[self.flag_write_key(email, name, uid)]
+      if row != nil
+        out.push(row)
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  # Enqueue (or overwrite) a flags row. target_flags is the full post-op
+  # snapshot ("\\Seen \\Draft"-style, backslashes preserved).
+  def flag_write_enqueue(email, name, folder_id, uid, target_flags)
+    row = {"op" => "flags", "folder_id" => folder_id, "upstream_uid" => uid,
+           "target_flags" => target_flags, "attempts" => 0,
+           "next_attempt_at" => 0}
+    @property[self.flag_write_key(email, name, uid)] = row
+    list_key = "flag_write_ids:" + email + ":" + name
+    raw = @property[list_key]
+    if raw == nil
+      raw = ""
+    end
+    have = false
+    if raw.length > 0
+      existing = raw.split(",")
+      j = 0
+      while j < existing.length
+        if existing[j].to_i == uid
+          have = true
+        end
+        j = j + 1
+      end
+    end
+    if have == false
+      if raw.length == 0
+        @property[list_key] = to_s(uid)
+      else
+        @property[list_key] = raw + "," + to_s(uid)
+      end
+    end
+    return nil
+  end
+
+  def flag_write_remove(email, name, uid)
+    @property[self.flag_write_key(email, name, uid)] = nil
+    list_key = "flag_write_ids:" + email + ":" + name
+    raw = @property[list_key]
+    if raw == nil
+      return nil
+    end
+    parts = raw.split(",")
+    kept = []
+    i = 0
+    while i < parts.length
+      if parts[i].to_i != uid
+        kept.push(parts[i])
+      end
+      i = i + 1
+    end
+    if kept.length == 0
+      @property[list_key] = nil
+      return nil
+    end
+    s = ""
+    j = 0
+    while j < kept.length
+      if j > 0
+        s = s + ","
+      end
+      s = s + kept[j]
+      j = j + 1
+    end
+    @property[list_key] = s
+    return nil
+  end
+
+  # ---- shared message insert (SMTP commit_data + IMAP APPEND) -----------
+  # Builds a Message node from a parsed MIME envelope and adds it to the
+  # folder. Pure data assembly — no network, no auth. Returns the new UID.
+  def insert_message(folder, parsed, size, seen_flag)
+    require folder_non_nil: folder != nil
+    require parsed_non_nil: parsed != nil
+    folder_node = @graph.node(folder["folder_id"])
+    email = folder_node["email"]
+    name = folder["name"]
+    uid = self.allocate_uid(email, name)
+    date_h = parsed["date"]
+    subject = parsed["subject"]
+    message_id = parsed["message_id"]
+    in_reply_to = parsed["in_reply_to"]
+    body_structure = parsed["content_type"]
+    if parsed["charset"] != nil
+      body_structure = body_structure + "; charset=" + parsed["charset"]
+    end
+    if parsed["boundary"] != nil
+      body_structure = body_structure + "; boundary=" + parsed["boundary"]
+    end
+    body_text = parsed["body_text"]
+    internal_ts = clock_ms() / 1000
+    date_ts = parsed["date_ts"]
+    from_addr = parsed["from"]
+    sender_addr = parsed["sender"]
+    reply_to_addr = parsed["reply_to"]
+    to_addr = parsed["to"]
+    cc_addr = parsed["cc"]
+    bcc_addr = parsed["bcc"]
+    from_all = parsed["from_all"]
+    sender_all = parsed["sender_all"]
+    to_all = parsed["to_all"]
+    cc_all = parsed["cc_all"]
+    bcc_all = parsed["bcc_all"]
+    headers_raw = parsed["headers_raw"]
+    props = {"folder_id" => folder["folder_id"],
+             "uid" => uid,
+             "seen" => seen_flag,
+             "answered" => false,
+             "flagged" => false,
+             "deleted" => false,
+             "draft" => false,
+             "recent" => true,
+             "message_id" => message_id,
+             "subject" => subject,
+             "internal_date" => date_h,
+             "internal_ts" => internal_ts,
+             "date_ts" => date_ts,
+             "size" => size,
+             "envelope_date" => date_h,
+             "envelope_subject" => subject,
+             "envelope_from_name" => from_addr["name"],
+             "envelope_from_adl" => nil,
+             "envelope_from_mailbox" => from_addr["mailbox"],
+             "envelope_from_host" => from_addr["host"],
+             "envelope_sender_name" => sender_addr["name"],
+             "envelope_sender_adl" => nil,
+             "envelope_sender_mailbox" => sender_addr["mailbox"],
+             "envelope_sender_host" => sender_addr["host"],
+             "envelope_reply_to_name" => reply_to_addr["name"],
+             "envelope_reply_to_adl" => nil,
+             "envelope_reply_to_mailbox" => reply_to_addr["mailbox"],
+             "envelope_reply_to_host" => reply_to_addr["host"],
+             "envelope_to_name" => to_addr["name"],
+             "envelope_to_adl" => nil,
+             "envelope_to_mailbox" => to_addr["mailbox"],
+             "envelope_to_host" => to_addr["host"],
+             "envelope_cc_name" => cc_addr["name"],
+             "envelope_cc_adl" => nil,
+             "envelope_cc_mailbox" => cc_addr["mailbox"],
+             "envelope_cc_host" => cc_addr["host"],
+             "envelope_bcc_name" => bcc_addr["name"],
+             "envelope_bcc_adl" => nil,
+             "envelope_bcc_mailbox" => bcc_addr["mailbox"],
+             "envelope_bcc_host" => bcc_addr["host"],
+             "envelope_in_reply_to" => in_reply_to,
+             "envelope_message_id" => message_id,
+             "body_structure" => body_structure,
+             "body_raw" => body_text,
+             "headers_raw" => headers_raw,
+             "envelope_from_all" => from_all,
+             "envelope_sender_all" => sender_all,
+             "envelope_to_all" => to_all,
+             "envelope_cc_all" => cc_all,
+             "envelope_bcc_all" => bcc_all,
+             "keywords" => "[]"}
+    node = @graph.add_node("Message", props)
+    @graph.add_edge(folder["folder_id"], node, "message", 1.0)
+    return uid
+  end
+
   def message_count(folder_id)
     msgs = @graph.find("Message")
     count = 0

@@ -1,12 +1,24 @@
 # imap_client.nina — client-side reply parsing (N1 fetcher)
-# Same token machinery as the server (ImapParser#tokenize), applied to the
-# test-only fake-upstream wire format (see fake_upstream.nina header).
+# Real RFC 3501 wire format — the fetcher talks to a real IMAP4rev1 upstream.
+# Same token machinery as the server (ImapParser#tokenize), plus a small
+# quote/paren-aware scanner for the structured FETCH replies we parse:
+#   greeting:    "* OK [CAPABILITY IMAP4rev1] <text>"
+#   LOGIN reply: "A1 OK [CAPABILITY IMAP4rev1] <text>"
+#   SELECT:      untagged "* OK [UIDVALIDITY <u>] <text>" /
+#                "* OK [UIDNEXT <n>] <text>" / "* <n> EXISTS" ... then "A2 OK ..."
+#   UID FETCH:   untagged "* <msn> FETCH (UID <u> FLAGS (<flags>)
+#                INTERNALDATE \"<date>\" SIZE <n> ENVELOPE (<env>))" then "A3 OK"
+#   LOGOUT:      "* BYE <text>" + "A4 OK"
 #
-# Wire format (fake upstream, test-only):
-#   greeting:    "* OK fake_upstream ready"
-#   LOGIN reply: "A1 OK UIDVALIDITY <u>"
-#   UID FETCH:   "* <msn> FETCH (UID <u> FLAGS (<flags>) INTERNALDATE \"<date>\" SIZE <s> ENVELOPE \"<d|s|n|m|h|to_n|to_m|to_h|cc_n|cc_m|cc_h|bc_n|bc_m|bc_h>\")"
-#   final:       "A1 OK done"
+# Known limits (documented; not silently hidden):
+#   - quoted strings must not contain unescaped quotes/parens (RFC 3501 allows
+#     escaped quotes inside astring; the props model does not need that).
+#   - the ENVELOPE is parsed with a single cursor pass; from/to/cc/bcc keep
+#     the FIRST address per slot (the props contract stays single-address).
+#   - the FETCH attribute order is as emitted by the fake upstream (UID FLAGS
+#     INTERNALDATE SIZE ENVELOPE); the key parser is position-driven and
+#     tolerates other orders, but a subject/envelope containing the marker
+#     "ENVELOPE " is a test-only format.
 
 class ImapClient
   def initialize
@@ -18,53 +30,99 @@ class ImapClient
     return @parser.tokenize(line)
   end
 
-  # parse "A1 OK UIDVALIDITY <u>" -> uidvalidity int, or nil
-  # (tests-only golden wire format: OK then the UIDVALIDITY token then marker)
+  def unquote(s)
+    if s == nil || s.length < 2
+      return s
+    end
+    if s[0] == "\"" && s[s.length - 1] == "\""
+      out = ""
+      i = 1
+      while i < s.length - 1
+        out = out + s[i]
+        i = i + 1
+      end
+      return out
+    end
+    return s
+  end
+
+  def tagged_ok(line, tag)
+    if line == nil || line.length == 0
+      return false
+    end
+    parts = line.split(" ")
+    if parts.length >= 2 && parts[0] == tag && parts[1] == "OK"
+      return true
+    end
+    return false
+  end
+
+  def tagged_no(line, tag)
+    if line == nil || line.length == 0
+      return false
+    end
+    parts = line.split(" ")
+    if parts.length >= 2 && parts[0] == tag && (parts[1] == "NO" || parts[1] == "BAD")
+      return true
+    end
+    return false
+  end
+
+  # untagged "* OK [UIDVALIDITY <u>] <text>" -> uidvalidity int or nil
   def uidvalidity_of(line)
-    toks = @parser.tokenize(line)
+    return self.bracket_value(line, "[UIDVALIDITY")
+  end
+
+  def uidnext_of(line)
+    return self.bracket_value(line, "[UIDNEXT")
+  end
+
+  def bracket_value(line, marker)
+    if line == nil || line.length == 0
+      return nil
+    end
+    toks = self.tokenize(line)
     i = 0
     while i < toks.length - 1
-      if toks[i] == "OK" && toks[i + 1] == "UIDVALIDITY" && i + 2 < toks.length
-        return toks[i + 2].to_i
+      if toks[i] == marker
+        v = toks[i + 1]
+        if v.length > 0 && v[v.length - 1] == "]"
+          v = self.drop_suffix(v, 1)
+        end
+        return v.to_i
       end
       i = i + 1
     end
     return nil
   end
 
-  # parse "* <msn> FETCH (UID <u> FLAGS (<flags>) INTERNALDATE \"<date>\"
-  #               SIZE <s> ENVELOPE \"<pipe-joined>\")" -> Hash
+  # parse "* <msn> FETCH (UID <u> FLAGS (<flags>)
+  #                INTERNALDATE \"<date>\" SIZE <n> ENVELOPE (<env>))" -> Hash
+  # Token-walk over the flat token list; no char-by-char string building.
   def parse_fetch_line(line)
-    toks = @parser.tokenize(line)
-    if toks.length < 6
+    if line == nil || line.length == 0
       return nil
     end
-    if toks[0] != "*" && toks[0] != "1" && toks[0] != "2" && toks[0] != "3" && toks[0] != "4" && toks[0] != "5" && toks[0] != "6" && toks[0] != "7" && toks[0] != "8" && toks[0] != "9" && toks[0] != "0"
-      # accept "*" first token; otherwise bail
-      if toks[0] != "*"
-        return nil
-      end
-    end
-    msn = 0
-    if toks[0] == "*"
-      if toks.length < 3 || toks[2] != "FETCH"
-        return nil
-      end
-      msn = toks[1].to_i
-    else
+    toks = self.tokenize(line)
+    if toks.length < 2
       return nil
     end
-    i = 3
-    # skip "(UID" token or "(" then find "UID"
+    if toks[0] != "*"
+      return nil
+    end
+    msn = toks[1].to_i
     uid = 0
     seen = false
+    answered = false
+    flagged = false
+    deleted = false
+    draft = false
     internal_date = ""
     size = 0
-    envelope = ""
-    flags_raw = ""
+    i = 2
     while i < toks.length
       t = toks[i]
-      if t == "UID" || t == "(UID"
+      if t == "(UID" || t == "UID"
         if i + 1 < toks.length
           uid = toks[i + 1].to_i
         end
@@ -72,10 +130,37 @@ class ImapClient
         next
       end
       if t == "FLAGS"
-        if i + 1 < toks.length
-          flags_raw = toks[i + 1]
+        j = i + 1
+        while j < toks.length
+          tj = toks[j]
+          if tj == "INTERNALDATE" || tj == "SIZE" || tj == "ENVELOPE" || tj == ")"
+            break
+          end
+          flag = tj
+          if flag.length > 0 && flag[0] == "("
+            flag = self.drop_prefix(flag, 1)
+          end
+          if flag.length > 0 && flag[flag.length - 1] == ")"
+            flag = self.drop_suffix(flag, 1)
+          end
+          if flag == "\\Seen" || flag == "Seen"
+            seen = true
+          end
+          if flag == "\\Answered" || flag == "Answered"
+            answered = true
+          end
+          if flag == "\\Flagged" || flag == "Flagged"
+            flagged = true
+          end
+          if flag == "\\Deleted" || flag == "Deleted"
+            deleted = true
+          end
+          if flag == "\\Draft" || flag == "Draft"
+            draft = true
+          end
+          j = j + 1
         end
-        i = i + 2
+        i = j
         next
       end
       if t == "INTERNALDATE"
@@ -93,103 +178,310 @@ class ImapClient
         next
       end
       if t == "ENVELOPE"
-        if i + 1 < toks.length
-          envelope = toks[i + 1]
-        end
-        i = i + 2
-        next
-      end
-      if t == ")"
-        i = i + 1
-        next
+        env = self.parse_envelope_tokens(toks, i + 1)
+        return {"msn" => msn, "uid" => uid, "seen" => seen, "answered" => answered,
+                "flagged" => flagged, "deleted" => deleted, "draft" => draft,
+                "internal_date" => internal_date, "size" => size, "envelope" => env}
       end
       i = i + 1
     end
-    # decode the FLAGS group: "(\Seen)" or "(\Seen)" or ""
-    seen = false
-    answered = false
-    flagged = false
-    deleted = false
-    draft = false
-    # fake wire format: bare flags token, e.g. "\Seen \Draft" (space-separated)
-    parts = flags_raw.split(" ")
-    j = 0
-    while j < parts.length
-      f = parts[j]
-      if f == "\\Seen" || f == "Seen"
-        seen = true
+    return nil
+  end
+
+  # Parse the ENVELOPE token region (toks[start..]) -> envelope hash.
+  def parse_envelope_tokens(toks, start)
+    i = start
+    # skip the outer "(" token
+    if i < toks.length && toks[i] == "("
+      i = i + 1
+    end
+    if i >= toks.length
+      return nil
+    end
+    date = toks[i]
+    i = i + 1
+    if i >= toks.length
+      return nil
+    end
+    subject = toks[i]
+    i = i + 1
+    from_a = nil
+    to_a = nil
+    cc_a = nil
+    bcc_a = nil
+    slot = 0
+    while slot < 4 && i < toks.length
+      t = toks[i]
+      if t == "(("
+        addr = self.parse_address_tokens(toks, i)
+        i = addr["next"]
+        if slot == 0
+          from_a = addr
+        end
+        if slot == 1
+          to_a = addr
+        end
+        if slot == 2
+          cc_a = addr
+        end
+        if slot == 3
+          bcc_a = addr
+        end
+        slot = slot + 1
+      else
+        i = i + 1
       end
-      if f == "\\Answered" || f == "Answered"
-        answered = true
+    end
+    in_reply_to = nil
+    message_id = nil
+    if i < toks.length
+      in_reply_to = toks[i]
+      in_reply_to = self.strip_trailing_parens(in_reply_to)
+      if in_reply_to == ""
+        in_reply_to = nil
       end
-      if f == "\\Flagged" || f == "Flagged"
-        flagged = true
+    end
+    if i + 1 < toks.length
+      message_id = toks[i + 1]
+      message_id = self.strip_trailing_parens(message_id)
+      if message_id == ""
+        message_id = nil
       end
-      if f == "\\Deleted" || f == "Deleted"
-        deleted = true
-      end
-      if f == "\\Draft" || f == "Draft"
-        draft = true
+    end
+    from_first = nil
+    to_first = nil
+    cc_first = nil
+    bcc_first = nil
+    if from_a != nil && from_a["addresses"].length > 0
+      from_first = from_a["addresses"][0]
+    end
+    if to_a != nil && to_a["addresses"].length > 0
+      to_first = to_a["addresses"][0]
+    end
+    if cc_a != nil && cc_a["addresses"].length > 0
+      cc_first = cc_a["addresses"][0]
+    end
+    if bcc_a != nil && bcc_a["addresses"].length > 0
+      bcc_first = bcc_a["addresses"][0]
+    end
+    return self.make_envelope(date, subject, from_first, to_first, cc_first, bcc_first, in_reply_to, message_id, from_a, to_a, cc_a, bcc_a)
+  end
+
+  # Walk the flat token list for one "((name adl mailbox host) (name adl mailbox host) ...)"
+  # address list starting at toks[i] == "((". Returns
+  # {"addresses" => [{name, adl, mailbox, host}, ...], "next" => int}.
+  # parse_envelope_tokens keeps the first address as a legacy slot and
+  # renders the full list as a display string.
+  def parse_address_tokens(toks, i)
+    start = i + 1
+    addresses = []
+    if start >= toks.length
+      return {"addresses" => addresses, "next" => i + 1}
+    end
+    j = start
+    name = ""
+    adl = nil
+    mailbox = ""
+    host = ""
+    if j < toks.length
+      name = toks[j]
+      j = j + 1
+    end
+    if j < toks.length
+      a = toks[j]
+      if a == "NIL"
+        adl = nil
+      else
+        adl = a
       end
       j = j + 1
     end
-    return {"msn" => msn, "uid" => uid, "seen" => seen, "answered" => answered,
-            "flagged" => flagged, "deleted" => deleted, "draft" => draft,
-            "internal_date" => internal_date, "size" => size, "envelope" => envelope}
+    if j < toks.length
+      mailbox = toks[j]
+      j = j + 1
+    end
+    if j < toks.length
+      host = toks[j]
+      host = self.strip_trailing_parens(host)
+      j = j + 1
+    end
+    addresses.push({"name" => name, "adl" => adl, "mailbox" => mailbox, "host" => host})
+    # second (and any further) addresses: `(` then 4 tokens, then `))`
+    while j < toks.length && toks[j] == "("
+      inner = j + 1
+      name2 = ""
+      adl2 = nil
+      mailbox2 = ""
+      host2 = ""
+      if inner < toks.length
+        name2 = toks[inner]
+        inner = inner + 1
+      end
+      if inner < toks.length
+        a2 = toks[inner]
+        if a2 == "NIL"
+          adl2 = nil
+        else
+          adl2 = a2
+        end
+        inner = inner + 1
+      end
+      if inner < toks.length
+        mailbox2 = toks[inner]
+        inner = inner + 1
+      end
+      if inner < toks.length
+        host2 = toks[inner]
+        host2 = self.strip_trailing_parens(host2)
+        inner = inner + 1
+      end
+      addresses.push({"name" => name2, "adl" => adl2, "mailbox" => mailbox2, "host" => host2})
+      j = inner
+    end
+    while j < toks.length
+      tj = toks[j]
+      if tj == "))" || tj == ")"
+        j = j + 1
+        break
+      end
+      j = j + 1
+    end
+    return {"addresses" => addresses, "next" => j}
   end
 
-  # parse a pipe-joined envelope token (6-14 fields) into a Hash
-  def parse_envelope(token)
-    if token == nil || token.length == 0
-      return nil
+  # render a list of addresses as "Name <mailbox@host>, Name2 <mailbox2@host2>"
+  def render_addr_list(addresses)
+    out = ""
+    i = 0
+    while i < addresses.length
+      a = addresses[i]
+      if i > 0
+        out = out + ", "
+      end
+      name = a["name"]
+      mailbox = a["mailbox"]
+      host = a["host"]
+      addr = mailbox + "@" + host
+      if name != nil && name.length > 0 && name != "NIL"
+        out = out + name + " <" + addr + ">"
+      else
+        out = out + addr
+      end
+      i = i + 1
     end
-    parts = token.split("|")
-    if parts.length < 6
-      return nil
+    return out
+  end
+
+  def strip_trailing_parens(s)
+    while s.length > 0 && s[s.length - 1] == ")"
+      s = self.drop_suffix(s, 1)
     end
-    date = parts[0]
-    subject = parts[1]
-    from_name = parts[2]
-    from_mb = parts[3]
-    from_host = parts[4]
-    to_name = parts[5]
-    to_mb = ""
-    to_host = ""
-    cc_name = ""
-    cc_mb = ""
-    cc_host = ""
-    bcc_name = ""
-    bcc_mb = ""
-    bcc_host = ""
-    if parts.length >= 8
-      to_mb = parts[6]
-      to_host = parts[7]
+    return s
+  end
+
+  def make_envelope(date, subject, from_a, to_a, cc_a, bcc_a, in_reply_to, message_id, from_list, to_list, cc_list, bcc_list)
+    out = {"envelope_date" => self.unquote(date),
+           "envelope_subject" => self.unquote(subject),
+           "envelope_from_name" => "",
+           "envelope_from_adl" => nil,
+           "envelope_from_mailbox" => "",
+           "envelope_from_host" => "",
+           "envelope_from_all" => "",
+           "envelope_sender_name" => "",
+           "envelope_sender_adl" => nil,
+           "envelope_sender_mailbox" => "",
+           "envelope_sender_host" => "",
+           "envelope_sender_all" => "",
+           "envelope_reply_to_name" => nil,
+           "envelope_reply_to_adl" => nil,
+           "envelope_reply_to_mailbox" => nil,
+           "envelope_reply_to_host" => nil,
+           "envelope_to_name" => "",
+           "envelope_to_adl" => nil,
+           "envelope_to_mailbox" => "",
+           "envelope_to_host" => "",
+           "envelope_to_all" => "",
+           "envelope_cc_name" => nil,
+           "envelope_cc_adl" => nil,
+           "envelope_cc_mailbox" => nil,
+           "envelope_cc_host" => nil,
+           "envelope_cc_all" => "",
+           "envelope_bcc_name" => nil,
+           "envelope_bcc_adl" => nil,
+           "envelope_bcc_mailbox" => nil,
+           "envelope_bcc_host" => nil,
+           "envelope_bcc_all" => "",
+           "envelope_in_reply_to" => nil,
+           "envelope_message_id" => nil}
+    if from_a != nil && from_a["name"].length > 0
+      out["envelope_from_name"] = from_a["name"]
+      out["envelope_from_adl"] = from_a["adl"]
+      out["envelope_from_mailbox"] = from_a["mailbox"]
+      out["envelope_from_host"] = from_a["host"]
+      out["envelope_sender_name"] = from_a["name"]
+      out["envelope_sender_adl"] = from_a["adl"]
+      out["envelope_sender_mailbox"] = from_a["mailbox"]
+      out["envelope_sender_host"] = from_a["host"]
     end
-    if parts.length >= 9
-      cc_name = parts[8]
+    if from_list != nil
+      out["envelope_from_all"] = self.render_addr_list(from_list["addresses"])
+      out["envelope_sender_all"] = self.render_addr_list(from_list["addresses"])
     end
-    if parts.length >= 11
-      cc_mb = parts[9]
-      cc_host = parts[10]
+    if to_list != nil
+      out["envelope_to_all"] = self.render_addr_list(to_list["addresses"])
     end
-    if parts.length >= 14
-      bcc_name = parts[11]
-      bcc_mb = parts[12]
-      bcc_host = parts[13]
+    if cc_list != nil
+      out["envelope_cc_all"] = self.render_addr_list(cc_list["addresses"])
     end
-    return {"envelope_date" => date, "envelope_subject" => subject,
-            "envelope_from_name" => from_name, "envelope_from_adl" => nil,
-            "envelope_from_mailbox" => from_mb, "envelope_from_host" => from_host,
-            "envelope_sender_name" => from_name, "envelope_sender_adl" => nil,
-            "envelope_sender_mailbox" => from_mb, "envelope_sender_host" => from_host,
-            "envelope_reply_to_name" => nil, "envelope_reply_to_adl" => nil,
-            "envelope_reply_to_mailbox" => nil, "envelope_reply_to_host" => nil,
-            "envelope_to_name" => to_name, "envelope_to_adl" => nil,
-            "envelope_to_mailbox" => to_mb, "envelope_to_host" => to_host,
-            "envelope_cc_name" => cc_name, "envelope_cc_adl" => nil,
-            "envelope_cc_mailbox" => cc_mb, "envelope_cc_host" => cc_host,
-            "envelope_bcc_name" => bcc_name, "envelope_bcc_adl" => nil,
-            "envelope_bcc_mailbox" => bcc_mb, "envelope_bcc_host" => bcc_host,
-            "envelope_in_reply_to" => nil, "envelope_message_id" => nil}
+    if bcc_list != nil
+      out["envelope_bcc_all"] = self.render_addr_list(bcc_list["addresses"])
+    end
+    if to_a != nil && to_a["name"].length > 0
+      out["envelope_to_name"] = to_a["name"]
+      out["envelope_to_adl"] = to_a["adl"]
+      out["envelope_to_mailbox"] = to_a["mailbox"]
+      out["envelope_to_host"] = to_a["host"]
+    end
+    if cc_a != nil && cc_a["name"].length > 0
+      out["envelope_cc_name"] = cc_a["name"]
+      out["envelope_cc_adl"] = cc_a["adl"]
+      out["envelope_cc_mailbox"] = cc_a["mailbox"]
+      out["envelope_cc_host"] = cc_a["host"]
+    end
+    if bcc_a != nil && bcc_a["name"].length > 0
+      out["envelope_bcc_name"] = bcc_a["name"]
+      out["envelope_bcc_adl"] = bcc_a["adl"]
+      out["envelope_bcc_mailbox"] = bcc_a["mailbox"]
+      out["envelope_bcc_host"] = bcc_a["host"]
+    end
+    if in_reply_to != nil && in_reply_to != "NIL"
+      out["envelope_in_reply_to"] = self.unquote(in_reply_to)
+    end
+    if message_id != nil && message_id != "NIL"
+      out["envelope_message_id"] = self.unquote(message_id)
+    end
+    return out
+  end
+
+  def drop_prefix(s, n)
+    out = ""
+    i = 0
+    while i < s.length
+      if i >= n
+        out = out + s[i]
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  def drop_suffix(s, n)
+    out = ""
+    i = 0
+    while i < s.length - n
+      out = out + s[i]
+      i = i + 1
+    end
+    return out
   end
 end

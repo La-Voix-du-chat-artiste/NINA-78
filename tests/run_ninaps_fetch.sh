@@ -15,6 +15,7 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 
 cat examples/ninaps/store.nina \
+    examples/ninaps/mime_parse.nina \
     examples/ninaps/imap_parser.nina \
     examples/ninaps/imap_respond.nina \
     examples/ninaps/imap_client.nina \
@@ -36,7 +37,10 @@ run() {
   "$@"
 }
 
-run ./build/NINA-78 "$WORK/ninaps_server.nina" mailbox add ada@example.net s3cret "$WORK/a.ngb" "$WORK/a.prp"
+# N4: client password hashed (PBKDF2), upstream password AES-256-GCM encrypted
+# with NIMAPS_SECRET_KEY (test fixture key — not a production secret).
+export NIMAPS_SECRET_KEY=000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f
+run ./build/NINA-78 "$WORK/ninaps_server.nina" mailbox add ada@example.net s3cret "$WORK/a.ngb" "$WORK/a.prp" s3cret
 
 # --- fake upstream, initial sync -------------------------------------------
 rm -f /tmp/fake_upstream.log

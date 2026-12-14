@@ -797,9 +797,13 @@ static bool fn_tcp_poll(SpBuiltinCtx *x)
     pfd.events = POLLIN;
     r = poll(&pfd, 1, (int)tmo);
     if (r < 0) {
-        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
-                    "tcp_poll: poll() a echoue");
-        return false;
+        if (errno == EINTR) {
+            r = 0; /* signal reçu (SIGTERM/SIGINT) — l'appelant doit checker shutdown() */
+        } else {
+            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                        "tcp_poll: poll() a echoue");
+            return false;
+        }
     }
     *x->out = sp_value_bool(r > 0 && (pfd.revents & POLLIN) != 0);
     return true;
@@ -3060,6 +3064,9 @@ static bool fn_tcp_accept(SpBuiltinCtx *x)
             }
             continue; /* main hors acteur : poll bloquant puis retry */
         }
+        if (errno == EINTR) {
+            continue; /* signal reçu — l'appelant doit checker shutdown() */
+        }
         sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
                     "accept() a echoue : %s", strerror(errno));
         return false;
@@ -3166,6 +3173,445 @@ static bool fn_tcp_close(SpBuiltinCtx *x)
     }
     (void)close(fd);
     *x->out = sp_value_nil();
+    return true;
+}
+
+/* tcp_peer_addr(conn) -> String : adresse IP d'origine (hors port). */
+static bool fn_tcp_peer_addr(SpBuiltinCtx *x)
+{
+    int fd;
+    struct sockaddr_storage storage;
+    socklen_t len = sizeof(storage);
+
+    if (!fd_arg(x, 0, &fd)) {
+        return false;
+    }
+    if (getpeername(fd, (struct sockaddr *)&storage, &len) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "getpeername() a echoue : %s", strerror(errno));
+        return false;
+    }
+    {
+        char ip_buf[INET6_ADDRSTRLEN];
+        size_t len_out;
+
+        if (storage.ss_family == AF_INET) {
+            struct sockaddr_in *sa = (struct sockaddr_in *)&storage;
+            if (!inet_ntop(AF_INET, &sa->sin_addr, ip_buf,
+                           sizeof(ip_buf))) {
+                sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                            "inet_ntop() a echoue");
+                return false;
+            }
+        } else if (storage.ss_family == AF_INET6) {
+            struct sockaddr_in6 *sa = (struct sockaddr_in6 *)&storage;
+            if (!inet_ntop(AF_INET6, &sa->sin6_addr, ip_buf,
+                           sizeof(ip_buf))) {
+                sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                            "inet_ntop() a echoue");
+                return false;
+            }
+        } else {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "tcp_peer_addr attend un descripteur TCP");
+            return false;
+        }
+        {
+            char *buf;
+            size_t ip_len;
+            ip_len = strlen(ip_buf);
+            buf = sp_arena_alloc(x->arena, ip_len + 1);
+            if (buf == NULL) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "tcp_peer_addr: allocation echoue");
+                return false;
+            }
+            memcpy(buf, ip_buf, ip_len);
+            buf[ip_len] = '\0';
+            len_out = ip_len;
+            {
+                SpString *s = NULL;
+                if (!sp_string_from_bytes(x->arena, buf, len_out, &s)) {
+                    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                                "budget d'arene epuise (tcp_peer_addr)");
+                    return false;
+                }
+                *x->out = sp_value_string(s);
+            }
+        }
+    }
+    return true;
+}
+
+/* shutdown() -> bool : vrai si un signal SIGTERM/SIGINT a été reçu.
+ * Les handlers sont enregistrés à la première visite (idempotent). */
+static volatile sig_atomic_t g_shutdown_received = 0;
+static void shutdown_handler(int sig)
+{
+    (void)sig;
+    g_shutdown_received = 1;
+}
+
+static bool fn_shutdown(SpBuiltinCtx *x)
+{
+    static int handlers_registered = 0;
+
+    if (!handlers_registered) {
+        (void)signal(SIGTERM, shutdown_handler);
+        (void)signal(SIGINT, shutdown_handler);
+        handlers_registered = 1;
+    }
+    *x->out = sp_value_bool(g_shutdown_received != 0);
+    return true;
+}
+
+/* hot_restart() -> bool : vrai si un signal SIGHUP a été reçu.
+ * Handler enregistré à la première visite (idempotent), comme shutdown().
+ * Lecture DESTRUCTIVE : consomme et remet à 0 le flag (un déclenchement =
+ * un signal : la boucle de supervision re-fork les fetchers à la tick
+ * suivante — pas d'état persistant). */
+static volatile sig_atomic_t g_hot_restart_received = 0;
+static void hot_restart_handler(int sig)
+{
+    (void)sig;
+    g_hot_restart_received = 1;
+}
+
+static bool fn_hot_restart(SpBuiltinCtx *x)
+{
+    static int handlers_registered = 0;
+    int received;
+
+    if (!handlers_registered) {
+        (void)signal(SIGHUP, hot_restart_handler);
+        handlers_registered = 1;
+    }
+    received = g_hot_restart_received;
+    g_hot_restart_received = 0;
+    *x->out = sp_value_bool(received != 0);
+    return true;
+}
+
+/* token_compare(a, b) -> bool : comparaison en temps constant de deux
+ * chaînes (le contenu n'est pas révélé par l'analyse de temps ; la longueur
+ * n'est PAS masquée — le token est un octet-cluster de longueur fixe
+ * (admin token)). Utilisé par le serveur admin pour le token ADMIN_TOKEN. */
+static bool fn_token_compare(SpBuiltinCtx *x)
+{
+    SpString *a = NULL;
+    SpString *b = NULL;
+    uint8_t diff;
+    size_t i;
+    size_t n;
+
+    if (x->argc != 2 || !sp_value_as_string(x->args[0], &a) ||
+        !sp_value_as_string(x->args[1], &b) || a == NULL || b == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "token_compare attend deux String");
+        return false;
+    }
+    diff = 0;
+    n = a->len > b->len ? a->len : b->len;
+    for (i = 0; i < n; i++) {
+        uint8_t ca = i < a->len ? (uint8_t)a->bytes[i] : 0;
+        uint8_t cb = i < b->len ? (uint8_t)b->bytes[i] : 0;
+        diff |= (uint8_t)(ca ^ cb);
+    }
+    diff |= (uint8_t)(a->len ^ b->len);
+    *x->out = sp_value_bool(diff == 0);
+    return true;
+}
+
+/* parse_tokens(line) -> Array<String> : partitionne une ligne
+ * d'instruction en tokens (RFC 3501 §5.1.3) : les espaces (et les
+ * tabulations) séparent les tokens ; une chaîne entre guillemets est
+ * retournée comme un seul token dont le contenu ignore les guillemets
+ * et dont les échappements backslash sont résolus (\" -> ", \\ -> \\,
+ * \( -> (, etc.). Une chaîne entre guillemets vide est ignorée
+ * (comportement du parseur Nina d'origine). Remplace le parser Nina
+ * caractère-par-caractère de ImapParser#tokenize qui consommait
+ * trop de pas de budget par session (SP_ACTOR_STEP_BUDGET = 100000). */
+static bool fn_parse_tokens(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpArray *out = NULL;
+    size_t i = 0;
+    size_t n = 0;
+
+    if (x->argc != 1 || !sp_value_as_string(x->args[0], &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "parse_tokens attend une String");
+        return false;
+    }
+    n = s->len;
+    out = sp_array_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (parse_tokens)");
+        return false;
+    }
+    while (i < n) {
+        char c = s->bytes[i];
+        if (c == ' ' || c == '\t') {
+            i = i + 1;
+            continue;
+        }
+        if (c == '"') {
+            SpString *tok = NULL;
+
+            i = i + 1;
+            tok = sp_string_new(x->arena);
+            if (tok == NULL) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (parse_tokens)");
+                return false;
+            }
+            for (;;) {
+                if (i >= n) {
+                    break; /* guillemet non fermant : on garde ce qu'on a */
+                }
+                c = s->bytes[i];
+                if (c == '\\' && i + 1 < n) {
+                    if (!sp_string_append(x->arena, tok, s->bytes + i + 1, 1)) {
+                        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                                    "budget d'arene epuise (parse_tokens)");
+                        return false;
+                    }
+                    i = i + 2;
+                    continue;
+                }
+                if (c == '"') {
+                    i = i + 1;
+                    break;
+                }
+                if (!sp_string_append(x->arena, tok, s->bytes + i, 1)) {
+                    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                                "budget d'arene epuise (parse_tokens)");
+                    return false;
+                }
+                i = i + 1;
+            }
+            if (tok->len > 0 &&
+                !sp_array_push(x->arena, out, sp_value_string(tok))) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (parse_tokens)");
+                return false;
+            }
+            continue;
+        }
+        {
+            /* run non cité jusqu'à un espace/tabulation/guillemet */
+            SpString *tok = NULL;
+
+            tok = sp_string_new(x->arena);
+            if (tok == NULL) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (parse_tokens)");
+                return false;
+            }
+            while (i < n) {
+                c = s->bytes[i];
+                if (c == ' ' || c == '\t' || c == '"') {
+                    break;
+                }
+                if (!sp_string_append(x->arena, tok, s->bytes + i, 1)) {
+                    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                                "budget d'arene epuise (parse_tokens)");
+                    return false;
+                }
+                i = i + 1;
+            }
+            if (tok->len > 0 &&
+                !sp_array_push(x->arena, out, sp_value_string(tok))) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (parse_tokens)");
+                return false;
+            }
+        }
+    }
+    *x->out = sp_value_array(out);
+    return true;
+}
+
+/* to_upper(s) -> String : casse majuscule (a-z -> A-Z). Entrée binaire
+ * non décodée : tout octet hors a-z passe inchangé. */
+static bool fn_to_upper(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpString *out = NULL;
+    size_t i;
+
+    if (x->argc != 1 || !sp_value_as_string(x->args[0], &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "to_upper attend une String");
+        return false;
+    }
+    out = sp_string_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (to_upper)");
+        return false;
+    }
+    for (i = 0; i < s->len; i++) {
+        uint8_t c = (uint8_t)s->bytes[i];
+
+        if (c >= (uint8_t)'a' && c <= (uint8_t)'z') {
+            c = (uint8_t)(c - (uint8_t)32);
+        }
+        if (!sp_string_append(x->arena, out, (const char *)&c, 1)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (to_upper)");
+            return false;
+        }
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+/* char_by_code(n) -> String : une chaîne d'un octet (0..255). */
+static bool fn_char_by_code(SpBuiltinCtx *x)
+{
+    int64_t n = 0;
+    uint8_t c;
+    SpString *out = NULL;
+
+    if (x->argc != 1 || !sp_value_as_int(x->args[0], &n)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "char_by_code attend un entier");
+        return false;
+    }
+    if (n < 0 || n > 255) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "char_by_code: entier hors plage (0..255)");
+        return false;
+    }
+    c = (uint8_t)n;
+    out = sp_string_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (char_by_code)");
+        return false;
+    }
+    if (!sp_string_append(x->arena, out, (const char *)&c, 1)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (char_by_code)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+/* base64_decode(s) -> String : décodage base64 (alphabétique standard
+ * + padding '='). Entrée ignorée au-delà du padding ; octets invalides
+ * sont ignorés (pas d'erreur dure — RFC 2047 Q/B n'exige pas de
+ * validation stricte ; l'appelant gère l'échec silencieux). */
+static int base64_char_value(char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static bool fn_base64_decode(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpString *out = NULL;
+    size_t i = 0;
+    size_t n = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+
+    if (x->argc != 1 || !sp_value_as_string(x->args[0], &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "base64_decode attend une String");
+        return false;
+    }
+    n = s->len;
+    out = sp_string_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (base64_decode)");
+        return false;
+    }
+    for (i = 0; i < n; i++) {
+        char c = s->bytes[i];
+        int v;
+
+        if (c == '=' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        v = base64_char_value(c);
+        if (v < 0) {
+            continue;
+        }
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            uint8_t byte = (uint8_t)((acc >> (bits - 8)) & 0xff);
+
+            bits -= 8;
+            acc = acc & (((uint32_t)1 << bits) - 1u);
+            if (!sp_string_append(x->arena, out, (const char *)&byte, 1)) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (base64_decode)");
+                return false;
+            }
+        }
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+/* exit(code) -> nil : sortie immédiate du processus (code 0..255). */
+static bool fn_exit(SpBuiltinCtx *x)
+{
+    int64_t code = 0;
+
+    if (x->argc >= 1 && !sp_value_as_int(x->args[0], &code)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "exit attend un entier");
+        return false;
+    }
+    if (code < 0) {
+        code = 0;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    _exit((int)(code & 0xff));
+}
+
+/* env(name) -> String : valeur de la variable d'environnement ("" si absente). */
+static bool fn_env(SpBuiltinCtx *x)
+{
+    SpString *name = NULL;
+    const char *value;
+    SpString *out = NULL;
+
+    if (x->argc < 1 || !sp_value_as_string(x->args[0], &name) ||
+        name == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "env attend une String (nom)");
+        return false;
+    }
+    value = getenv(name->bytes);
+    if (value == NULL) {
+        if (!sp_string_from_bytes(x->arena, "", 0, &out)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (env)");
+            return false;
+        }
+        *x->out = sp_value_string(out);
+        return true;
+    }
+    if (!sp_string_from_bytes(x->arena, value, strlen(value), &out)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (env)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
     return true;
 }
 
@@ -3440,6 +3886,22 @@ static int fork_tab_fd(pid_t pid)
     return -1;
 }
 
+/* ferme la socketpair du parent et retire le pid de la table (enfant mort). */
+static void fork_tab_close_remove(pid_t pid)
+{
+    size_t i;
+    for (i = 0; i < SP_FORK_MAX; i++) {
+        if (g_fork_tab[i].pid == pid) {
+            if (g_fork_tab[i].fd >= 0) {
+                (void)close(g_fork_tab[i].fd);
+            }
+            g_fork_tab[i].pid = 0;
+            g_fork_tab[i].fd = -1;
+            return;
+        }
+    }
+}
+
 static bool fork_write_all(int fd, const void *buf, size_t len)
 {
     const char *p = buf;
@@ -3567,7 +4029,15 @@ static bool fn_actor_fork(SpBuiltinCtx *x)
         return false;
     }
     if (pid == 0) {
-        /* enfant : fd dédié, le parent ferme sv[0] côté enfant */
+        /* enfant : fd dédié, le parent ferme sv[0] côté enfant.
+         * Remet les handlers de signal au défaut : le parent enregistre
+         * SIGTERM/SIGINT (shutdown) et SIGHUP (hot_restart) dès la 1re
+         * visite du script — un enfant qui hérite ces handlers ne peut
+         * pas être arrêté par un SIGTERM (il continue la sync jusqu'au bout).
+         * L'enfant est un worker brut : il doit mourir sur SIGTERM/SIGINT. */
+        (void)signal(SIGTERM, SIG_DFL);
+        (void)signal(SIGINT, SIG_DFL);
+        (void)signal(SIGHUP, SIG_DFL);
         (void)close(sv[0]);
         g_fork_child_fd = sv[1];
         *x->out = sp_value_int(0);
@@ -3681,6 +4151,7 @@ static bool fn_actor_fork_wait(SpBuiltinCtx *x)
                     strerror(errno));
         return false;
     }
+    fork_tab_close_remove((pid_t)h);
     *x->out = sp_value_int(WIFEXITED(status) ? WEXITSTATUS(status) : 128);
     return true;
 }
@@ -3707,6 +4178,7 @@ static bool fn_actor_fork_check(SpBuiltinCtx *x)
         *x->out = sp_value_int(-2); /* plus de tel enfant (déjà récolté) */
         return true;
     }
+    fork_tab_close_remove((pid_t)h);
     *x->out = sp_value_int(WIFEXITED(status) ? WEXITSTATUS(status) : 128);
     return true;
 }
@@ -4332,6 +4804,16 @@ static const SpBuiltinInfo k_builtins[] = {
     { "tcp_read",    8,  SP_RECV_NONE, 2, 2, fn_tcp_read,    NULL },
     { "tcp_write",   9,  SP_RECV_NONE, 2, 2, fn_tcp_write,   NULL },
     { "tcp_close",   9,  SP_RECV_NONE, 1, 1, fn_tcp_close,   NULL },
+    { "tcp_peer_addr", 13, SP_RECV_NONE, 1, 1, fn_tcp_peer_addr, NULL },
+    { "shutdown",      8,  SP_RECV_NONE, 0, 0, fn_shutdown,      NULL },
+    { "hot_restart",   11, SP_RECV_NONE, 0, 0, fn_hot_restart,   NULL },
+    { "token_compare", 13, SP_RECV_NONE, 2, 2, fn_token_compare, NULL },
+    { "parse_tokens", 12, SP_RECV_NONE, 1, 1, fn_parse_tokens, NULL },
+    { "to_upper", 8, SP_RECV_NONE, 1, 1, fn_to_upper, NULL },
+    { "char_by_code", 12, SP_RECV_NONE, 1, 1, fn_char_by_code, NULL },
+    { "base64_decode", 13, SP_RECV_NONE, 1, 1, fn_base64_decode, NULL },
+    { "exit",          4,  SP_RECV_NONE, 0, 1, fn_exit,          NULL },
+    { "env",           3,  SP_RECV_NONE, 1, 1, fn_env,           NULL },
     /* CP-46 : poll lecture (boucle accept non bloquante) */
     { "tcp_poll",    8,  SP_RECV_NONE, 2, 2, fn_tcp_poll,    NULL },
     /* CP-30 : drain du scheduler depuis le script (serveur acteur par

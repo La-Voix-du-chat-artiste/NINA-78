@@ -1,0 +1,14 @@
+# tests/hung_upstream.nina — N4 deadline test fixture.
+# Accepts TCP connections and never replies, so a forked fetcher child
+# hangs in tcp_read (deadline supervisor kills it).
+args_list = args()
+port = args_list[0].to_i
+listener = tcp_listen(port)
+puts("hung upstream listening on port " + to_s(port))
+while true
+  pret = tcp_poll(listener, 1)
+  if pret == true
+    conn = tcp_accept(listener)
+    # deliberate: never read, never reply, never close
+  end
+end

@@ -757,7 +757,18 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "verify_password",
                                                "aes256gcm_encrypt",
                                                "aes256gcm_decrypt",
-                                               "random_bytes_hex" };
+                                               "random_bytes_hex",
+                                               /* CP-N4 : admin + ops */
+                                               "tcp_peer_addr",
+                                               "shutdown",
+                                               "hot_restart",
+                                               "exit",
+                                               "env",
+                                               "token_compare",
+                                               "parse_tokens",
+                                               "to_upper",
+                                               "char_by_code",
+                                               "base64_decode" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {

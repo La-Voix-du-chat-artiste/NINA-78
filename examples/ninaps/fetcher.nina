@@ -1,18 +1,24 @@
-# fetcher.nina — N1: upstream IMAP sync actor
-# One one-shot pass per spawn: LOGIN → UIDVALIDITY check → delta UID FETCH → commit.
+# fetcher.nina — N1: upstream IMAP sync actor (real RFC 3501 client)
+# One one-shot pass per spawn: LOGIN → SELECT → delta UID FETCH → LOGOUT.
 # Driven by the `sync` CLI subcommand and, optionally, the serve loop.
 #
-# Protocol is the test-only fake-upstream wire format (see imap_client.nina).
-# Events: N3 adds the IDLE bus; here the folder meta is committed per pass.
+# Protocol: real RFC 3501 wire format against a real upstream — see
+# imap_client.nina for the parse contract. The test-only fake_upstream.nina
+# replays the same format.
+#
+# Short-read discipline: every read is a loop (read_reply_line) that keeps
+# calling tcp_read until a '\n' is in the buffer — a short read never becomes
+# a "complete" line. Never assume n octets received.
 
 class Fetcher
-  def handle
-    msg = actor_receive()
-    @email = msg[0]
-    @graph_path = msg[1]
-    @property_path = msg[2]
-    @host = msg[3]
-    @port = msg[4]
+  # Entry point shared by the in-process actor and the fork-per-fetcher
+  # child (N4 supervision): runs one sync pass and never returns to the caller.
+  def run(email, graph_path, property_path, host, port)
+    @email = email
+    @graph_path = graph_path
+    @property_path = property_path
+    @host = host
+    @port = port
     @buffer = ""
     @store = Store.new(@graph_path, @property_path)
     @client = ImapClient.new()
@@ -20,27 +26,112 @@ class Fetcher
     return nil
   end
 
+  def handle
+    msg = actor_receive()
+    job = Fetcher.new()
+    job.run(msg[0], msg[1], msg[2], msg[3], msg[4])
+    return nil
+  end
+
   def sync_once
     mailbox = @store.mailbox_for(@email)
     if mailbox == nil
       puts("sync: unknown mailbox " + @email)
+      self.record_sync(false, "unknown mailbox " + @email, 0)
       return nil
     end
-    password = mailbox["password"]
+    # Upstream credentials: AES-256-GCM ciphertext (PRD §6.3). Decrypted with
+    # NIMAPS_SECRET_KEY read from the environment. Legacy fixture mailboxes
+    # (plaintext "password" field, pre-N4) fall back to the plaintext — logged
+    # loudly. Client-side passwords (PBKDF2 hashes) are NEVER sent upstream.
+    password = nil
+    enc = mailbox["upstream_password_enc"]
+    if enc != nil && enc.length > 0
+      key_hex = env("NIMAPS_SECRET_KEY")
+      if key_hex.length == 0
+        puts("sync: no NIMAPS_SECRET_KEY in environment, cannot decrypt upstream credentials")
+        self.record_sync(false, "NIMAPS_SECRET_KEY not set", 0)
+        return nil
+      end
+      password = aes256gcm_decrypt(key_hex, enc)
+      if password == nil
+        puts("sync: upstream credential decrypt failed")
+        self.record_sync(false, "upstream credential decrypt failed", 0)
+        return nil
+      end
+    else
+      legacy = mailbox["password"]
+      if legacy != nil && legacy.length > 7
+        prefix = ""
+        j0 = 0
+        while j0 < 7
+          prefix = prefix + legacy[j0]
+          j0 = j0 + 1
+        end
+        if prefix != "pbkdf2$"
+          password = legacy
+          puts("sync: WARNING legacy plaintext upstream password for " + @email + " (PRD §6.3)")
+        end
+      end
+    end
+    if password == nil
+      puts("sync: no upstream credentials configured - skipping (client-only password)")
+      self.record_sync(false, "no upstream credentials configured", 0)
+      return nil
+    end
     meta = @store.folder(@email, "INBOX")
     if meta == nil
       meta = @store.ensure_inbox(@email)
     end
 
     fd = tcp_connect(@host, @port)
-    tcp_read(fd, 4096)
+    greeting = self.read_reply_line(fd)
+    if greeting == nil
+      puts("sync: no greeting from upstream")
+      tcp_close(fd)
+      self.record_sync(false, "no greeting from upstream", 0)
+      return nil
+    end
 
+    # A1 LOGIN "<email>" "<password>"
     tcp_write(fd, "A1 LOGIN \"" + @email + "\" \"" + password + "\"\r\n")
     line = self.read_reply_line(fd)
-    uidvalidity = @client.uidvalidity_of(line)
-    if uidvalidity == nil
-      puts("sync: login failed or unexpected reply: " + line)
+    if line == nil || @client.tagged_no(line, "A1")
+      puts("sync: login failed or unexpected reply: " + to_s(line))
       tcp_close(fd)
+      self.record_sync(false, "login failed: " + to_s(line), 0)
+      return nil
+    end
+
+    # A2 SELECT INBOX — UIDVALIDITY is only valid here
+    tcp_write(fd, "A2 SELECT INBOX\r\n")
+    uidvalidity = nil
+    while true
+      line = self.read_reply_line(fd)
+      if line == nil
+        puts("sync: connection lost during SELECT")
+        tcp_close(fd)
+        self.record_sync(false, "connection lost during SELECT", 0)
+        return nil
+      end
+      if @client.tagged_ok(line, "A2")
+        break
+      end
+      if @client.tagged_no(line, "A2")
+        puts("sync: SELECT failed: " + line)
+        tcp_close(fd)
+        self.record_sync(false, "SELECT failed: " + line, 0)
+        return nil
+      end
+      u = @client.uidvalidity_of(line)
+      if u != nil
+        uidvalidity = u
+      end
+    end
+    if uidvalidity == nil
+      puts("sync: SELECT reply did not carry UIDVALIDITY")
+      tcp_close(fd)
+      self.record_sync(false, "SELECT reply did not carry UIDVALIDITY", 0)
       return nil
     end
 
@@ -50,13 +141,87 @@ class Fetcher
     end
 
     from_fetch = meta["uidnext"]
-    # UID FETCH <from>:* — delta from uidnext
-    tcp_write(fd, "A2 UID FETCH " + to_s(from_fetch) + ":*\r\n")
+    # A3 UID FETCH <from>:* (UID FLAGS INTERNALDATE SIZE ENVELOPE)
+    tcp_write(fd, "A3 UID FETCH " + to_s(from_fetch) + ":* (UID FLAGS INTERNALDATE SIZE ENVELOPE)\r\n")
     fetched = self.read_and_store(fd, meta, from_fetch)
+    # PRD §8.4 writeback: drain the FlagWrite FIFO for this folder (flags op).
+    self.drain_flag_writes(fd, meta)
+    # A4 LOGOUT
+    tcp_write(fd, "A4 LOGOUT\r\n")
+    while true
+      line = self.read_reply_line(fd)
+      if line == nil || line.length == 0
+        break
+      end
+      if @client.tagged_ok(line, "A4") || @client.tagged_no(line, "A4")
+        break
+      end
+    end
     tcp_close(fd)
     @store.property["folder:" + @email + ":INBOX"] = meta
+    @store.property["sync:" + @email] = {"last_attempt_at" => clock_ms(), "error" => nil, "messages" => fetched}
     @store.persist()
     puts("sync: " + to_s(fetched) + " messages fetched, uidnext=" + to_s(meta["uidnext"]))
+    return nil
+  end
+
+  # PRD §8.4: drain the folder's FlagWrite FIFO in insertion order.
+  # Each row issues UID STORE <uid> FLAGS.SILENT (<snapshot>); OK deletes
+  # the row, failure requeues it with a linear backoff (attempts capped).
+  def drain_flag_writes(fd, meta)
+    rows = @store.flag_writes(@email, meta["name"])
+    if rows == nil || rows.length == 0
+      return nil
+    end
+    now = clock_ms()
+    i = 0
+    while i < rows.length
+      row = rows[i]
+      next_attempt = row["next_attempt_at"]
+      if next_attempt == nil
+        next_attempt = 0
+      end
+      if next_attempt > now
+        i = i + 1
+        next
+      end
+      uid = row["upstream_uid"]
+      tcp_write(fd, "A5 UID STORE " + to_s(uid) + " FLAGS.SILENT (" + row["target_flags"] + ")\r\n")
+      ok = false
+      while true
+        line = self.read_reply_line(fd)
+        if line == nil
+          break
+        end
+        if @client.tagged_ok(line, "A5")
+          ok = true
+          break
+        end
+        if @client.tagged_no(line, "A5")
+          ok = false
+          break
+        end
+      end
+      if ok == true
+        @store.flag_write_remove(@email, meta["name"], uid)
+        puts("sync: flag write drained for uid " + to_s(uid))
+      else
+        attempts = row["attempts"] + 1
+        if attempts >= 10
+          @store.flag_write_remove(@email, meta["name"], uid)
+          puts("sync: flag write dropped after " + to_s(attempts) + " attempts for uid " + to_s(uid))
+        else
+          row["attempts"] = attempts
+          delay = 1000 * attempts
+          if delay > 60000
+            delay = 60000
+          end
+          row["next_attempt_at"] = clock_ms() + delay
+          @store.property[@store.flag_write_key(@email, meta["name"], uid)] = row
+        end
+      end
+      i = i + 1
+    end
     return nil
   end
 
@@ -98,14 +263,13 @@ class Fetcher
     while true
       line = self.read_reply_line(fd)
       if line == nil
+        meta["uidnext"] = uidnext
         return count
       end
       if line.length == 0
         next
       end
-      tokens = @client.tokenize(line)
-      if tokens.length >= 1 && tokens[0] == "A2"
-        # tagged OK done — we stop reading
+      if @client.tagged_ok(line, "A3") || @client.tagged_no(line, "A3")
         meta["uidnext"] = uidnext
         return count
       end
@@ -116,7 +280,7 @@ class Fetcher
         return count
       end
       if m["uid"] >= from_fetch
-        env = @client.parse_envelope(m["envelope"])
+        env = m["envelope"]
         props = self.props_for(m, env, meta["folder_id"])
         node = @store.graph.add_node("Message", props)
         @store.graph.add_edge(meta["folder_id"], node, "message", 1.0)
@@ -140,6 +304,13 @@ class Fetcher
              "uidvalidity" => uidvalidity, "uidnext" => 1, "active" => meta["active"]}
     @store.property["folder:" + @email + ":INBOX"] = meta2
     return meta2
+  end
+
+  def record_sync(ok, error_msg, messages)
+    meta = {"last_attempt_at" => clock_ms(), "error" => error_msg, "messages" => messages}
+    @store.property["sync:" + @email] = meta
+    @store.persist()
+    return nil
   end
 
   def props_for(m, env, folder_id)
@@ -208,6 +379,8 @@ class Fetcher
       props["envelope_bcc_name"] = env["envelope_bcc_name"]
       props["envelope_bcc_mailbox"] = env["envelope_bcc_mailbox"]
       props["envelope_bcc_host"] = env["envelope_bcc_host"]
+      props["envelope_in_reply_to"] = env["envelope_in_reply_to"]
+      props["envelope_message_id"] = env["envelope_message_id"]
     end
     return props
   end

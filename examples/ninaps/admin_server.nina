@@ -1,0 +1,266 @@
+# admin_server.nina — N4: HTTP admin (REGAL, un acteur par connexion)
+# Separate executable from the IMAP/SMTP servers; shares the same Store
+# layer (graph + property). Honest docs:
+#   - Token auth: ADMIN_TOKEN from the environment (never argv). Every
+#     request requires header `X-Admin-Token: <token>` (401 otherwise).
+#   - No TLS: bind localhost / trusted proxy (same posture as IMAP).
+#     No constant-time compare (no builtin) — document as an honest limit.
+#   - Passwords never persist in plaintext: POST body carries the
+#     plaintext, hashed with PBKDF2 (600k) immediately.
+#   - CRUD: create/list/delete. Delete refuses when folders contain
+#     messages unless ?force=1 (mirrors `mailbox remove` CLI semantics).
+#
+# Run:
+#   ADMIN_TOKEN=... ./build/NINA-78 examples/ninaps/admin_server.nina <port> [graph] [property]
+#
+# Endpoints:
+#   GET  /health                       -> 200 / 503
+#   GET  /mailboxes                    -> 200 newline-separated emails
+#   POST /mailboxes?email=<email>      -> 201 / 200 / 400 / 401
+#   DELETE /mailboxes?email=<email>[&force=1] -> 204 / 404 / 409 / 401
+
+# NOTE: N4 admin server uses the same concatenation pattern as the other
+# executables (tests/run_*.sh concatenate examples/regal.rb +
+# examples/ninaps/store.nina + this file). NINA-78 forbids `class` after
+# executable code, so require-only-at-top is not an option here.
+class AdminApp < RegalApp
+  # RegalApp has no initialize-hooks (actor_spawn skips initialize); the
+  # config is passed through the actor mailbox (deep-copy, the documented
+  # NINA-78 pattern for passing values to actors).
+  def handle
+    msg = actor_receive()
+    @fd = msg[0]
+    @admin_token = msg[1]
+    @graph_path = msg[2]
+    @property_path = msg[3]
+    n = 0
+    while n < 100
+      raw = tcp_read(@fd, 65536)
+      if raw.length == 0
+        tcp_close(@fd)
+        return nil
+      end
+      req = self.parse_request(raw, @fd)
+      do_close = req.header("Connection") == " close" || req.version != "HTTP/1.1"
+      triple = self.call(req)
+      self.write_response(@fd, triple[0], triple[1], triple[2], do_close)
+      n = n + 1
+      if do_close
+        tcp_close(@fd)
+        return nil
+      end
+    end
+    tcp_close(@fd)
+    return nil
+  end
+
+  def query_param(env, name)
+    if env.query.length == 0
+      return nil
+    end
+    parts = env.query.split("&")
+    i = 0
+    while i < parts.length
+      kv = parts[i].split("=")
+      if kv.length >= 2 && kv[0] == name
+        return kv[1]
+      end
+      i = i + 1
+    end
+    return nil
+  end
+
+  def authorized(env)
+    token = env.header("X-Admin-Token")
+    if token == nil
+      return false
+    end
+    # REGAL stores header values with the leading space after the colon.
+    # Constant-time compare (never leaks token content via timing).
+    return token_compare(token, " " + @admin_token)
+  end
+
+  def body_of(env)
+    parts = env.raw.split("\r\n\r\n")
+    if parts.length >= 2
+      return parts[1]
+    end
+    return ""
+  end
+
+  def call(env)
+    if self.authorized(env) == false
+      return [401, [["Content-Type", "text/plain"]], ["unauthorized\n"]]
+    end
+
+    # GET /health
+    if env.method == "GET" && env.path == "/health"
+      kind = path_kind(@graph_path)
+      if kind == "none"
+        return [503, [["Content-Type", "text/plain"]], ["health: FAIL (unreadable graph)\n"]]
+      end
+      store = Store.new(@graph_path, @property_path)
+      ids = store.graph.find("Mailbox")
+      body = "health: ok (mailboxes=" + to_s(ids.length) + ")\n"
+      return [200, [["Content-Type", "text/plain"]], [body]]
+    end
+
+    # GET /mailboxes
+    if env.method == "GET" && env.path == "/mailboxes"
+      store = Store.new(@graph_path, @property_path)
+      ids = store.graph.find("Mailbox")
+      out = ""
+      i = 0
+      while i < ids.length
+        node = store.graph.node(ids[i])
+        out = out + node["email"] + "\n"
+        i = i + 1
+      end
+      return [200, [["Content-Type", "text/plain"]], [out]]
+    end
+
+    # POST /mailboxes?email=<email>  (body = plaintext password)
+    if env.method == "POST" && env.path == "/mailboxes"
+      email = self.query_param(env, "email")
+      if email == nil || email.length == 0
+        return [400, [["Content-Type", "text/plain"]], ["bad request: email required\n"]]
+      end
+      password = self.body_of(env)
+      if password.length == 0
+        return [400, [["Content-Type", "text/plain"]], ["bad request: password body required\n"]]
+      end
+      store = Store.new(@graph_path, @property_path)
+      existing = store.mailbox_for(email)
+      hashed = hash_password(password)
+      props = {"email" => email, "password" => hashed}
+      node_exists = false
+      ids = store.graph.find("Mailbox")
+      i = 0
+      while i < ids.length
+        n = store.graph.node(ids[i])
+        if n["email"] == email
+          node_exists = true
+        end
+        i = i + 1
+      end
+      if existing == nil || node_exists == false
+        if node_exists == false
+          store.graph.add_node("Mailbox", {"email" => email})
+        end
+        store.property["mailbox:" + email] = props
+        store.ensure_inbox(email)
+        store.persist()
+        body = "mailbox added: " + email + "\n"
+        return [201, [["Content-Type", "text/plain"]], [body]]
+      else
+        store.property["mailbox:" + email] = props
+        store.ensure_inbox(email)
+        store.persist()
+        body = "mailbox updated: " + email + "\n"
+        return [200, [["Content-Type", "text/plain"]], [body]]
+      end
+    end
+
+    # DELETE /mailboxes?email=<email>[&force=1]
+    if env.method == "DELETE" && env.path == "/mailboxes"
+      email = self.query_param(env, "email")
+      if email == nil || email.length == 0
+        return [400, [["Content-Type", "text/plain"]], ["bad request: email required\n"]]
+      end
+      force = self.query_param(env, "force") == "1"
+      store = Store.new(@graph_path, @property_path)
+      ids = store.graph.find("Mailbox")
+      target_id = -1
+      i = 0
+      while i < ids.length
+        n = store.graph.node(ids[i])
+        if n["email"] == email
+          target_id = ids[i]
+        end
+        i = i + 1
+      end
+      if target_id < 0
+        return [404, [["Content-Type", "text/plain"]], ["unknown mailbox\n"]]
+      end
+      folders = store.folders_for(email)
+      messages_total = 0
+      fi = 0
+      while fi < folders.length
+        messages_total = messages_total + store.message_count(folders[fi]["folder_id"])
+        fi = fi + 1
+      end
+      if messages_total > 0 && force == false
+        body = "refusing: " + to_s(messages_total) + " message(s); pass ?force=1\n"
+        return [409, [["Content-Type", "text/plain"]], [body]]
+      end
+      fi = 0
+      while fi < folders.length
+        fid = folders[fi]["folder_id"]
+        msg_ids = store.message_ids_in(fid)
+        mi = 0
+        while mi < msg_ids.length
+          store.graph.drop(msg_ids[mi])
+          mi = mi + 1
+        end
+        store.graph.drop(fid)
+        f_key = "folder:" + email + ":" + folders[fi]["name"]
+        if store.property.has_key(f_key) == true
+          store.property.delete(f_key)
+        end
+        s_key = "subscribed:" + email + ":" + folders[fi]["name"]
+        if store.property.has_key(s_key) == true
+          store.property.delete(s_key)
+        end
+        fi = fi + 1
+      end
+      mb_key = "mailbox:" + email
+      if store.property.has_key(mb_key) == true
+        store.property.delete(mb_key)
+      end
+      sync_key = "sync:" + email
+      if store.property.has_key(sync_key) == true
+        store.property.delete(sync_key)
+      end
+      store.graph.drop(target_id)
+      store.persist()
+      return [204, [["Content-Type", "text/plain"]], [""]]
+    end
+
+    return [404, [["Content-Type", "text/plain"]], ["not found\n"]]
+  end
+end
+
+# --- main -------------------------------------------------------------------
+args_list = args()
+if args_list.length < 1
+  puts("usage: admin_server.nina <port> [graph] [property]")
+  puts("  ADMIN_TOKEN must be set in the environment")
+  exit(1)
+end
+port = args_list[0].to_i
+graph_path = "tmp/ninaps_fixture.ngb"
+property_path = "tmp/ninaps_fixture.prp"
+if args_list.length >= 2
+  graph_path = args_list[1]
+end
+if args_list.length >= 3
+  property_path = args_list[2]
+end
+token = env("ADMIN_TOKEN")
+if token.length == 0
+  puts("admin_server: REFUSING to start - ADMIN_TOKEN is not set (PRD §10)")
+  exit(1)
+end
+
+l = tcp_listen(port)
+puts("admin listening on port " + to_s(port))
+puts("  ADMIN_TOKEN set, graph=" + graph_path)
+while true
+  pret = tcp_poll(l, 1)
+  if pret == true
+    c = tcp_accept(l)
+    h = actor_spawn("AdminApp", "handle")
+    actor_send(h, [c, token, graph_path, property_path])
+  end
+  actor_drain()
+end

@@ -90,6 +90,19 @@ examples/ninaps/
   <last+1>:* (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODY.PEEK[])`
   par lots de 100, commit par lot ; `BODY.PEEK[]` partout (jamais de \Seen
   upstream).
+- Réel client IMAP upstream (pas de format scripté test-only) — **implémenté
+  (N1)** : `imap_client.nina` parse le wire format réel (greeting / LOGIN /
+  SELECT / UID FETCH / LOGOUT ; `ImapParser#tokenize` pour les quoted-spaces
+  ; ENVELOPE parsé par un seul pass de token-walk), `fetcher.nina` effectue la
+  handshake (LOGIN → SELECT, UIDVALIDITY capture → UID FETCH → LOGOUT),
+  `fake_upstream.nina` est un script de test au même format. **Point de
+  vigilance d'implémentation : `tcp_read(fd, n)` peut retourner moins que `n`
+  octets (short read) — boucler toujours jusqu'à réception des octets attendus,
+  ne jamais supposer n octets reçus (cf. `read_reply_line` dans
+  `fetcher.nina`).** Limites documentées en tête de `imap_client.nina` :
+  quoted strings sans quotes/parens échappés, première adresse par slot
+  ENVELOPE (props contract), ordre des attributs tel que réémis par le fake
+  upstream. TLS upstream reste hors scope (proxy frontal, PRD §7.1).
 - UIDVALIDITY upstream changé = reset dossier (bump uidvalidity, wipe,
   resync) — PRD §8.3.
 - Bus d'événements : insert → `actor_send` `EXISTS` aux acteurs session
@@ -116,7 +129,14 @@ examples/ninaps/
 - `STORE` (+/−FLAGS, .SILENT) : écrit colonnes, écho FETCH non sollicité
   à la session actrice et aux autres sessions SELECTed ; writeback
   `FlagWrite` si `upstream_writeback` (file Property, drain FIFO par le
-  fetcher, backoff).
+  fetcher, backoff) — **implémenté (N4 pass)** : file FIFO Property
+  par dossier (`flag_write:<email>:<name>:<uid>` + index
+  `flag_write_ids:<email>:<name>`), `mailbox add ... [writeback]` à 8e
+  argument active `upstream_writeback = true`, écho numéraire au STORE
+  (snapshot du flag post-op, écrasement du row — « latest snapshot wins »),
+  drain dans `Fetcher#sync_once` avant LOGOUT (`UID STORE <uid> FLAGS.SILENT (<snapshot>)`,
+  OK → supprime la row ; échec → requeue linéaire jusqu'à 10 essaies puis drop loggué).
+  Le gate `tests/run_ninaps_writeback.sh` prouve le round-trip STORE → drain + row disparue.
 - `EXPUNGE`/`CLOSE`/`CHECK`/`UNSELECT` : renumérotation lower→higher
   épinglée par transcript ; `CLOSE` sans EXPUNGE non sollicité.
 - `UID` prefix (FETCH/STORE/SEARCH/EXPUNGE/COPY) ; `COPY`/`APPEND` local
@@ -137,16 +157,43 @@ examples/ninaps/
 
 ## 6. Milestone N4 — Admin + ops (PRD M4/M5)
 
-- CLI `ninaps.nina` : `serve`, `mailbox add/list/remove/rekey/provision`,
-  `sync [email]`, `doctor`, `health` (exit 0/1) — builtins CP-75
-  (`args`, `read_line`, `list_dir`, `path_kind`) + `require`.
-- Admin HTTP REGAL (un acteur par connexion) : CRUD mailboxes, `/health`,
-  token `ADMIN_TOKEN`.
-- Supervision : fork-per-actor + hot restart pour les acteurs fetcher et
-  sessions longues ; graceful shutdown ; runbook backup (copie du fichier
-  Property/Graph + `VACUUM INTO` n/a — snapshot CP-66).
-- Rate limiting : acteur LRU keyed par adresse source, refus avant hash
-  (pin PRD §12), 5 échecs / 60 s.
+- [x] CLI `ninaps.nina` : `serve`, `mailbox add/list/remove/rekey/provision`,
+  `sync [email]`, `doctor`, `health` (exit 0/1), `backup` (snapshot CP-66) —
+  builtins CP-75 (`args`, `read_line`, `list_dir`, `path_kind`). Gates:
+  `tests/run_ninaps_admin.sh`, `tests/run_ninaps_supervision.sh`, plus
+  N0/N1/N2/N3 suites green.
+- [x] Rate limiting : keyed par adresse SOURCE (IP, refus avant le hash),
+  5 échecs / 60 s, persisté dans le fichier Property — pin PRD §12
+  (backend event-loop in-process; pool de hash hors loop = wontfix restant).
+- [x] Graceful shutdown : SIGTERM/SIGINT → SIGTERM des enfants fetcher
+  vivants → exit 0. Les enfants remettent SIGTERM/SIGINT au défaut (SIG_DFL)
+  au fork — sinon le parent (qui enregistre les handlers shutdown) laisse
+  ses enfants hériter les handlers, et un SIGTERM ne tue pas le fetcher.
+- [x] Supervision fork-per-fetcher + extras : enfants fetchers forked
+  (le child sort 1 en cas d'échec sync, 0 en succès) ; le parent reap
+  toutes les iterations (waitpid WNOHANG), drop les morts et respawn au tick
+  suivant ; **backoff** par mailbox (exponentiel, 500 ms de base cap à 60 s,
+  reset sur succès — `NINAPS_BACKOFF_BASE_MS` pour les tests) ; **deadline**
+  par enfant (30 s par défaut, `NINAPS_DEADLINE_MS` — SIGTERM + reap
+  synchrone) ; **hot restart via SIGHUP** (`hot_restart()`, nouveau builtin C —
+  SIGTERM les enfants vivants, reap, reset backoff, respawn au tick) ; la
+  table fork ne fuit plus (le fd et le pid sont fermés/retirés au reap —
+  auparavant ~64 morts s'accumulaient et le prochain `actor_fork` échouait).
+  Sessions longues (IMAP/SMTP) restent en-process (pas forked) — elles n'ont
+  PAS de heartbeat/deadline/supervision ; crash d'un acteur de session =
+  crash du serve loop ; pas de hot-restart pour les sessions.
+- [x] Admin HTTP REGAL (un acteur par connexion, `admin_server.nina`) :
+  CRUD mailboxes (POST/GET/DELETE) + `/health`, token `ADMIN_TOKEN` (env,
+  jamais argv), 401 sans token, refuse de démarrer sans token. Pas de TLS
+  (posture localhost); token sans comparaison en temps constant (pas de
+  builtin). Documenté dans `test/ninaps_report.md`.
+- [x] FlagWrite writeback (PRD §8.4) : colonne `mailbox add ... [writeback]`
+  → `upstream_writeback = true` sur le mailbox ; file FIFO Property par
+  dossier, écho au STORE, drain par le fetcher (`UID STORE` upstream), gate
+  `tests/run_ninaps_writeback.sh` — flags op uniquement ; EXPUNGE/APPEND
+  writebacks restent hors scope.
+- [ ] Hash worker pool (§12) : le hash PBKDF2 (~2.1 s/login) tourne encore
+  sur la boucle d'évènements; le worker pool n'est PAS implémenté.
 
 ## 7. Nouveaux builtins C envisagés (à scoping fin)
 

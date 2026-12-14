@@ -10,7 +10,7 @@
 class ImapParser
   def parse_line(line)
     require line_non_empty: line != nil && line.length > 0
-    tokens = line.split(" ")
+    tokens = self.tokenize(line)
     if tokens.length < 2
       return nil
     end
@@ -19,61 +19,21 @@ class ImapParser
     args = []
     i = 2
     while i < tokens.length
-      t = tokens[i]
-      if t.length == 0
-        i = i + 1
-        next
-      end
-      parts = t.split("\"")
-      q = parts.length - 1
-      if q == 0
-        args.push(t)
-      elsif q % 2 == 0
-        content = ""
-        j = 1
-        while j < parts.length
-          if j % 2 == 1
-            content = content + parts[j]
-          end
-          j = j + 1
-        end
-        args.push(content)
-      else
-        return nil
-      end
+      args.push(tokens[i])
       i = i + 1
     end
     return {"tag" => tag, "verb" => verb, "args" => args}
   end
 
-  # Split a line into tokens, handling quoted segments with spaces:
-  # splits on quotes first, then re-splits unquoted runs on spaces.
-  # A quoted segment (odd index) is emitted as one token.
+  # Split a line into tokens (RFC 3501 §5.1.3): espaces séparent les
+  # tokens ; une chaîne entre guillemets est retournée comme un seul
+  # token dont les échappements backslash sont résolus (\\" -> ",
+  # \\\\ -> \\). C'est le builtin C natif (src/builtins.c) — une
+  # version Nina caractère-par-caractère consommait trop de budget de
+  # pas par session (SP_ACTOR_STEP_BUDGET = 100000).
   def tokenize(line)
     require line_non_empty: line != nil && line.length > 0
-    parts = line.split("\"")
-    out = []
-    i = 0
-    while i < parts.length
-      if i % 2 == 1
-        if parts[i].length > 0
-          out.push(parts[i])
-        end
-      else
-        if parts[i].length > 0
-          toks = parts[i].split(" ")
-          j = 0
-          while j < toks.length
-            if toks[j].length > 0
-              out.push(toks[j])
-            end
-            j = j + 1
-          end
-        end
-      end
-      i = i + 1
-    end
-    return out
+    return parse_tokens(line)
   end
 
   # token "{n}" -> n (literal length) or nil

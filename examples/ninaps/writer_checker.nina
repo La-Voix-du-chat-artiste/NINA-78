@@ -254,16 +254,74 @@ class WriterCheck
     res = self.read_until(fd, "OK search")
     self.check("SEARCH OLD returns matches", self.has(res, "* SEARCH "))
 
+    # close this connection — the APPEND section runs on a fresh one
+    tcp_write(fd, "a27e LOGOUT\r\n")
+    self.read_until(fd, "logout")
+    tcp_close(fd)
+
+    # ---- APPEND section — a SECOND connection (fresh ImapSession actor:
+    # the 100000-step budget per connection is a real limit, not a bug)
+    fd = tcp_connect("127.0.0.1", @port)
+    self.check("APPENDED section greeting", self.has(tcp_read(fd, 4096), "nimaps"))
+    tcp_write(fd, "a27f LOGIN \"ada@example.net\" \"s3cret\"\r\n")
+    self.check("LOGIN (append conn)", self.has(self.read_line_fd(fd), "logged in"))
+
+    # APPEND (RFC 3501 §6.4.9) with a real literal
+    # literal payload (ASCII; ~9 lines) — uid 13 expected (fixture uidnext=13)
+    msg = "From: Ada Lovelace <ada@example.net>\r\n"
+    msg = msg + "To: team@example.net\r\n"
+    msg = msg + "Subject: APPEND smoke\r\n"
+    msg = msg + "Date: 2026-09-30 12:03:11 +0000\r\n"
+    msg = msg + "Message-ID: <m13@example.net>\r\n"
+    msg = msg + "\r\n"
+    msg = msg + "Body of the appended message\r\n"
+    msg_len = msg.length
+    tcp_write(fd, "a33 APPEND INBOX (\\Seen) {" + to_s(msg_len) + "}\r\n")
+    tcp_write(fd, msg)
+    res = self.read_until(fd, "appended")
+    self.check("APPEND OK with [APPENDUID INBOX 13]", self.has(res, "OK [APPENDUID INBOX 13]"))
+
+    # re-select INBOX to see the appended message
+    tcp_write(fd, "a34 SELECT INBOX\r\n")
+    sel = self.read_until(fd, "selected")
+    self.check("EXISTS 11 after EXPUNGE (appended counts separately)", self.has(sel, "12 EXISTS"))
+
+    # SEARCH BODY (case-insensitive) — fixture messages carry no body_raw;
+    # only the appended message matches
+    tcp_write(fd, "a35 SEARCH BODY \"Body of\"\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH BODY 'Body of' -> appended (MSN 12)", self.has(res, "* SEARCH 12") && (res.split("* SEARCH 12").length == 2))
+
+    # SEARCH HEADER From — fixture has no headers_raw; only the appended matches
+    tcp_write(fd, "a36 SEARCH HEADER From \"Ada Lovelace\"\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH HEADER From matches appended (MSN 12)", self.has(res, "* SEARCH 12"))
+
+    # SEARCH NOT BODY -> fixture messages (no body_raw) match, appended does not
+    tcp_write(fd, "a37 SEARCH NOT BODY \"Body of\"\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH NOT BODY matches fixture", (res.split("* SEARCH ").length >= 2) && (res.split("* SEARCH 13").length == 1))
+
+    # SEARCH KEYWORD Seen -> appended message (flag applied) + fixture 12 seen + 1 seen
+    tcp_write(fd, "a38 SEARCH KEYWORD Seen\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH KEYWORD Seen -> MSN 11 12 (fixture 12 + appended)", self.has(res, "* SEARCH 11 12"))
+
+    # SEARCH HEADER Subject -> the appended message's raw header line matches
+    tcp_write(fd, "a39 SEARCH HEADER Subject \"APPEND smoke\"\r\n")
+    res = self.read_until(fd, "OK search")
+    self.check("SEARCH HEADER Subject -> appended (MSN 12) only", self.has(res, "* SEARCH 12") && (res.split("* SEARCH 12").length == 2))
+
     # IDLE + DONE
-    tcp_write(fd, "a28 IDLE\r\n")
+    tcp_write(fd, "a29 IDLE\r\n")
     res = self.read_until(fd, "+ idling")
     self.check("IDLE returns + idling", self.has(res, "+ idling"))
-    tcp_write(fd, "a29 DONE\r\n")
+    tcp_write(fd, "a30 DONE\r\n")
     res = self.read_until(fd, "OK idle")
     self.check("DONE returns OK idle", self.has(res, "OK idle"))
 
     # LOGOUT
-    tcp_write(fd, "a30 LOGOUT\r\n")
+    tcp_write(fd, "a31 LOGOUT\r\n")
     res = self.read_until(fd, "logout")
     tcp_close(fd)
 

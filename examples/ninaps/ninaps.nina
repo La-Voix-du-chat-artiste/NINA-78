@@ -1,52 +1,214 @@
-# ninaps.nina — NINAPS entry point (N0: serve + mailbox add/list/doctor/health)
+# ninaps.nina — NINAPS entry point (N0–N4: serve + mailbox + doctor/health + backup)
 # Usage (positional args, CP-75 style):
-#   ./build/NINA-78 ninaps.nina serve <port> <graph> <property>
+#   ./build/NINA-78 ninaps.nina serve <port> <graph> <property> [host] [upstream_port] [sync_interval_ms] [smtp_port]
 #   ./build/NINA-78 ninaps.nina mailbox add <email> <password> <graph> <property>
+#   ./build/NINA-78 ninaps.nina mailbox remove <email> <graph> <property> [force]
+#   ./build/NINA-78 ninaps.nina mailbox provision <graph> <property> [email]
+#   ./build/NINA-78 ninaps.nina mailbox rekey <email> <new-password> <graph> <property>
 #   ./build/NINA-78 ninaps.nina mailbox list <graph> <property>
-#   ./build/NINA-78 ninaps.nina doctor <graph> <property>
-#   ./build/NINA-78 ninaps.nina health <graph> <property>
+#   ./build/NINA-78 ninaps.nina doctor <graph> <property> [email]
+#   ./build/NINA-78 ninaps.nina health <graph> <property> [email]
+#   ./build/NINA-78 ninaps.nina backup <graph> <property> <dest_dir>
+#   ./build/NINA-78 ninaps.nina sync <email> <graph> <property> <host> <port>
 
 class NinapsCli
-  def cmd_health(args_list)
-    graph_path = "tmp/ninaps_fixture.ngb"
-    property_path = "tmp/ninaps_fixture.prp"
-    if args_list.length >= 2
-      graph_path = args_list[1]
+  # ---- shared helpers ------------------------------------------------------
+  def base_name(path)
+    parts = path.split("/")
+    if parts.length == 0
+      return path
     end
-    if args_list.length >= 3
-      property_path = args_list[2]
+    return parts[parts.length - 1]
+  end
+
+  def default_graph_path(args_list, idx)
+    if args_list.length > idx
+      return args_list[idx]
     end
+    return "tmp/ninaps_fixture.ngb"
+  end
+
+  def default_property_path(args_list, idx)
+    if args_list.length > idx
+      return args_list[idx]
+    end
+    return "tmp/ninaps_fixture.prp"
+  end
+
+  # reports presence/openability; prints one line; returns true when everything is fine
+  def doctor_report(graph_path, property_path, only_email)
     g = Graph.open(graph_path)
     p = Property.new(property_path)
-    puts("health: graph=" + graph_path + " (" + to_s(g.size[0]) + " nodes) property=" + property_path + " (" + to_s(p.size) + " keys)")
+    graph_kind = path_kind(graph_path)
+    property_kind = path_kind(property_path)
+    stats = g.size
+    puts("doctor: graph=" + graph_path + " (" + graph_kind + ") nodes=" + to_s(stats[0]) + " edges=" + to_s(stats[1]))
+    puts("doctor: property=" + property_path + " (" + property_kind + ") keys=" + to_s(p.size))
+    ok_all = true
+    if graph_kind != "file"
+      puts("doctor: FAIL graph file missing or not a regular file")
+      ok_all = false
+    end
+    if property_kind != "file"
+      puts("doctor: FAIL property file missing or not a regular file")
+      ok_all = false
+    end
+    mailboxes = g.find("Mailbox")
+    i = 0
+    count = 0
+    while i < mailboxes.length
+      mnode = mailboxes[i]
+      node = g.node(mnode)
+      email = node["email"]
+      count = count + 1
+      if only_email != nil && only_email.length > 0 && email != only_email
+        i = i + 1
+        next
+      end
+      props = p["mailbox:" + email]
+      inbox = p["folder:" + email + ":INBOX"]
+      sync = p["sync:" + email]
+      mailbox_ok = true
+      if props == nil
+        mailbox_ok = false
+        puts("  - " + email + ": FAIL missing mailbox property entry")
+      else
+        stored = props["password"]
+        if stored == nil || stored.length == 0
+          mailbox_ok = false
+          puts("  - " + email + ": FAIL mailbox has no password")
+        elsif stored.length > 7
+          prefix = ""
+          j = 0
+          while j < 7
+            prefix = prefix + stored[j]
+            j = j + 1
+          end
+          if prefix == "pbkdf2$"
+            puts("  - " + email + ": ok (hashed password)")
+          else
+            mailbox_ok = false
+            puts("  - " + email + ": FAIL stored password is NOT hashed (plaintext, PRD §6.3)")
+          end
+        else
+          mailbox_ok = false
+          puts("  - " + email + ": FAIL stored password is NOT hashed (plaintext, PRD §6.3)")
+        end
+      end
+      if inbox == nil
+        mailbox_ok = false
+        puts("    FAIL no INBOX meta (mailbox cannot receive) — run: mailbox provision " + email)
+      elsif inbox["active"] != true
+        mailbox_ok = false
+        puts("    FAIL INBOX is inactive (not a delivery target)")
+      else
+        puts("    INBOX active (uidvalidity=" + to_s(inbox["uidvalidity"]) + " uidnext=" + to_s(inbox["uidnext"]) + ")")
+      end
+      if sync == nil
+        puts("    sync: never run")
+      else
+        err = sync["error"]
+        if err != nil && err.length > 0
+          mailbox_ok = false
+          puts("    sync: ERROR recorded — " + err)
+        else
+          puts("    sync: ok")
+        end
+      end
+      if mailbox_ok == false
+        ok_all = false
+      end
+      i = i + 1
+    end
+    if count == 0
+      puts("doctor: WARN no mailboxes in database")
+      ok_all = false
+    end
+    return ok_all
+  end
+
+  # ---- commands ------------------------------------------------------------
+  def cmd_health(args_list)
+    graph_path = self.default_graph_path(args_list, 1)
+    property_path = self.default_property_path(args_list, 2)
+    only_email = nil
+    if args_list.length >= 4
+      only_email = args_list[3]
+    end
+    ok = self.doctor_report(graph_path, property_path, only_email)
+    if ok == true
+      puts("health: ok")
+      exit(0)
+    else
+      puts("health: FAIL")
+      exit(1)
+    end
     return nil
   end
 
   def cmd_doctor(args_list)
-    graph_path = "tmp/ninaps_fixture.ngb"
-    property_path = "tmp/ninaps_fixture.prp"
-    if args_list.length >= 2
-      graph_path = args_list[1]
+    graph_path = self.default_graph_path(args_list, 1)
+    property_path = self.default_property_path(args_list, 2)
+    only_email = nil
+    if args_list.length >= 4
+      only_email = args_list[3]
     end
-    if args_list.length >= 3
-      property_path = args_list[2]
+    ok = self.doctor_report(graph_path, property_path, only_email)
+    if ok == true
+      puts("doctor: all checks passed")
+      exit(0)
+    else
+      puts("doctor: one or more checks failed")
+      exit(1)
     end
-    g = Graph.open(graph_path)
-    p = Property.new(property_path)
-    puts("doctor: nodes=" + to_s(g.size[0]) + " edges=" + to_s(g.size[1]) + " property_keys=" + to_s(p.size))
-    mailboxes = g.find("Mailbox")
-    puts("mailboxes: " + to_s(mailboxes.length))
-    i = 0
-    while i < mailboxes.length
-      node = g.node(mailboxes[i])
-      puts("  - " + node["email"])
-      i = i + 1
+    return nil
+  end
+
+  def cmd_backup(args_list)
+    graph_path = self.default_graph_path(args_list, 1)
+    property_path = self.default_property_path(args_list, 2)
+    dest_dir = ""
+    if args_list.length >= 4
+      dest_dir = args_list[3]
+    end
+    if dest_dir.length == 0
+      puts("usage: backup <graph> <property> <dest_dir>")
+      return nil
+    end
+    if path_kind(dest_dir) != "dir"
+      puts("backup: FAIL destination not a directory: " + dest_dir)
+      exit(1)
+    end
+    if path_kind(graph_path) != "file"
+      puts("backup: FAIL graph file missing: " + graph_path)
+      exit(1)
+    end
+    if path_kind(property_path) != "file"
+      puts("backup: FAIL property file missing: " + property_path)
+      exit(1)
+    end
+    stamp = to_s(clock_ms())
+    graph_name = self.base_name(graph_path)
+    property_name = self.base_name(property_path)
+    dest_graph = dest_dir + "/" + graph_name + "." + stamp + ".bak"
+    dest_property = dest_dir + "/" + property_name + "." + stamp + ".bak"
+    graph_bytes = read_file(graph_path)
+    property_bytes = read_file(property_path)
+    write_file(dest_graph, graph_bytes)
+    write_file(dest_property, property_bytes)
+    graph_reread = read_file(dest_graph)
+    property_reread = read_file(dest_property)
+    if graph_reread == graph_bytes && property_reread == property_bytes
+      puts("backup: ok — " + dest_graph + " + " + dest_property)
+      exit(0)
+    else
+      puts("backup: FAIL verification failed")
+      exit(1)
     end
     return nil
   end
 
   def cmd_mailbox(args_list)
-    require args_non_empty: args_list != nil && args_list.length >= 2
     sub = ""
     if args_list.length >= 2
       sub = args_list[1]
@@ -56,6 +218,8 @@ class NinapsCli
       password = ""
       graph_path = "tmp/ninaps_fixture.ngb"
       property_path = "tmp/ninaps_fixture.prp"
+      upstream_password = nil
+      upstream_writeback = nil
       if args_list.length >= 4
         email = args_list[2]
         password = args_list[3]
@@ -66,32 +230,219 @@ class NinapsCli
       if args_list.length >= 6
         property_path = args_list[5]
       end
+      if args_list.length >= 7
+        upstream_password = args_list[6]
+      end
+      if args_list.length >= 8
+        upstream_writeback = args_list[7]
+      end
       if email.length == 0 || password.length == 0
-        puts("usage: mailbox add <email> <password> <graph> <property>")
+        puts("usage: mailbox add <email> <password> <graph> <property> [upstream-password] [writeback]")
         return nil
       end
-      # One Store instance for the whole operation — the graph handle is
-      # arena-owned and must be consistent within this actor. (The store
-      # handle and any other handle opened at the same time would not see
-      # each other's un-checkpointed mutations.)
       store = Store.new(graph_path, property_path)
-      mnode = store.graph.add_node("Mailbox", {"email" => email})
-      # Honest limitation: NINA-78 exposes no crypto primitive (no hash, no
-      # CSPRNG, no AES). The plaintext password is stored in the property file
-      # as the documented N0/N1 interim; the real one-way hash + AES-256-GCM
-      # pin lives in the PRD §6.3/§12 (M4 scope) and needs a host-side library.
-      store.property["mailbox:" + email] = {"email" => email, "password" => password}
-      # provision INBOX in the same operation (PRD §7.5) through the shared
-      # store path — idempotent, UIDVALIDITY generated at creation (§7.4)
-      folder = store.ensure_inbox(email)
+      existing = store.mailbox_for(email)
+      hashed = hash_password(password)
+      props = {"email" => email, "password" => hashed}
+      if existing != nil && existing["upstream_password_enc"] != nil
+        props["upstream_password_enc"] = existing["upstream_password_enc"]
+      end
+      if existing != nil && existing["upstream_writeback"] == true
+        props["upstream_writeback"] = true
+      end
+      if upstream_writeback != nil && upstream_writeback.length > 0 && upstream_writeback != "0" && upstream_writeback != "false"
+        props["upstream_writeback"] = true
+      elsif upstream_writeback != nil && (upstream_writeback == "0" || upstream_writeback == "false")
+        props["upstream_writeback"] = false
+      end
+      if upstream_password != nil && upstream_password.length > 0
+        key_hex = env("NIMAPS_SECRET_KEY")
+        if key_hex.length == 0
+          puts("mailbox add: REFUSING to store an upstream password - NIMAPS_SECRET_KEY is not set (PRD section 6.3)")
+          exit(1)
+        end
+        props["upstream_password_enc"] = aes256gcm_encrypt(key_hex, upstream_password)
+      end
+      node_exists = false
+      mailboxes = store.graph.find("Mailbox")
+      i = 0
+      while i < mailboxes.length
+        n = store.graph.node(mailboxes[i])
+        if n["email"] == email
+          node_exists = true
+        end
+        i = i + 1
+      end
+      if existing == nil || node_exists == false
+        if node_exists == false
+          store.graph.add_node("Mailbox", {"email" => email})
+        end
+        store.property["mailbox:" + email] = props
+        store.ensure_inbox(email)
+        store.persist()
+        puts("mailbox added: " + email + " (client password hashed, PBKDF2 600k)")
+      else
+        store.property["mailbox:" + email] = props
+        store.ensure_inbox(email)
+        store.persist()
+        puts("mailbox updated: " + email + " (password re-hashed)")
+      end
+      return nil
+    end
+    if sub == "remove"
+      email = ""
+      graph_path = "tmp/ninaps_fixture.ngb"
+      property_path = "tmp/ninaps_fixture.prp"
+      force = false
+      if args_list.length >= 4
+        email = args_list[2]
+      end
+      if args_list.length >= 5
+        graph_path = args_list[3]
+      end
+      if args_list.length >= 5
+        property_path = args_list[4]
+      end
+      if args_list.length >= 6
+        if args_list[5] == "force"
+          force = true
+        end
+      end
+      if email.length == 0
+        puts("usage: mailbox remove <email> <graph> <property> [force]")
+        return nil
+      end
+      store = Store.new(graph_path, property_path)
+      mailboxes = store.graph.find("Mailbox")
+      target_id = -1
+      i = 0
+      while i < mailboxes.length
+        n = store.graph.node(mailboxes[i])
+        if n["email"] == email
+          target_id = mailboxes[i]
+        end
+        i = i + 1
+      end
+      if target_id < 0
+        puts("mailbox remove: unknown mailbox " + email)
+        exit(1)
+      end
+      folders = store.folders_for(email)
+      messages_total = 0
+      fi = 0
+      while fi < folders.length
+        messages_total = messages_total + store.message_count(folders[fi]["folder_id"])
+        fi = fi + 1
+      end
+      if messages_total > 0 && force == false
+        puts("mailbox remove: REFUSING - " + to_s(messages_total) + " message(s) in folders of " + email + "; pass 'force' to expunge the cache")
+        exit(1)
+      end
+      fi = 0
+      while fi < folders.length
+        fid = folders[fi]["folder_id"]
+        msg_ids = store.message_ids_in(fid)
+        mi = 0
+        while mi < msg_ids.length
+          store.graph.drop(msg_ids[mi])
+          mi = mi + 1
+        end
+        store.graph.drop(fid)
+        f_key = "folder:" + email + ":" + folders[fi]["name"]
+        if store.property.has_key(f_key) == true
+          store.property.delete(f_key)
+        end
+        s_key = "subscribed:" + email + ":" + folders[fi]["name"]
+        if store.property.has_key(s_key) == true
+          store.property.delete(s_key)
+        end
+        fi = fi + 1
+      end
+      mb_key = "mailbox:" + email
+      if store.property.has_key(mb_key) == true
+        store.property.delete(mb_key)
+      end
+      sync_key = "sync:" + email
+      if store.property.has_key(sync_key) == true
+        store.property.delete(sync_key)
+      end
+      store.graph.drop(target_id)
       store.persist()
-      puts("mailbox added: " + email)
+      puts("mailbox removed: " + email + " (expunged " + to_s(messages_total) + " message(s))")
+      return nil
+    end
+    if sub == "provision"
+      graph_path = "tmp/ninaps_fixture.ngb"
+      property_path = "tmp/ninaps_fixture.prp"
+      only_email = nil
+      if args_list.length >= 4
+        graph_path = args_list[2]
+        property_path = args_list[3]
+      end
+      if args_list.length >= 5
+        only_email = args_list[4]
+      end
+      store = Store.new(graph_path, property_path)
+      node_ids = store.graph.find("Mailbox")
+      i = 0
+      count = 0
+      while i < node_ids.length
+        n = store.graph.node(node_ids[i])
+        email = n["email"]
+        if only_email != nil && email != only_email
+          i = i + 1
+          next
+        end
+        folder = store.ensure_inbox(email)
+        if folder == nil
+          puts("provision: FAIL no mailbox node for " + email)
+          exit(1)
+        end
+        count = count + 1
+        puts("provision: ok " + email + " (INBOX uidvalidity=" + to_s(folder["uidvalidity"]) + " uidnext=" + to_s(folder["uidnext"]) + ")")
+        i = i + 1
+      end
+      store.persist()
+      puts("provision: " + to_s(count) + " mailbox(es) provisioned")
+      return nil
+    end
+    if sub == "rekey"
+      email = ""
+      new_password = ""
+      graph_path = "tmp/ninaps_fixture.ngb"
+      property_path = "tmp/ninaps_fixture.prp"
+      if args_list.length >= 4
+        email = args_list[2]
+        new_password = args_list[3]
+      end
+      if args_list.length >= 5
+        graph_path = args_list[4]
+      end
+      if args_list.length >= 6
+        property_path = args_list[5]
+      end
+      if email.length == 0 || new_password.length == 0
+        puts("usage: mailbox rekey <email> <new-password> <graph> <property>")
+        return nil
+      end
+      store = Store.new(graph_path, property_path)
+      existing = store.mailbox_for(email)
+      if existing == nil
+        puts("mailbox rekey: unknown mailbox " + email)
+        exit(1)
+      end
+      hashed = hash_password(new_password)
+      store.property["mailbox:" + email] = {"email" => email, "password" => hashed}
+      store.persist()
+      puts("mailbox rekey: password hash rotated for " + email + " (PBKDF2, 600k)")
       return nil
     end
     if sub == "list"
-      graph_path = "tmp/ninaps_fixture.ngb"
       if args_list.length >= 3
         graph_path = args_list[2]
+      end
+      if args_list.length >= 4
+        property_path = args_list[3]
       end
       g = Graph.open(graph_path)
       mailboxes = g.find("Mailbox")
@@ -190,8 +541,61 @@ class NinapsCli
       smtp_listener = tcp_listen(smtp_port)
       puts("ninaps SMTP listening on port " + to_s(smtp_port))
     end
+    # Supervision (N4) — fork-per-fetcher + backoff + deadline + hot-restart.
+    # Parallel arrays (pid / email / started_at) stay in sync by construction.
+    children = []
+    child_email = []
+    child_started = []
+    backoff_fail = {}    # email -> int (failing consecutive count)
+    backoff_last = {}    # email -> clock_ms() of the last failure
+    backoff_logged = {}  # email -> int (last fails count logged)
     last_sync = clock_ms()
+    deadline_ms = 30000
+    if env("NINAPS_DEADLINE_MS").length > 0
+      deadline_ms = env("NINAPS_DEADLINE_MS").to_i
+    end
+    backoff_base_ms = 500
+    if env("NINAPS_BACKOFF_BASE_MS").length > 0
+      backoff_base_ms = env("NINAPS_BACKOFF_BASE_MS").to_i
+    end
+    backoff_cap_ms = 60000
     while true
+      if shutdown
+        puts("shutting down (signal received)")
+        # graceful shutdown: SIGTERM any live fetcher child, then exit
+        i = 0
+        while i < children.length
+          code = actor_fork_check(children[i])
+          if code == -1
+            actor_fork_kill(children[i])
+          end
+          i = i + 1
+        end
+        exit(0)
+      end
+      if hot_restart
+        # puma-style hot restart: SIGTERM live fetcher children, reap them
+        # synchronously (child resets handlers -> SIG_DFL -> dies on SIGTERM),
+        # reset backoff (fresh operator context), re-fork on next tick.
+        puts("hot restart (SIGHUP) — SIGTERM les fetchers vivants")
+        i = 0
+        while i < children.length
+          pid = children[i]
+          email = child_email[i]
+          code = actor_fork_check(pid)
+          if code == -1
+            actor_fork_kill(pid)
+            actor_fork_wait(pid)
+            puts("  fetcher restarted (pid " + to_s(pid) + ", " + email + ")")
+          end
+          backoff_fail[email] = 0
+          backoff_last[email] = 0
+          i = i + 1
+        end
+        children = []
+        child_email = []
+        child_started = []
+      end
       pret = tcp_poll(listener, 1)
       if pret == true
         conn = tcp_accept(listener)
@@ -206,6 +610,64 @@ class NinapsCli
           actor_send(h2, [conn2, graph_path, property_path])
         end
       end
+      # supervise live forked fetchers: reap dead ones (waitpid WNOHANG),
+      # kill hung ones (deadline), keep the rest; a dead fetcher never
+      # crashes the serve loop.
+      new_children = []
+      new_child_email = []
+      new_child_started = []
+      i = 0
+      while i < children.length
+        pid = children[i]
+        email = child_email[i]
+        started = child_started[i]
+        code = actor_fork_check(pid)
+        if code == -1
+          # live — deadline exceeded? -> SIGTERM (child resets handlers,
+          # so SIGTERM really kills the hung sync); reap synchronously
+          if clock_ms() - started > deadline_ms
+            puts("fetcher hung (>" + to_s(deadline_ms) + "ms) for " + email + " - SIGTERM")
+            actor_fork_kill(pid)
+            actor_fork_wait(pid)
+            f = backoff_fail[email]
+            if f == nil
+              f = 0
+            end
+            backoff_fail[email] = f + 1
+            backoff_last[email] = clock_ms()
+          else
+            new_children.push(pid)
+            new_child_email.push(email)
+            new_child_started.push(started)
+          end
+        else
+          if code == 0
+            puts("fetcher exited (code 0) — ok, backoff reset")
+            backoff_fail[email] = 0
+            backoff_last[email] = 0
+          elsif code == 128
+            puts("fetcher killed by signal (code 128) — see last log line")
+            f = backoff_fail[email]
+            if f == nil
+              f = 0
+            end
+            backoff_fail[email] = f + 1
+            backoff_last[email] = clock_ms()
+          else
+            puts("fetcher exited (code " + to_s(code) + ") — dropped, next tick respawns")
+            f = backoff_fail[email]
+            if f == nil
+              f = 0
+            end
+            backoff_fail[email] = f + 1
+            backoff_last[email] = clock_ms()
+          end
+        end
+        i = i + 1
+      end
+      children = new_children
+      child_email = new_child_email
+      child_started = new_child_started
       if clock_ms() - last_sync >= sync_interval
         last_sync = clock_ms()
         g = Graph.open(graph_path)
@@ -214,8 +676,48 @@ class NinapsCli
         while i < mailboxes.length
           node = g.node(mailboxes[i])
           email = node["email"]
-          h = actor_spawn("Fetcher", "handle")
-          actor_send(h, [email, graph_path, property_path, host, upstream_port])
+          # backoff: skip spawn while still inside the failure window
+          f = backoff_fail[email]
+          if f == nil || f == 0
+            f = 0
+          end
+          last_failure = backoff_last[email]
+          if last_failure == nil
+            last_failure = 0
+          end
+          in_backoff = false
+          if f > 0
+            delay = f * backoff_base_ms
+            if delay > backoff_cap_ms
+              delay = backoff_cap_ms
+            end
+            if clock_ms() - last_failure < delay
+              in_backoff = true
+            end
+          end
+          if in_backoff == true
+           if backoff_logged[email] == nil || backoff_logged[email] != f
+              puts("fetcher backoff (fails=" + to_s(f) + ") for " + email + " — skipped this tick")
+              backoff_logged[email] = f
+           end
+          else
+            h = actor_fork()
+            if h == 0
+              # child: run one sync pass synchronously, then exit (0 = ok,
+              # 1 = sync failure — see the sync record).
+              job = Fetcher.new()
+              job.run(email, graph_path, property_path, host, upstream_port)
+              props = Property.new(property_path)
+              rec = props["sync:" + email]
+              if rec == nil || rec["error"] != nil
+                actor_fork_exit(1)
+              end
+              actor_fork_exit(0)
+            end
+            children.push(h)
+            child_email.push(email)
+            child_started.push(clock_ms())
+          end
           i = i + 1
         end
       end
@@ -241,12 +743,18 @@ elsif sub == "sync"
   cli.cmd_sync(args_list)
 elsif sub == "health"
   cli.cmd_health(args_list)
+elsif sub == "backup"
+  cli.cmd_backup(args_list)
 else
-  puts("usage: ninaps.nina <serve|mailbox|doctor|health> ...")
-  puts("  serve <port> <graph> <property>")
-  puts("  mailbox add <email> <password> <graph> <property>")
+  puts("usage: ninaps.nina <serve|mailbox|sync|doctor|health|backup> ...")
+  puts("  serve <port> <graph> <property> [host] [upstream_port] [sync_interval_ms] [smtp_port]")
+  puts("  mailbox add <email> <password> <graph> <property> [upstream-password] [writeback]")
+  puts("  mailbox remove <email> <graph> <property> [force]")
+  puts("  mailbox provision <graph> <property> [email]")
+  puts("  mailbox rekey <email> <new-password> <graph> <property>")
   puts("  mailbox list <graph> <property>")
-  puts("  doctor <graph> <property>")
-  puts("  health <graph> <property>")
+  puts("  doctor <graph> <property> [email]")
+  puts("  health <graph> <property> [email]")
+  puts("  backup <graph> <property> <dest_dir>")
   puts("  sync <email> <graph> <property> <host> <port>  (one pass)")
 end

@@ -29,6 +29,7 @@ fi
 
 # 2. build the server (concatenated, single scope — no require in NINA-78)
 cat examples/ninaps/store.nina \
+    examples/ninaps/mime_parse.nina \
     examples/ninaps/imap_parser.nina \
     examples/ninaps/imap_respond.nina \
     examples/ninaps/imap_client.nina \
