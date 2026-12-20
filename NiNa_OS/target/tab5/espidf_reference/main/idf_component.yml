@@ -1,0 +1,7 @@
+dependencies:
+  # Selected from the official M5Stack factory-firmware page. This satisfies
+  # the BSP's declared >=5.4 minimum; installation/build validation remains open.
+  idf: "5.4.2"
+  # Reviewed registry version. The no-LVGL BSP variant/configuration must be
+  # selected and verified before a hardware build; see README.md.
+  espressif/m5stack_tab5: "1.3.4"
