@@ -409,6 +409,38 @@ end
 # (vs CRuby PStore 5.6 s; in-process NINA would OOM on the monotone arena)
 ```
 
+## Graphics (GFX): hosted headless + opt-in macOS
+
+`lib/gfx.nina` provides pure-NINA surfaces, geometry, ASCII glyphs, bounded
+event queues, pacing, and a session wrapper. The native adapter exposes exactly
+seven `NINA_GFX_*` platform operations through checked builtins; pixels use the
+fixed-length arena value `Bytes`, and sessions are opaque generation/owner
+checked values.
+
+```ruby
+require "lib/gfx.nina"
+screen = GFX.new(8, 8)
+screen.open
+screen.clear
+screen.text(0, 0, "A", 255, 255, 255, 255)
+screen.present(0, 0, 8, 8)
+event = screen.poll()
+screen.close()
+```
+
+The default backend is deterministic and headless: RGB565/RGBA8888, fake
+monotonic time, scripted events, and no double buffering or visible window.
+The opt-in macOS backend (`NINA78_GFX_MACOS=1`, `BUILD=build-macos`) adds an
+AppKit/Core Graphics window, native events, and monotonic time; its automated
+native gates pass, while manual visual/physical-input acceptance remains open.
+Contract-bearing bytecode/native requests use the checked AST fallback;
+contracts-off bytecode retains body checks. See
+[`docs/graphics.md`](docs/graphics.md) for encodings, ownership, native build
+commands, and the Tab5/target non-claims. Run `sh tests/run_graphics.sh` for
+the hosted gate and `sh tests/run_graphics_macos.sh` for the native gate.
+For step-by-step headless, interactive macOS, bounded automation, controls,
+and troubleshooting, see [Trying Pong](docs/pong.md).
+
 ## Compiler & bytecode
 
 `NINA-78 compile app.rb -o app` embeds the interpreter in a standalone C

@@ -803,6 +803,36 @@ static bool translate_method(LT *t, const SpMethodInfo *mi, uint32_t start_pc,
     return true;
 }
 
+static bool llvm_graphics_bytecode(const SpBytecode *bc,
+                                   const SpProgram *prog)
+{
+    size_t pc;
+
+    if (bc == NULL || prog == NULL) {
+        return false;
+    }
+    for (pc = 0; pc + 2 < bc->code_len; pc++) {
+        const char *name = NULL;
+        size_t len = 0;
+        uint32_t sym;
+
+        if (bc->code[pc] != OP_SEND && bc->code[pc] != OP_SEND_BLOCK) {
+            continue;
+        }
+        sym = bc->code[pc + 1];
+        if (!sp_intern_name(&prog->names, sym, &name, &len) || name == NULL) {
+            continue;
+        }
+        if ((len == 5 && memcmp(name, "Bytes", 5) == 0) ||
+            (len >= 4 && memcmp(name, "gfx_", 4) == 0) ||
+            (len == 3 && memcmp(name, "ord", 3) == 0) ||
+            (len == 12 && memcmp(name, "char_by_code", 12) == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool sp_llvmaot_emit(SpArena *arena, const SpBytecode *bc,
                      const SpProgram *prog, bool hot_only, char **out_ll,
                      size_t *out_len, SpAotMethod **out_entries,
@@ -810,6 +840,7 @@ bool sp_llvmaot_emit(SpArena *arena, const SpBytecode *bc,
 {
     LT t;
     size_t k;
+    bool suppress_graphics = llvm_graphics_bytecode(bc, prog);
 
     memset(&t, 0, sizeof(t));
     t.arena = arena;
@@ -833,7 +864,7 @@ bool sp_llvmaot_emit(SpArena *arena, const SpBytecode *bc,
     }
     declare_rt(&t);
 
-    for (k = 0; k < prog->method_count; k++) {
+    for (k = 0; k < prog->method_count && !suppress_graphics; k++) {
         const SpMethodInfo *mi = &prog->methods[k];
         /* method_pc[k] = pc de OP_DEF_METHOD ; le corps commence après
          * l'opcode + ses 5 opérandes u32 et finit à son OP_RETURN. */

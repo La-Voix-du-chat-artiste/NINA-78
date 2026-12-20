@@ -8,6 +8,7 @@
 #include "aot.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -224,6 +225,19 @@ SpValue sp_aot_puts(SpArena *a, SpValue v)
 
 static const SpAotMethod *g_aot = NULL;
 static size_t g_aot_n = 0;
+static _Atomic bool g_graphics_values_present = false;
+
+void sp_aot_note_graphics_value(void)
+{
+    atomic_store_explicit(&g_graphics_values_present, true,
+                          memory_order_release);
+}
+
+bool sp_aot_graphics_values_present(void)
+{
+    return atomic_load_explicit(&g_graphics_values_present,
+                                memory_order_acquire);
+}
 
 void sp_aot_register(const SpAotMethod *table, size_t count)
 {
@@ -242,6 +256,57 @@ SpAotFn sp_aot_find(const char *cls, const char *method)
         }
     }
     return NULL;
+}
+
+#define SP_AOT_FALLBACK_DEPTH ((size_t)32)
+
+static bool value_requires_fallback(SpValue v, size_t depth)
+{
+    size_t i;
+
+    if (v.tag == SP_VAL_BYTES || v.tag == SP_VAL_GFX_SESSION) {
+        return true;
+    }
+    if (v.tag == SP_VAL_ARRAY) {
+        if (depth >= SP_AOT_FALLBACK_DEPTH || v.as.array == NULL ||
+            (v.as.array->len > 0 && v.as.array->items == NULL)) {
+            return true;
+        }
+        for (i = 0; i < v.as.array->len; i++) {
+            if (value_requires_fallback(v.as.array->items[i], depth + 1)) {
+                return true;
+            }
+        }
+    } else if (v.tag == SP_VAL_HASH) {
+        SpHashNode *node;
+
+        if (depth >= SP_AOT_FALLBACK_DEPTH || v.as.hash == NULL) {
+            return true;
+        }
+        for (node = v.as.hash->head; node != NULL; node = node->order_next) {
+            if (value_requires_fallback(node->value, depth + 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool sp_aot_call_requires_fallback(SpValue self, const SpValue *args,
+                                   size_t argc)
+{
+    size_t i;
+
+    if (sp_aot_graphics_values_present() ||
+        value_requires_fallback(self, 0) || (args == NULL && argc > 0)) {
+        return true;
+    }
+    for (i = 0; i < argc; i++) {
+        if (value_requires_fallback(args[i], 0)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ==================== 3. Émetteur C ================================= */

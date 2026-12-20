@@ -1316,3 +1316,32 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   (build par défaut sans LLVM inchangé).
 - LIM-070 : sous-ensemble = constantes/locaux/arith/sauts/index Array/
   SEND builtins ; acteurs, blocs, hash/property, NEW -> fallback méthode.
+
+## GFX-05 / PONG-04 — Backend macOS natif et Pong interactif
+
+- `src/gfx_macos.m` : backend AppKit/Core Graphics unique derrière les sept
+  opérations `NINA_GFX_*`, activé par `NINA78_GFX_MACOS=1` avec
+  `BUILD=build-macos`. Le build par défaut reste headless. Session native
+  unique, appels main-thread, file d’événements bornée, resize/Retina,
+  horloge monotone et nettoyage ordonné.
+- Présentation : le contexte non prémultiplié alpha-last était refusé par le
+  runtime macOS (`CGBitmapContextCreate` -> NULL, ouverture `OOM`). Le backend
+  utilise maintenant `kCGImageAlphaPremultipliedLast` avec conversion explicite
+  des samples RGBA droits vers prémultipliés ; le buffer pixel est réutilisé.
+- `examples/pong_native.nina` : mode interactif et mode `--bounded N`.
+  Correction CP-75 dans `src/main.c` : les arguments après le script, y compris
+  ceux commençant par `--`, sont transmis à `args()` au lieu d’être analysés
+  comme options NINA. Régression ajoutée dans `tests/run_golden.sh`.
+- `tests/native_gfx_macos.c` : harnais privé de cycle de vie, événements,
+  resize, overflow, horloge/sleep et fermeture. Commandes vérifiées :
+  `./build-macos/native_gfx_macos`,
+  `./build-macos/NINA-78 examples/gfx_native.nina`,
+  `./build-macos/NINA-78 examples/pong_native.nina --bounded 16`,
+  `sh tests/run_graphics_macos.sh` et `sh tests/run_pong_macos.sh`.
+- Résultats : harnais `OK`, smoke GFX huit `true`, Pong borné
+  `10 / false / 1 / true / true`, les deux gates macOS automatisés `OK`.
+  `make test`, les gates GFX/Pong hosted et les gates hosted du build natif
+  restent verts.
+- Limite explicite : les checks automatisés ne remplacent pas l’observation
+  manuelle du rendu, des touches physiques, du resize et de la fermeture.
+  Aucun claim Tab5, bare-metal ou target bytecode n’est ajouté.

@@ -28,25 +28,40 @@ LLVM_CFLAGS  :=
 LLVM_LDFLAGS :=
 endif
 
+
+# Optional native macOS backend. The default build remains headless and does
+# not compile or link AppKit. Use a separate BUILD directory for native runs.
+ifeq ($(NINA78_GFX_MACOS),1)
+GFX_MACOS_SRC     := src/gfx_macos.m
+GFX_MACOS_CFLAGS  := -DSP_HAVE_GFX_MACOS=1
+GFX_MACOS_LDFLAGS := -framework AppKit -framework Foundation -framework CoreGraphics
+else
+GFX_MACOS_SRC     :=
+GFX_MACOS_CFLAGS  :=
+GFX_MACOS_LDFLAGS :=
+endif
+LINK_LIBS := $(LLVM_LDFLAGS) $(GFX_MACOS_LDFLAGS)
+
 LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
              src/ast.c src/parser.c src/resolve.c src/value.c src/object.c \
              src/env.c src/builtins.c src/contract.c src/eval.c \
              src/mailbox.c src/actor.c src/scheduler.c src/embed.c \
              src/codegen.c src/bcvm.c src/bcfile.c src/decimal.c src/hash.c \
              src/graph.c src/masgpack.c src/property.c src/vector.c \
+             src/bytes.c src/gfx.c \
              src/aot.c \
              src/native_arm64.c \
              $(LLVM_SRC) \
              src/crypto/sha256.c src/crypto/pbkdf2.c \
              src/crypto/aes256gcm.c src/crypto/rand.c
 MAIN_SRC  := src/main.c
-LIB_OBJ   := $(LIB_SRC:src/%.c=$(BUILD)/%.o)
+LIB_OBJ   := $(LIB_SRC:src/%.c=$(BUILD)/%.o) $(GFX_MACOS_SRC:src/%.m=$(BUILD)/%.o)
 MAIN_OBJ  := $(BUILD)/main.o
 
-ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP $(LLVM_CFLAGS)
+ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP $(LLVM_CFLAGS) $(GFX_MACOS_CFLAGS)
 DEPS       := $(wildcard $(BUILD)/*.d)
 
-.PHONY: all test test-asan check-alloc fuzz test-compilers print-lib-src clean
+.PHONY: all test test-asan test-macos check-alloc fuzz test-compilers print-lib-src clean
 
 all: $(BIN) $(LIB)
 
@@ -56,7 +71,7 @@ UTESTS    := $(BUILD)/vm_test $(BUILD)/checked_test $(BUILD)/arena_test \
              $(BUILD)/eval_test $(BUILD)/class_test $(BUILD)/builtins_test \
              $(BUILD)/contract_test $(BUILD)/mailbox_test \
              $(BUILD)/actor_test $(BUILD)/value_copy_test \
-             $(BUILD)/scheduler_test
+             $(BUILD)/scheduler_test $(BUILD)/bytes_test $(BUILD)/gfx_test
 SAFETY    := $(BUILD)/safety_checked_boundaries $(BUILD)/safety_oom \
              $(BUILD)/safety_bounds $(BUILD)/safety_fuzz_lexer \
              $(BUILD)/safety_fuzz_parser $(BUILD)/safety_flow \
@@ -71,6 +86,10 @@ $(BUILD)/%.o: src/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c $< -o $@
 
+$(BUILD)/%.o: src/%.m | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out $(CSTD),$(ALL_CFLAGS)) -std=gnu17 -x objective-c -c $< -o $@
+
 $(LIB): $(LIB_OBJ)
 	ar rcs $@ $^
 
@@ -78,43 +97,51 @@ $(MAIN_OBJ): src/main.c | $(BUILD)
 	$(CC) $(ALL_CFLAGS) -c $< -o $@
 
 $(BIN): $(MAIN_OBJ) $(LIB)
-	$(CC) $(ALL_CFLAGS) $(MAIN_OBJ) $(LIB) $(LLVM_LDFLAGS) -o $@
+	$(CC) $(ALL_CFLAGS) $(MAIN_OBJ) $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/%_test: tests/unit/%_test.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
+
+ifeq ($(NINA78_GFX_MACOS),1)
+$(BUILD)/native_gfx_macos: tests/native_gfx_macos.c $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) $< $(LIB) $(LINK_LIBS) -o $@
+
+test-macos: $(BIN) $(BUILD)/native_gfx_macos
+	./$(BUILD)/native_gfx_macos
+endif
 
 $(BUILD)/safety_checked_boundaries: tests/safety/checked_boundaries.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/safety_oom: tests/safety/oom_test.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/safety_bounds: tests/safety/bounds_test.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/safety_fuzz_lexer: tests/fuzz/fuzz_lexer.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/safety_flow: tests/safety/flow_test.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/safety_step_limit: tests/safety/step_limit_test.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/safety_index: tests/safety/index_test.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/safety_fuzz_parser: tests/fuzz/fuzz_parser.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/safety_oom_inject: tests/safety/oom_inject_test.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/safety_fuzz_eval: tests/fuzz/fuzz_eval.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 $(BUILD)/safety_actor: tests/safety/actor_safety_test.c tests/test.h $(LIB) | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) -o $@
+	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@
 
 test: $(BIN) $(LIB) $(UTESTS) $(SAFETY) check-alloc
 	sh tests/run_unit.sh

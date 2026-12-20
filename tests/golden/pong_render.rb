@@ -1,0 +1,26 @@
+require "lib/gfx.nina"
+require "lib/pong.nina"
+
+screen = GFX.new(32, 32)
+game = PongGame.new(32, 32)
+input = PongInput.new
+renderer = PongRenderer.new(screen)
+puts(screen.open)
+puts(renderer.render(game))
+puts(renderer.present(game))
+puts(screen.get_pixel(15, 15)[0])
+puts(screen.get_pixel(6, 20)[0])
+puts(screen.get_pixel(0, 0)[0])
+puts(input.poll(screen) == nil)
+puts(screen.enqueue([4, 32, true]))
+e = input.poll(screen)
+puts(e[0])
+puts(e[1])
+puts(e[2])
+puts(game.handle_event(e))
+puts(renderer.render(game))
+puts(renderer.present(game))
+puts(game.step)
+puts(renderer.render(game))
+puts(renderer.present(game))
+puts(screen.close)

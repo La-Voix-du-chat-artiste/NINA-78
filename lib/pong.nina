@@ -1,0 +1,514 @@
+# Scalar Pong model. Load lib/gfx.nina before this file for GFX-facing classes. Native sessions and device calls stay outside this class.
+class PongGame
+  invariant dimensions_valid: @width >= 32 && @height >= 32
+  invariant geometry_valid: @ball_w > 0 && @ball_h > 0 && @paddle_w > 0 && @paddle_h > 0
+  invariant ball_inside: @ball_x >= 0 && @ball_y >= 0 && @ball_x + @ball_w <= @width && @ball_y + @ball_h <= @height
+  invariant paddles_inside: @left_y >= 0 && @right_y >= 0 && @left_y + @paddle_h <= @height && @right_y + @paddle_h <= @height
+  invariant paddle_x_valid: @left_x >= 0 && @right_x >= 0 && @left_x + @paddle_w <= @width && @right_x + @paddle_w <= @width
+  invariant scores_bounded: @left_score >= 0 && @left_score <= 5 && @right_score >= 0 && @right_score <= 5
+  invariant state_valid: @state >= 0 && @state <= 3
+  invariant speed_bounded: @ball_vx >= -2 && @ball_vx <= 2 && @ball_vy >= -2 && @ball_vy <= 2 && @ball_vx != 0
+  invariant frame_count_nonnegative: @frame_count >= 0
+  invariant input_state_valid: (@up_pressed == true || @up_pressed == false) && (@down_pressed == true || @down_pressed == false) && (@quit_requested == true || @quit_requested == false)
+
+  def initialize(width, height)
+    require dimensions_valid: width >= 32 && height >= 32
+    ensure initial_state_ready: @state == 0 && @left_score == 0 && @right_score == 0 && @frame_count == 0
+    ensure initial_ball_centered: @ball_x == (@width - @ball_w) / 2 && @ball_y == (@height - @ball_h) / 2
+    ensure initial_paddles_inside: @left_y >= 0 && @right_y >= 0 && @left_y + @paddle_h <= @height && @right_y + @paddle_h <= @height
+    @width = width
+    @height = height
+    @ball_w = 4
+    @ball_h = 4
+    @paddle_w = 4
+    @paddle_h = 24
+    @left_x = 4
+    @right_x = width - 8
+    @left_y = (height - @paddle_h) / 2
+    @right_y = @left_y
+    @ball_x = (width - @ball_w) / 2
+    @ball_y = (height - @ball_h) / 2
+    @ball_vx = 2
+    @ball_vy = 1
+    @left_score = 0
+    @right_score = 0
+    @state = 0
+    @up_pressed = false
+    @down_pressed = false
+    @quit_requested = false
+    @frame_count = 0
+  end
+
+  def width
+    @width
+  end
+
+  def height
+    @height
+  end
+
+  def left_x
+    @left_x
+  end
+
+  def right_x
+    @right_x
+  end
+
+  def left_y
+    @left_y
+  end
+
+  def right_y
+    @right_y
+  end
+
+  def ball_x
+    @ball_x
+  end
+
+  def ball_y
+    @ball_y
+  end
+
+  def ball_w
+    @ball_w
+  end
+
+  def ball_h
+    @ball_h
+  end
+
+  def ball_vx
+    @ball_vx
+  end
+
+  def ball_vy
+    @ball_vy
+  end
+
+  def paddle_w
+    @paddle_w
+  end
+
+  def paddle_h
+    @paddle_h
+  end
+
+  def left_score
+    @left_score
+  end
+
+  def right_score
+    @right_score
+  end
+
+  def state
+    @state
+  end
+
+  def frame_count
+    @frame_count
+  end
+
+  def quit_requested
+    @quit_requested
+  end
+
+  def up_pressed
+    @up_pressed
+  end
+
+  def down_pressed
+    @down_pressed
+  end
+
+  def reset_ball(direction)
+    require direction_valid: direction == -1 || direction == 1
+    ensure ball_centered: @ball_x == (@width - @ball_w) / 2 && @ball_y == (@height - @ball_h) / 2
+    ensure serve_velocity_deterministic: @ball_vx == 2 * direction && @ball_vy == 1
+    ensure reset_reported: result == true
+    if value_type(direction) != "integer" || (direction != -1 && direction != 1)
+      return false
+    end
+    @ball_x = (@width - @ball_w) / 2
+    @ball_y = (@height - @ball_h) / 2
+    @ball_vx = 2 * direction
+    @ball_vy = 1
+    true
+  end
+
+  def reset_match
+    require state_over: @state == 3
+    ensure match_reset: @state == 0 && @left_score == 0 && @right_score == 0 && @frame_count == 0
+    ensure match_ball_centered: @ball_x == (@width - @ball_w) / 2 && @ball_y == (@height - @ball_h) / 2
+    ensure match_reset_reported: result == true
+    if @state != 3
+      return false
+    end
+    @left_score = 0
+    @right_score = 0
+    @frame_count = 0
+    @state = 0
+    @up_pressed = false
+    @down_pressed = false
+    @quit_requested = false
+    reset_ball(1)
+  end
+
+  def move_human(delta)
+    require state_running: @state == 1
+    require delta_bounded: delta >= -3 && delta <= 3
+    ensure left_paddle_inside: @left_y >= 0 && @left_y + @paddle_h <= @height
+    ensure cpu_paddle_unchanged: @right_y == old(@right_y)
+    ensure move_reported: result == true
+    if @state != 1 || value_type(delta) != "integer" || delta < -3 || delta > 3
+      return false
+    end
+    next_y = @left_y + delta
+    if next_y < 0
+      next_y = 0
+    end
+    if next_y > @height - @paddle_h
+      next_y = @height - @paddle_h
+    end
+    @left_y = next_y
+    true
+  end
+
+  def move_cpu
+    require state_running: @state == 1
+    ensure right_paddle_inside: @right_y >= 0 && @right_y + @paddle_h <= @height
+    ensure cpu_step_bounded: @right_y >= old(@right_y) - 2 && @right_y <= old(@right_y) + 2
+    ensure cpu_reported: result == true
+    if @state != 1
+      return false
+    end
+    target = @right_y
+    if @ball_vx > 0
+      ball_center = @ball_y + @ball_h / 2
+      paddle_center = @right_y + @paddle_h / 2
+      if ball_center < paddle_center
+        target = @right_y - 2
+      elsif ball_center > paddle_center
+        target = @right_y + 2
+      end
+    else
+      center = (@height - @paddle_h) / 2
+      if @right_y < center
+        target = @right_y + 2
+      elsif @right_y > center
+        target = @right_y - 2
+      end
+    end
+    if target < 0
+      target = 0
+    end
+    if target > @height - @paddle_h
+      target = @height - @paddle_h
+    end
+    @right_y = target
+    true
+  end
+
+  def handle_key(key, pressed)
+    require key_byte: key >= 0 && key <= 255
+    require pressed_boolean: pressed == true || pressed == false
+    ensure state_valid_after_input: @state >= 0 && @state <= 3
+    ensure input_state_valid_after_input: (@up_pressed == true || @up_pressed == false) && (@down_pressed == true || @down_pressed == false) && (@quit_requested == true || @quit_requested == false)
+    if value_type(key) != "integer" || value_type(pressed) != "boolean" || key < 0 || key > 255
+      return false
+    end
+    if key == 113
+      if pressed
+        @quit_requested = true
+      end
+      return true
+    end
+    if key == 119
+      @up_pressed = pressed
+      return true
+    end
+    if key == 115
+      @down_pressed = pressed
+      return true
+    end
+    if key == 112
+      if !pressed
+        return true
+      end
+      if @state == 1
+        @state = 2
+        return true
+      end
+      if @state == 2
+        @state = 1
+        return true
+      end
+      return false
+    end
+    if key == 32
+      if !pressed
+        return true
+      end
+      if @state == 0
+        @state = 1
+        reset_ball(1)
+        return true
+      end
+      if @state == 3
+        reset_match()
+        return true
+      end
+      if @state == 2
+        @state = 1
+        return true
+      end
+      return false
+    end
+    false
+  end
+
+  def handle_event(event)
+    require event_present: event != nil
+    ensure state_valid_after_event: @state >= 0 && @state <= 3
+    if value_type(event) != "array"
+      return false
+    end
+    n = event.length
+    if n == 1
+      kind = event[0]
+      if value_type(kind) == "integer" && (kind == 1 || kind == 2)
+        @quit_requested = true
+        return true
+      end
+      return false
+    end
+    if n != 3
+      return false
+    end
+    kind = event[0]
+    if value_type(kind) != "integer" || kind != 4
+      return false
+    end
+    handle_key(event[1], event[2])
+  end
+
+  # Return a deterministic vertical velocity for a paddle hit. The horizontal
+  # direction is reversed by step; vertical speed stays within -2..2.
+  # Explicit returns keep the result intact in the bytecode backend, whose
+  # trailing if/elsif statement form does not preserve a method value.
+  def bounce_velocity(next_y, paddle_y)
+    hit = next_y + @ball_h / 2 - (paddle_y + @paddle_h / 2)
+    if hit < -6
+      return -2
+    end
+    if hit > 6
+      return 2
+    end
+    @ball_vy
+  end
+
+  def step
+    require state_running: @state == 1
+    ensure ball_inside_after_step: @ball_x >= 0 && @ball_y >= 0 && @ball_x + @ball_w <= @width && @ball_y + @ball_h <= @height
+    ensure paddles_inside_after_step: @left_y >= 0 && @right_y >= 0 && @left_y + @paddle_h <= @height && @right_y + @paddle_h <= @height
+    ensure scores_nonnegative_after_step: @left_score >= 0 && @left_score <= 5 && @right_score >= 0 && @right_score <= 5
+    ensure state_valid_after_step: @state >= 0 && @state <= 3
+    ensure frame_advanced: @frame_count == old(@frame_count) + 1
+    ensure step_reported: result == true
+    if @state != 1
+      return false
+    end
+    delta = 0
+    if @up_pressed && !@down_pressed
+      delta = -3
+    end
+    if @down_pressed && !@up_pressed
+      delta = 3
+    end
+    if delta != 0
+      if !move_human(delta)
+        return false
+      end
+    end
+    if !move_cpu()
+      return false
+    end
+    next_x = @ball_x + @ball_vx
+    next_y = @ball_y + @ball_vy
+    if next_y < 0
+      next_y = -next_y
+      @ball_vy = -@ball_vy
+    elsif next_y + @ball_h > @height
+      next_y = @height - @ball_h - (next_y + @ball_h - @height)
+      @ball_vy = -@ball_vy
+    end
+    if next_y < 0 || next_y + @ball_h > @height
+      return false
+    end
+    if @ball_vx < 0 && next_x + @ball_w >= @left_x && next_x <= @left_x + @paddle_w && next_y + @ball_h >= @left_y && next_y <= @left_y + @paddle_h
+      next_x = @left_x + @paddle_w
+      @ball_vx = -@ball_vx
+      @ball_vy = bounce_velocity(next_y, @left_y)
+      if @ball_vy == 0
+        @ball_vy = 1
+      end
+    elsif @ball_vx > 0 && next_x + @ball_w >= @right_x && next_x <= @right_x + @paddle_w && next_y + @ball_h >= @right_y && next_y <= @right_y + @paddle_h
+      next_x = @right_x - @ball_w
+      @ball_vx = -@ball_vx
+      @ball_vy = bounce_velocity(next_y, @right_y)
+      if @ball_vy == 0
+        @ball_vy = 1
+      end
+    end
+    if next_x < 0
+      @right_score += 1
+      if @right_score >= 5
+        @state = 3
+      end
+      if !reset_ball(-1)
+        return false
+      end
+      @frame_count += 1
+      return true
+    end
+    if next_x + @ball_w > @width
+      @left_score += 1
+      if @left_score >= 5
+        @state = 3
+      end
+      if !reset_ball(1)
+        return false
+      end
+      @frame_count += 1
+      return true
+    end
+    @ball_x = next_x
+    @ball_y = next_y
+    @frame_count += 1
+    true
+  end
+
+  def render(surface)
+    require surface_present: surface != nil
+    ensure geometry_unchanged: @width == old(@width) && @height == old(@height) && @ball_w == old(@ball_w) && @ball_h == old(@ball_h)
+    ensure render_reported: result == true
+    if surface == nil || surface.width != @width || surface.height != @height
+      return false
+    end
+    bpp = surface.bytes_per_pixel
+    if (bpp != 2 && bpp != 4) || surface.stride < @width * bpp || surface.capacity < surface.stride * @height || surface.bytes.length < surface.capacity
+      return false
+    end
+    if @ball_x < 0 || @ball_y < 0 || @ball_x + @ball_w > @width || @ball_y + @ball_h > @height || @left_y < 0 || @right_y < 0 || @left_y + @paddle_h > @height || @right_y + @paddle_h > @height || @left_x < 0 || @right_x < 0 || @left_x + @paddle_w > @width || @right_x + @paddle_w > @width
+      return false
+    end
+    if !surface.clear
+      return false
+    end
+    if !surface.fill_rect(@left_x, @left_y, @paddle_w, @paddle_h, 255, 255, 255, 255)
+      return false
+    end
+    if !surface.fill_rect(@right_x, @right_y, @paddle_w, @paddle_h, 255, 255, 255, 255)
+      return false
+    end
+    if !surface.fill_rect(@ball_x, @ball_y, @ball_w, @ball_h, 255, 255, 255, 255)
+      return false
+    end
+    true
+  end
+end
+
+# Stateless event validator/translator. GFX owns the bounded event queue.
+class PongInput
+  def initialize
+    @event_validator = GFXEventQueue.new(1)
+  end
+
+  def validate_event(event)
+    require event_present: event != nil
+    if !@event_validator.valid_event(event)
+      return false
+    end
+    if event[0] == 4 && event[1] > 255
+      return false
+    end
+    event
+  end
+
+  def poll(screen)
+    require screen_present: screen != nil
+    if screen == nil
+      return false
+    end
+    event = screen.poll()
+    while event != nil
+      if !validate_event(event)
+        return false
+      end
+      kind = event[0]
+      if kind == 4 || kind == 1 || kind == 2
+        return event
+      end
+      # Valid text/resize/pointer events are harmless for Pong. Consume them
+      # and look for the next gameplay event without allocating another queue.
+      event = screen.poll()
+    end
+    nil
+  end
+end
+
+# GFX-facing renderer. Score strings and glyph cache are initialized once.
+class PongRenderer
+  def initialize(screen)
+    require screen_present: screen != nil
+    @screen = screen
+    @font = GFXFont.new(5, 7, 32)
+    @score_text = ["0", "1", "2", "3", "4", "5"]
+    code = 48
+    while code <= 57
+      @font.glyph(code)
+      code += 1
+    end
+  end
+
+  def render(game)
+    require game_present: game != nil
+    ensure render_reported: result == true
+    if game == nil || @screen == nil
+      return false
+    end
+    left = game.left_score
+    right = game.right_score
+    if left < 0 || left > 5 || right < 0 || right > 5
+      return false
+    end
+    if !game.render(@screen.surface)
+      return false
+    end
+    if !@font.draw(@screen.surface, 4, 4, @score_text[left], 255, 255, 255, 255)
+      return false
+    end
+    if !@font.draw(@screen.surface, game.width - 10, 4, @score_text[right], 255, 255, 255, 255)
+      return false
+    end
+    true
+  end
+
+  def present(game)
+    require game_present: game != nil
+    ensure present_reported: result == true
+    if game == nil || @screen == nil
+      return false
+    end
+    if !@screen.fit(game.width, game.height)
+      return false
+    end
+    dst_x = @screen.geometry.dst_x
+    dst_y = @screen.geometry.dst_y
+    dst_w = @screen.geometry.dst_width
+    dst_h = @screen.geometry.dst_height
+    @screen.present(dst_x, dst_y, dst_w, dst_h)
+  end
+end

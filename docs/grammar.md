@@ -546,3 +546,30 @@ acteur propriétaire par fichier ; non copiable entre arènes.
 
 Exemples : `tests/golden/core_property.rb`, `tests/property_transaction.rb`,
 `tests/errors/property_corrupt.rb`.
+
+## 14. Hosted `Bytes` and GFX (graphics milestone)
+
+`Bytes.new(length)` crée un buffer mutable à longueur fixe, alloué dans
+l'arène. `bytes.length`/`bytes.size` retournent sa longueur ; `bytes[i]` et
+`bytes[i] = value` sont vérifiés (index et octet `0..255`). Les valeurs `Bytes`
+et les sessions GFX sont comparées par identité et ne sont pas sérialisables
+MasgPack.
+
+La bibliothèque `lib/gfx.nina` se charge avec `require "lib/gfx.nina"` et
+fournit `GFXSurface`, `GFXGeometry`, `GFXEventQueue`, `GFXPacer`, `GFXFont` et
+`GFX`. Le cycle de session est `screen = GFX.new(w, h)`, puis les méthodes
+d'instance `open`, `present`, `poll`, `now`, `sleep` et `close`.
+
+Les sept bindings `gfx_open`, `gfx_present`, `gfx_poll`, `gfx_now_ns`,
+`gfx_sleep_ns`, `gfx_close` et `gfx_error` sont des adaptations des sept
+opérations C `NINA_GFX_*`, pas une FFI générale. Les formes exactes des
+tableaux, formats RGB565/RGBA8888, drapeaux et événements sont documentés dans
+`docs/graphics.md`.
+
+`value_type(value)` retourne un nom de type stable (`array`, `string`,
+`integer`, `boolean`, `bytes`, `gfx_session`, etc.) pour la validation pure
+NINA des événements. `ord(string)` retourne le code entier d'une chaîne
+d'exactement un octet ; il est utilisé par le rendu de glyphes, car
+`String#[]` en AST/bytecode retourne une chaîne d'un octet. Les limites du
+backend headless et les non-claims macOS/Tab5/cible sont dans
+`docs/graphics.md` et `docs/limitations.md`.

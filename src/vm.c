@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "checked.h"
+#include "gfx_internal.h"
 
 #include "eval.h"
 
@@ -57,6 +58,7 @@ void sp_vm_destroy(SpVm *vm)
     if (vm == NULL || vm->destroyed) {
         return;
     }
+    GFX_cleanup_arena(&vm->arena);
     sp_arena_destroy(&vm->arena); /* rend le source et tout le reste */
     memset(vm, 0, sizeof(*vm));
     vm->destroyed = true;

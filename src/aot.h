@@ -56,4 +56,15 @@ SpValue sp_aot_str(SpArena *a, const char *bytes, size_t len);
 SpValue sp_aot_array_lit(SpArena *a, const SpValue *items, size_t n);
 SpValue sp_aot_puts(SpArena *a, SpValue v);
 
+/* True when a call must use the checked interpreter instead of an AOT
+ * helper: graphics values (including bounded nested containers) or any
+ * other value whose tag is not safe for the partial AOT helpers. */
+bool sp_aot_call_requires_fallback(SpValue self, const SpValue *args,
+                                   size_t argc);
+
+/* Conservative graphics guard: once either new reference value exists,
+ * generated object calls must use the checked interpreter. */
+void sp_aot_note_graphics_value(void);
+bool sp_aot_graphics_values_present(void);
+
 #endif /* SP_AOT_H */

@@ -46,6 +46,10 @@ typedef struct SpArena {
     size_t used_total;   /* somme des 'used' de tous les blocs */
     size_t alloc_count;
     bool initialized;
+    /* A live opaque native session is owned by the global GFX pool, not by
+     * this arena's chunks. Pin such arenas against mark-sweep collection;
+     * destruction still releases the session through GFX_cleanup_arena. */
+    bool native_session_pinned;
 } SpArena;
 
 /* Hook de test (CP-03) : armé via sp_arena_test_arm(n), la n-ième

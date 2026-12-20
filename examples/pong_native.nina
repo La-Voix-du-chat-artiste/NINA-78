@@ -1,0 +1,121 @@
+# Native macOS Pong entrypoint. The portable model and renderer are shared
+# with examples/pong.nina; only this file selects a non-headless session.
+#
+# Interactive:  ./build-macos/NINA-78 examples/pong_native.nina
+# Bounded test: ./build-macos/NINA-78 examples/pong_native.nina --bounded 16
+#
+# The bounded mode injects a small deterministic key script. It is an
+# application-level test aid, not a replacement for physical-key observation.
+
+require "lib/gfx.nina"
+require "lib/pong.nina"
+
+arguments = args()
+bounded = false
+frame_limit = 0
+arg_index = 0
+while arg_index < arguments.length
+  if arguments[arg_index] == "--bounded"
+    bounded = true
+    arg_index += 1
+    if arg_index < arguments.length
+      frame_limit = arguments[arg_index].to_i
+    end
+  end
+  arg_index += 1
+end
+if bounded && frame_limit <= 0
+  frame_limit = 1
+end
+
+screen = GFX.new(160, 120)
+game = PongGame.new(160, 120)
+input = PongInput.new
+renderer = PongRenderer.new(screen)
+pacer = GFXPacer.new(16666667)
+frames = 0
+input_error = false
+
+if !screen.open_native
+  puts("native open failed")
+  puts(screen.error)
+  exit(1)
+end
+if !pacer.reset(screen.now)
+  puts("native clock reset failed")
+  screen.close
+  exit(1)
+end
+
+if bounded
+  if !screen.enqueue([4, 32, true]) || !screen.enqueue([4, 32, false])
+    input_error = true
+  end
+end
+
+while !game.quit_requested && !input_error && (!bounded || frames < frame_limit)
+  # A deterministic script covers start, movement, pause/resume, and quit.
+  # Each event is queued once and is consumed through the ordinary GFX queue.
+  if bounded && frames == 2
+    if !screen.enqueue([4, 119, true])
+      input_error = true
+    end
+  end
+  if bounded && frames == 4
+    if !screen.enqueue([4, 119, false])
+      input_error = true
+    end
+  end
+  if bounded && frames == 6
+    if !screen.enqueue([4, 112, true])
+      input_error = true
+    end
+  end
+  if bounded && frames == 8
+    if !screen.enqueue([4, 112, true])
+      input_error = true
+    end
+  end
+  if bounded && frames == 10
+    if !screen.enqueue([4, 113, true])
+      input_error = true
+    end
+  end
+
+  event = input.poll(screen)
+  if event == false
+    input_error = true
+  elsif event != nil
+    if !game.handle_event(event)
+      input_error = true
+    end
+  end
+
+  if !input_error && !game.quit_requested
+    if game.state == 1
+      if !game.step
+        input_error = true
+      end
+    end
+    if !renderer.render(game)
+      input_error = true
+    end
+    if !renderer.present(game)
+      input_error = true
+    end
+    frames += 1
+    pacer.advance(screen.now)
+    remaining = pacer.remaining(screen.now)
+    if remaining > 0
+      if !screen.sleep(remaining)
+        input_error = true
+      end
+    end
+  end
+end
+
+puts(frames)
+puts(input_error)
+puts(game.state)
+puts(game.quit_requested)
+puts(screen.close)

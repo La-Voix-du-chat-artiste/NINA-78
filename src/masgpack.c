@@ -230,8 +230,18 @@ static SpMpStatus enc_value(Enc *e, SpValue v, size_t depth)
         }
         return e->err;
     }
+    case SP_VAL_BYTES:
+    case SP_VAL_GFX_SESSION:
+    case SP_VAL_GRAPH:
+    case SP_VAL_PROPERTY:
+    case SP_VAL_OBJECT:
+    case SP_VAL_CLASS:
+    case SP_VAL_BLOCK:
+        /* Frozen policy: no native pointer or graphics buffer is put on
+         * the wire without a versioned format. */
+        return SP_MP_UNSUPPORTED;
     default:
-        return SP_MP_UNSUPPORTED; /* graph/objet/classe/bloc */
+        return SP_MP_UNSUPPORTED;
     }
 }
 

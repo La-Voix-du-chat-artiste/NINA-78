@@ -41,6 +41,43 @@ int sp_run_source_mode(const char *source, const char *name,
                                 false);
 }
 
+static bool program_has_contracts(const SpProgram *prog)
+{
+    size_t i;
+
+    if (prog == NULL) {
+        return false;
+    }
+    if (prog->invariant_count > 0) {
+        return true;
+    }
+    for (i = 0; i < prog->method_count; i++) {
+        const SpMethodInfo *mi = &prog->methods[i];
+        const SpAst *mast = mi->ast;
+        const SpAstNode *mn;
+        SpNodeId c;
+
+        if (mast == NULL) {
+            return true; /* conservative: never weaken an unknown contract */
+        }
+        mn = sp_ast_get((SpAst *)mast, mi->node);
+        if (mn == NULL) {
+            return true;
+        }
+        for (c = mn->first_child; c != SP_NODE_INVALID;
+             c = sp_ast_get((SpAst *)mast, c)->next_sibling) {
+            const SpAstNode *cn = sp_ast_get((SpAst *)mast, c);
+
+            if (cn != NULL && cn->kind == SP_NODE_CONTRACT &&
+                (cn->op == (uint32_t)SP_TOK_KW_REQUIRE ||
+                 cn->op == (uint32_t)SP_TOK_KW_ENSURE)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 int sp_run_source_native(const char *source, const char *name,
                          const SpVmOptions *opts, bool dump_ast,
                          bool bytecode, bool native_arm64)
@@ -102,7 +139,12 @@ int sp_run_source_native(const char *source, const char *name,
         sp_vm_destroy(&vm);
         return sp_exit_code(SP_ERR_NONE);
     }
-    if (bytecode) {
+    /* Bytecode historically omitted method/class contracts. Never silently
+     * execute that weaker semantics: use the checked AST evaluator when a
+     * contract-bearing program is requested with contracts enabled. */
+    if (bytecode &&
+        !(opts->contracts != SP_CONTRACTS_OFF &&
+          program_has_contracts(&prog_table))) {
         /* CP-38/39 : codegen + VM bytecode (hors acteurs, LIM-047) */
         SpBytecode bc;
         SpEvalLimits lim;

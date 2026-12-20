@@ -1,0 +1,861 @@
+# lib/gfx.nina — portable NINA-78 graphics core.
+#
+# The seven native operations are reached only by the GFX session wrapper.
+# Surface, geometry, glyph, queue and pacing algorithms stay in NINA so the
+# same algorithms can be reviewed and reused by a freestanding target.
+#
+# Pixel formats (G0):
+#   format 2 / RGBA8888: bytes are R,G,B,A in memory order.
+#   format 1 / RGB565:   little-endian 5/6/5 pixel, channels truncated to
+#                        5,6,5 bits; alpha reads as 255.
+# The font is an original compact 5x7 ASCII table (codes 32..126). Each
+# glyph has seven row masks; a row mask is stored as character 48 + mask.
+
+class GFXSurface
+  invariant dimensions_positive: @width > 0 && @height > 0
+  invariant bytes_per_pixel_valid: @bytes_per_pixel == 2 || @bytes_per_pixel == 4
+  invariant stride_valid: @stride >= @width * @bytes_per_pixel
+  invariant capacity_valid: @capacity >= @stride * @height
+
+  def initialize(width, height, stride, bytes_per_pixel, capacity)
+    require dimensions_valid: width > 0 && height > 0
+    require bytes_per_pixel_valid: bytes_per_pixel == 2 || bytes_per_pixel == 4
+    require stride_valid: stride >= width * bytes_per_pixel
+    require capacity_valid: capacity >= stride * height
+    @width = width
+    @height = height
+    @stride = stride
+    @bytes_per_pixel = bytes_per_pixel
+    @capacity = capacity
+    @bytes = Bytes.new(capacity)
+    # Bytes.new is fixed-length by contract. Invalidate the object if a
+    # native implementation ever violates that body-only postcondition.
+    if @bytes.length != capacity
+      @width = 0
+    end
+  end
+
+  def width
+    @width
+  end
+
+  def height
+    @height
+  end
+
+  def stride
+    @stride
+  end
+
+  def capacity
+    @capacity
+  end
+
+  def bytes_per_pixel
+    @bytes_per_pixel
+  end
+
+  def bytes
+    @bytes
+  end
+
+  def offset(x, y)
+    y * @stride + x * @bytes_per_pixel
+  end
+
+  def set_pixel(x, y, r, g, b, a)
+    require coordinates_inside: x >= 0 && y >= 0 && x < @width && y < @height
+    require color_bytes: r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a >= 0 && a <= 255
+    ensure geometry_unchanged: @width == old(@width) && @height == old(@height) && @stride == old(@stride) && @capacity == old(@capacity)
+    ensure write_reported: result == true
+    # Body checks are repeated deliberately: --contracts=off must not
+    # disable memory safety or turn an invalid write into a partial write.
+    if x < 0 || y < 0 || x >= @width || y >= @height || r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255 || a < 0 || a > 255
+      return false
+    end
+    pos = offset(x, y)
+    if pos < 0 || pos + @bytes_per_pixel > @capacity
+      return false
+    end
+    if @bytes_per_pixel == 4
+      @bytes[pos] = r
+      @bytes[pos + 1] = g
+      @bytes[pos + 2] = b
+      @bytes[pos + 3] = a
+    else
+      # Truncating conversion is deterministic and documented. RGB565 is
+      # stored low byte first: RRRRRGGG GGGBBBBB.
+      red5 = r / 8
+      green6 = g / 4
+      blue5 = b / 8
+      pixel = red5 * 2048 + green6 * 32 + blue5
+      @bytes[pos] = pixel % 256
+      @bytes[pos + 1] = pixel / 256
+    end
+    true
+  end
+
+  def get_pixel(x, y)
+    require coordinates_inside: x >= 0 && y >= 0 && x < @width && y < @height
+    if x < 0 || y < 0 || x >= @width || y >= @height
+      return nil
+    end
+    pos = offset(x, y)
+    if pos < 0 || pos + @bytes_per_pixel > @capacity
+      return nil
+    end
+    if @bytes_per_pixel == 4
+      return [@bytes[pos], @bytes[pos + 1], @bytes[pos + 2], @bytes[pos + 3]]
+    end
+    pixel = @bytes[pos] + @bytes[pos + 1] * 256
+    red = (pixel / 2048) * 8
+    green = ((pixel / 32) % 64) * 4
+    blue = (pixel % 32) * 8
+    [red, green, blue, 255]
+  end
+
+  def fill_rect(x, y, w, h, r, g, b, a)
+    require rectangle_nonnegative: x >= 0 && y >= 0 && w >= 0 && h >= 0
+    require rectangle_inside: x + w <= @width && y + h <= @height
+    require color_bytes: r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a >= 0 && a <= 255
+    ensure geometry_unchanged: @width == old(@width) && @height == old(@height) && @stride == old(@stride) && @capacity == old(@capacity)
+    ensure write_reported: result == true
+    # Subtraction-based checks avoid overflow when contracts are disabled.
+    if x < 0 || y < 0 || w < 0 || h < 0 || r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255 || a < 0 || a > 255 || w > @width || h > @height || x > @width - w || y > @height - h
+      return false
+    end
+    # Validate once and write directly. Calling set_pixel for every pixel
+    # allocates a method frame per pixel in the monotone hosted arena.
+    pixel = 0
+    low_byte = 0
+    high_byte = 0
+    if @bytes_per_pixel == 2
+      red5 = r / 8
+      green6 = g / 4
+      blue5 = b / 8
+      pixel = red5 * 2048 + green6 * 32 + blue5
+      low_byte = pixel % 256
+      high_byte = pixel / 256
+    end
+    buffer_length = @bytes.length
+    row = 0
+    while row < h
+      col = 0
+      while col < w
+        pos = (y + row) * @stride + (x + col) * @bytes_per_pixel
+        if pos < 0 || pos + @bytes_per_pixel > @capacity || pos + @bytes_per_pixel > buffer_length
+          return false
+        end
+        if @bytes_per_pixel == 4
+          @bytes[pos] = r
+          @bytes[pos + 1] = g
+          @bytes[pos + 2] = b
+          @bytes[pos + 3] = a
+        else
+          @bytes[pos] = low_byte
+          @bytes[pos + 1] = high_byte
+        end
+        col += 1
+      end
+      row += 1
+    end
+    true
+  end
+
+  def clear
+    ensure geometry_unchanged: @width == old(@width) && @height == old(@height) && @stride == old(@stride) && @capacity == old(@capacity)
+    ensure clear_reported: result == true
+    fill_rect(0, 0, @width, @height, 0, 0, 0, 255)
+  end
+
+  # Copy rows upward, zeroing the vacated bottom rows and all padding.
+  # This is used by the font renderer when a text line reaches the bottom.
+  def scroll_up(amount)
+    if amount < 0 || amount > @height
+      return false
+    end
+    destination = 0
+    while destination < @height - amount
+      source = destination + amount
+      col = 0
+      active = @width * @bytes_per_pixel
+      while col < active
+        @bytes[destination * @stride + col] = @bytes[source * @stride + col]
+        col += 1
+      end
+      while col < @stride
+        @bytes[destination * @stride + col] = 0
+        col += 1
+      end
+      destination += 1
+    end
+    while destination < @height
+      col = 0
+      while col < @stride
+        @bytes[destination * @stride + col] = 0
+        col += 1
+      end
+      destination += 1
+    end
+    true
+  end
+
+  # Blit a same-format rectangle using raw bytes. Distinct surfaces need no
+  # temporary allocation. If both surfaces share a Bytes buffer, copy the
+  # complete source rectangle to a checked temporary first; this makes
+  # overlapping self-blits deterministic instead of depending on row order.
+  def blit(source, sx, sy, w, h, dx, dy)
+    if value_type(source) != "object" || source == nil || w < 0 || h < 0 || sx < 0 || sy < 0 || dx < 0 || dy < 0 || w > source.width || h > source.height || sx > source.width - w || sy > source.height - h || w > @width || h > @height || dx > @width - w || dy > @height - h || source.bytes_per_pixel != @bytes_per_pixel
+      return false
+    end
+    if value_type(source.bytes) != "bytes" || value_type(@bytes) != "bytes" || source.width <= 0 || source.height <= 0 || @width <= 0 || @height <= 0 || source.stride < source.width * source.bytes_per_pixel || @stride < @width * @bytes_per_pixel || source.capacity < source.stride * source.height || @capacity < @stride * @height || source.bytes.length < source.capacity || @bytes.length < @capacity
+      return false
+    end
+    temporary = nil
+    if source.bytes == @bytes && w > 0 && h > 0
+      temporary = Bytes.new(w * @bytes_per_pixel * h)
+      if temporary.length != w * @bytes_per_pixel * h
+        return false
+      end
+      row = 0
+      while row < h
+        col = 0
+        while col < w
+          source_pos = (sy + row) * source.stride + (sx + col) * source.bytes_per_pixel
+          temp_pos = (row * w + col) * @bytes_per_pixel
+          byte = 0
+          while byte < @bytes_per_pixel
+            temporary[temp_pos + byte] = source.bytes[source_pos + byte]
+            byte += 1
+          end
+          col += 1
+        end
+        row += 1
+      end
+    end
+    row = 0
+    while row < h
+      col = 0
+      while col < w
+        source_pos = (sy + row) * source.stride + (sx + col) * source.bytes_per_pixel
+        temp_pos = (row * w + col) * @bytes_per_pixel
+        destination_pos = (dy + row) * @stride + (dx + col) * @bytes_per_pixel
+        byte = 0
+        while byte < @bytes_per_pixel
+          if temporary == nil
+            @bytes[destination_pos + byte] = source.bytes[source_pos + byte]
+          else
+            @bytes[destination_pos + byte] = temporary[temp_pos + byte]
+          end
+          byte += 1
+        end
+        col += 1
+      end
+      row += 1
+    end
+    true
+  end
+end
+
+class GFXGeometry
+  def initialize
+    @dst_x = 0
+    @dst_y = 0
+    @dst_width = 0
+    @dst_height = 0
+  end
+
+  def fit(source_width, source_height, output_width, output_height)
+    require source_dimensions_positive: source_width > 0 && source_height > 0
+    require output_dimensions_positive: output_width > 0 && output_height > 0
+    ensure destination_nonempty: @dst_width > 0 && @dst_height > 0
+    ensure destination_inside: @dst_x >= 0 && @dst_y >= 0 && @dst_x + @dst_width <= output_width && @dst_y + @dst_height <= output_height
+    ensure fit_reported: result == true
+    if source_width <= 0 || source_height <= 0 || output_width <= 0 || output_height <= 0
+      return false
+    end
+    # Cross products use NINA's checked integer arithmetic. Overflow is an
+    # explicit error, never a wrapped aspect-ratio decision.
+    left = output_width * source_height
+    right = output_height * source_width
+    if left < right
+      @dst_width = output_width
+      @dst_height = left / source_width
+    else
+      @dst_height = output_height
+      @dst_width = right / source_height
+    end
+    if @dst_width == 0
+      @dst_width = 1
+    end
+    if @dst_height == 0
+      @dst_height = 1
+    end
+    if @dst_width > output_width
+      @dst_width = output_width
+    end
+    if @dst_height > output_height
+      @dst_height = output_height
+    end
+    @dst_x = (output_width - @dst_width) / 2
+    @dst_y = (output_height - @dst_height) / 2
+    true
+  end
+
+  def dst_x
+    @dst_x
+  end
+
+  def dst_y
+    @dst_y
+  end
+
+  def dst_width
+    @dst_width
+  end
+
+  def dst_height
+    @dst_height
+  end
+end
+
+class GFXEventQueue
+  invariant capacity_positive: @capacity > 0
+  invariant count_bounded: @count >= 0 && @count <= @capacity
+
+  def initialize(capacity)
+    require capacity_positive: capacity > 0
+    @capacity = capacity
+    @count = 0
+    @head = 0
+    @tail = 0
+    @items = []
+    i = 0
+    while i < capacity
+      @items.push(nil)
+      i += 1
+    end
+  end
+
+  def capacity
+    @capacity
+  end
+
+  def count
+    @count
+  end
+
+  def empty
+    @count == 0
+  end
+
+  # Native event arrays have a type tag at index zero. Payload checks are
+  # body-only because NINA contract clauses cannot inspect array elements.
+  # value_type is a runtime introspection helper; it is not another GFX
+  # platform operation. Every malformed value returns false instead of
+  # accidentally calling length/comparison on an unrelated type.
+  def valid_event(event)
+    if value_type(event) != "array"
+      return false
+    end
+    n = event.length
+    if n < 1
+      return false
+    end
+    kind = event[0]
+    if value_type(kind) != "integer" || kind < 1 || kind > 7
+      return false
+    end
+    if kind == 1 || kind == 2
+      return n == 1
+    end
+    if kind == 3
+      if n != 3 || value_type(event[1]) != "integer" || value_type(event[2]) != "integer"
+        return false
+      end
+      return event[1] > 0 && event[2] > 0
+    end
+    if kind == 4
+      if n != 3 || value_type(event[1]) != "integer" || event[1] < 0 || value_type(event[2]) != "boolean"
+        return false
+      end
+      return event[2] == true || event[2] == false
+    end
+    if kind == 5
+      if n != 2 || value_type(event[1]) != "string"
+        return false
+      end
+      text = event[1]
+      return text.length <= 64
+    end
+    if kind == 6
+      if n != 4 || value_type(event[1]) != "integer" || value_type(event[2]) != "integer" || value_type(event[3]) != "integer" || event[3] < 0
+        return false
+      end
+      return true
+    end
+    if n != 5 || value_type(event[1]) != "integer" || value_type(event[2]) != "integer" || value_type(event[3]) != "integer" || event[3] < 0 || value_type(event[4]) != "boolean"
+      return false
+    end
+    return event[4] == true || event[4] == false
+  end
+
+  def push(event)
+    require room_available: @count < @capacity
+    require event_present: event != nil
+    ensure count_incremented: @count == old(@count) + 1
+    ensure push_reported: result == true
+    if !valid_event(event) || @count < 0 || @count >= @capacity || @capacity <= 0 || @tail < 0 || @tail >= @capacity
+      return false
+    end
+    @items[@tail] = event
+    @tail = (@tail + 1) % @capacity
+    @count += 1
+    true
+  end
+
+  def poll
+    ensure empty_or_one_removed: (old(@count) == 0 && @count == 0 && result == nil) || (old(@count) > 0 && @count == old(@count) - 1 && result != nil)
+    if @capacity <= 0 || @count < 0 || @count > @capacity || @head < 0 || @head >= @capacity
+      return nil
+    end
+    if @count == 0
+      return nil
+    end
+    event = @items[@head]
+    @items[@head] = nil
+    @head = (@head + 1) % @capacity
+    @count -= 1
+    event
+  end
+end
+
+class GFXPacer
+  def initialize(interval)
+    require interval_nonnegative: interval >= 0
+    @interval = interval
+    @deadline = 0
+    @last_now = 0
+  end
+
+  def reset(now)
+    require now_nonnegative: now >= 0
+    ensure deadline_valid: @deadline >= now
+    ensure reset_reported: result == true
+    if now < 0 || @interval < 0
+      return false
+    end
+    @last_now = now
+    @deadline = now + @interval
+    true
+  end
+
+  # Advance to the next frame. A late frame skips missed intervals and
+  # starts from now; an early call leaves the existing deadline intact.
+  def advance(now)
+    require now_nonnegative: now >= 0
+    ensure deadline_valid: @deadline >= @last_now
+    if now < 0 || @interval < 0 || @deadline < @last_now
+      return @deadline
+    end
+    if now >= @deadline
+      @last_now = now
+      @deadline = now + @interval
+    end
+    @deadline
+  end
+
+  def remaining(now)
+    require now_nonnegative: now >= 0
+    ensure remaining_nonnegative: result >= 0
+    if now < 0 || @deadline < @last_now
+      return 0
+    end
+    if now >= @deadline
+      return 0
+    end
+    @deadline - now
+  end
+
+  def deadline
+    @deadline
+  end
+
+  def last_now
+    @last_now
+  end
+
+  def interval
+    @interval
+  end
+end
+
+class GFXFont
+  invariant cell_dimensions_positive: @cell_width > 0 && @cell_height > 0
+  invariant glyph_cache_bounded: @glyph_count >= 0 && @glyph_count <= @capacity
+
+  def initialize(cell_width, cell_height, capacity)
+    require cell_dimensions_positive: cell_width > 0 && cell_height > 0
+    require capacity_nonnegative: capacity >= 0
+    @cell_width = cell_width
+    @cell_height = cell_height
+    @capacity = capacity
+    @glyph_count = 0
+    @cache_codes = []
+    @cache_rows = []
+    # 95 glyphs * 7 rows. Printable characters 48..79 encode masks 0..31.
+    @font_data = "00000004444404:::0000::O:O::4?D>5N4HI248C3<BD8EB=<4800002488842842224804E>E40044O4400000<48000O00000000<<01248@0>ACEIA>4<4444>>A1248OO2421A>26:BO22O@N11A>68@NAA>O124888>AA>AA>>AA?12<0<<0<<00<<0<48248@84200O0O008421248>A12404>A1=EE>>AAAOAANAANAAN>A@@@A>LBAAABLO@@N@@OO@@N@@@>A@GAA?AAAOAAA>44444>72222B<ABDHDBA@@@@@@OAKEEAAAAAIECAA>AAAAA>NAAN@@@>AAAEB=NAANDBA?@@>11NO444444AAAAAA>AAAAA:4AAAEEE:AA:4:AAAAA:444O1248@O>88888>0@84210>22222>4:A0000000000O842000000>1?A?@@FIAAN00>@@A>11=CAA?00>AO@>698L8880?AA?1>@@FIAAA40<444>20622B<@@BDHDB<44444>00JEEAA00FIAAA00>AAA>00NAN@@00=C?1100FI@@@00>@>1N88L889600AAAC=00AAA:400AAEE:00A:4:A00AA?1>00O248O244844244444448442448008E200"
+    if @font_data.length != 665
+      @cell_width = 0
+    end
+  end
+
+  def cell_width
+    @cell_width
+  end
+
+  def cell_height
+    @cell_height
+  end
+
+  def glyph_count
+    @glyph_count
+  end
+
+  def glyph_rows(code)
+    offset = (code - 32) * 7
+    rows = []
+    row = 0
+    while row < 7
+      rows.push(ord(@font_data[offset + row]) - 48)
+      row += 1
+    end
+    rows
+  end
+
+  def glyph(code)
+    if code < 32 || code > 126
+      return nil
+    end
+    i = 0
+    while i < @glyph_count
+      if @cache_codes[i] == code
+        return @cache_rows[i]
+      end
+      i += 1
+    end
+    rows = glyph_rows(code)
+    if @glyph_count < @capacity
+      @cache_codes.push(code)
+      @cache_rows.push(rows)
+      @glyph_count += 1
+    end
+    rows
+  end
+
+  def supports(text)
+    i = 0
+    while i < text.length
+      code = ord(text[i])
+      if code != 10 && code != 13 && glyph(code) == nil
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+
+  # Draw ASCII text with wrapping and bottom scrolling. Unsupported text,
+  # a font that cannot fit, or an invalid surface returns false before any
+  # pixel is changed (the complete text is validated first).
+  def draw(surface, x, y, text, r, g, b, a)
+    require origin_nonnegative: x >= 0 && y >= 0
+    require color_bytes: r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a >= 0 && a <= 255
+    if surface == nil || x < 0 || y < 0 || @cell_width <= 0 || @cell_height <= 0 || r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255 || a < 0 || a > 255 || @cell_width > surface.width || @cell_height > surface.height || x + @cell_width > surface.width
+      return false
+    end
+    supported = supports(text)
+    if !supported
+      return false
+    end
+    start_x = x
+    cursor_x = x
+    cursor_y = y
+    i = 0
+    while i < text.length
+      code = ord(text[i])
+      if code == 10 || code == 13
+        cursor_x = start_x
+        cursor_y += @cell_height
+        if cursor_y + @cell_height > surface.height
+          if !surface.scroll_up(@cell_height)
+            return false
+          end
+          cursor_y = surface.height - @cell_height
+        end
+      else
+        if cursor_x + @cell_width > surface.width
+          cursor_x = start_x
+          cursor_y += @cell_height
+          if cursor_y + @cell_height > surface.height
+            if !surface.scroll_up(@cell_height)
+              return false
+            end
+            cursor_y = surface.height - @cell_height
+          end
+        end
+        if cursor_y + @cell_height > surface.height
+          if !surface.scroll_up(@cell_height)
+            return false
+          end
+          cursor_y = surface.height - @cell_height
+        end
+        rows = glyph(code)
+        if rows == nil
+          return false
+        end
+        row = 0
+        while row < 7
+          mask = rows[row]
+          bit = 16
+          col = 0
+          while col < 5
+            if (mask / bit) % 2 == 1
+              sx = cursor_x + col * @cell_width / 5
+              sy = cursor_y + row * @cell_height / 7
+              if !surface.set_pixel(sx, sy, r, g, b, a)
+                return false
+              end
+            end
+            bit = bit / 2
+            col += 1
+          end
+          row += 1
+        end
+        cursor_x += @cell_width
+      end
+      i += 1
+    end
+    true
+  end
+end
+
+class GFX
+  invariant session_state_consistent: (@open && @session != nil) || (!@open && @session == nil)
+  invariant dimensions_valid_when_open: !@open || (@width > 0 && @height > 0 && @output_width > 0 && @output_height > 0)
+  invariant queue_capacity_valid: @queue_capacity == 32
+  invariant queue_count_valid: @queued_count >= 0 && @queued_count <= @queue_capacity
+
+  def initialize(width, height)
+    require dimensions_valid: width > 0 && height > 0
+    @width = width
+    @height = height
+    @output_width = 0
+    @output_height = 0
+    @open = false
+    @session = nil
+    @last_now = 0
+    @surface = GFXSurface.new(width, height, width * 4, 4, width * 4 * height)
+    @geometry = GFXGeometry.new
+    @font = GFXFont.new(5, 7, 32)
+    @queue_capacity = 32
+    @queued_count = 0
+    @events = GFXEventQueue.new(@queue_capacity)
+  end
+
+  def surface
+    @surface
+  end
+
+  def font
+    @font
+  end
+
+  def geometry
+    @geometry
+  end
+
+  def open
+    require not_open: !@open
+    ensure open_state: @open && @session != nil && result == true
+    ensure output_dimensions_valid: @output_width > 0 && @output_height > 0
+    ensure queue_reset: @queued_count == 0
+    if @open
+      return false
+    end
+    # Queued input belongs to the previous session. Drain it before reopening
+    # so a stale key cannot leak into a new game.
+    if @queued_count < 0 || @queued_count > @queue_capacity || @events.count != @queued_count
+      return false
+    end
+    while @queued_count > 0
+      stale = @events.poll
+      if stale == nil
+        return false
+      end
+      @queued_count -= 1
+    end
+    opened = gfx_open(@width, @height, 2, 3, "NiNa")
+    @session = opened[0]
+    info = opened[1]
+    @output_width = info[2]
+    @output_height = info[3]
+    @open = true
+    @last_now = 0
+    true
+  end
+
+  # Open a native (non-headless) session through the same seven C operations.
+  # This is a NINA wrapper method, not an additional platform operation.
+  def open_native
+    require not_open: !@open
+    ensure native_open_state: @open && @session != nil && result == true
+    ensure native_output_dimensions_valid: @output_width > 0 && @output_height > 0
+    ensure native_queue_reset: @queued_count == 0
+    if @open
+      return false
+    end
+    if @queued_count < 0 || @queued_count > @queue_capacity || @events.count != @queued_count
+      return false
+    end
+    while @queued_count > 0
+      stale = @events.poll
+      if stale == nil
+        return false
+      end
+      @queued_count -= 1
+    end
+    opened = gfx_open(@width, @height, 2, 1, "NiNa")
+    @session = opened[0]
+    info = opened[1]
+    @output_width = info[2]
+    @output_height = info[3]
+    @open = true
+    @last_now = 0
+    true
+  end
+
+  def present(x, y, w, h)
+    require session_open: @open && @session != nil
+    require destination_inside: x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= @output_width && y + h <= @output_height
+    ensure session_remains_open: @open && @session != nil && result == true
+    if !@open || @session == nil || x < 0 || y < 0 || w <= 0 || h <= 0 || w > @output_width || h > @output_height || x > @output_width - w || y > @output_height - h
+      return false
+    end
+    gfx_present(@session, @surface.bytes, @surface.stride, x, y, w, h, 0, 0, 0, 255)
+  end
+
+  def clear
+    @surface.clear
+  end
+
+  def set_pixel(x, y, r, g, b, a)
+    @surface.set_pixel(x, y, r, g, b, a)
+  end
+
+  def get_pixel(x, y)
+    @surface.get_pixel(x, y)
+  end
+
+  def text(x, y, value, r, g, b, a)
+    @font.draw(@surface, x, y, value, r, g, b, a)
+  end
+
+  def fit(source_width, source_height)
+    @geometry.fit(source_width, source_height, @output_width, @output_height)
+  end
+
+  def poll
+    require session_open: @open && @session != nil
+    if !@open || @session == nil || @queued_count < 0 || @queued_count > @queue_capacity || @events.count != @queued_count
+      return nil
+    end
+    # Injected events have priority. Native events remain queued in the
+    # backend until this NINA queue is empty, preserving FIFO order.
+    event = nil
+    if @queued_count > 0
+      event = @events.poll
+      if event == nil
+        return nil
+      end
+      @queued_count -= 1
+    else
+      event = gfx_poll(@session)
+    end
+    # Both injected and native resize events update the wrapper's output
+    # geometry. The adapter has already validated the event payload.
+    if event != nil && event[0] == 3
+      @output_width = event[1]
+      @output_height = event[2]
+    end
+    event
+  end
+
+  def enqueue(event)
+    require room_available: @queued_count < @queue_capacity
+    require session_open: @open && @session != nil
+    require event_present: event != nil
+    ensure queue_count_incremented: @queued_count == old(@queued_count) + 1
+    ensure enqueue_reported: result == true
+    if !@open || @session == nil || @queued_count < 0 || @queued_count >= @queue_capacity || @events.count != @queued_count
+      return false
+    end
+    if !@events.push(event)
+      return false
+    end
+    @queued_count += 1
+    true
+  end
+
+  def now
+    require session_open: @open && @session != nil
+    ensure monotonic: result >= old(@last_now)
+    if !@open || @session == nil
+      return 0
+    end
+    timestamp = gfx_now_ns(@session)
+    @last_now = timestamp
+    timestamp
+  end
+
+  def sleep(duration)
+    require session_open: @open && @session != nil
+    require duration_nonnegative: duration >= 0
+    ensure time_advanced: @last_now >= old(@last_now) + duration
+    ensure sleep_reported: result == true
+    if !@open || @session == nil || duration < 0
+      return false
+    end
+    before = @last_now
+    # Compute the deadline before calling native code so overflow is an
+    # explicit NINA arithmetic error and cannot wrap the pacing contract.
+    deadline = before + duration
+    if !gfx_sleep_ns(@session, duration)
+      return false
+    end
+    after = gfx_now_ns(@session)
+    @last_now = after
+    if after < deadline
+      return false
+    end
+    true
+  end
+
+  def close
+    require session_open: @open && @session != nil
+    ensure closed_state: !@open && @session == nil && result == true
+    if !@open || @session == nil
+      return false
+    end
+    if !gfx_close(@session)
+      return false
+    end
+    @open = false
+    @session = nil
+    true
+  end
+
+  def error
+    gfx_error
+  end
+end

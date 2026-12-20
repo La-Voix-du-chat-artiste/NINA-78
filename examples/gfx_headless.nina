@@ -1,0 +1,16 @@
+# Deterministic hosted GFX-03 acceptance example (headless backend).
+require "lib/gfx.nina"
+
+screen = GFX.new(8, 8)
+puts(screen.open)
+puts(screen.clear)
+puts(screen.text(0, 0, "A", 255, 255, 255, 255))
+puts(screen.present(0, 0, 8, 8))
+event = screen.poll()
+puts(event[0])
+puts(event[1])
+puts(screen.now)
+puts(screen.sleep(5))
+puts(screen.now)
+puts(screen.close)
+puts(screen.error)

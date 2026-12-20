@@ -53,6 +53,7 @@ check "contracts off accepte"   0  "" ""              "$B --contracts=off tests/
 # CP-75 : les arguments après le script sont des args programme (args()),
 # plus une erreur d'usage — un second fichier est un arg, pas un 2e script.
 check "args après le script"    0  "" ""              "$B tests/golden/core_silent.rb extra-arg"
+check "args --option après script" 0 "" ""            "$B tests/golden/core_silent.rb --bounded 16"
 check "dump-ast account"       0  "class_def" ""  "$B --dump-ast examples/account.rb"
 check "erreur syntaxe parser"  4  "" "SP_ERR_SYNTAX"  "$B tests/errors/syntax_missing_end.rb"
 check "erreur litteral"        11 "" "SP_ERR_INTEGER_OVERFLOW" "$B tests/errors/int_literal_too_large.rb"

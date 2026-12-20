@@ -1,0 +1,11 @@
+require "lib/gfx.nina"
+
+screen = GFX.new(32, 32)
+puts(screen.open_native)
+puts(screen.clear)
+puts(screen.set_pixel(0, 0, 255, 0, 0, 255))
+puts(screen.present(0, 0, 32, 32))
+puts(screen.now > 0)
+puts(screen.sleep(1))
+puts(screen.close)
+puts(screen.error == nil)

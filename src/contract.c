@@ -119,7 +119,7 @@ static SpNodeId method_def_in_class(SpContractCtx *cx, int32_t ci,
 
         if (mi->name == cx->method_sym) {
             if (ast_out != NULL) {
-                *ast_out = (SpAst *)mi->ast;
+                *ast_out = mi->ast != NULL ? (SpAst *)mi->ast : cx->ast;
             }
             return mi->node;
         }
@@ -129,6 +129,7 @@ static SpNodeId method_def_in_class(SpContractCtx *cx, int32_t ci,
 
 typedef struct SpClauseSet {
     SpNodeId *clauses;   /* noeuds SP_NODE_CONTRACT, ancêtre -> enfant */
+    SpAst **asts;        /* AST propriétaire de chaque clause (require) */
     size_t count;
     size_t *group_ends;  /* borne exclusive de chaque groupe (classe) */
     size_t groups;
@@ -151,6 +152,7 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
     size_t total = 0;
     size_t w = 0;
     SpNodeId *clauses = NULL;
+    SpAst **asts = NULL;
     size_t *group_ends = NULL;
 
     /* passe 1 : compte la chaîne et les classes définissantes */
@@ -168,6 +170,7 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
     }
     if (def_cap == 0) {
         out->clauses = NULL;
+        out->asts = NULL;
         out->count = 0;
         out->group_ends = NULL;
         out->groups = 0;
@@ -214,9 +217,8 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
     /* passe 2 : compte les clauses */
     for (i = 0; i < def_count; i++) {
         SpAst *mast = (SpAst *)cx->ast; /* CP-74 : AST du fichier require */
-        const SpAstNode *mn =
-            sp_ast_get((SpAst *)mast,
-                       method_def_in_class(cx, defs[i], &mast));
+        SpNodeId method_node = method_def_in_class(cx, defs[i], &mast);
+        const SpAstNode *mn = sp_ast_get(mast, method_node);
         SpNodeId c;
         uint32_t want = post ? (uint32_t)SP_TOK_KW_ENSURE
                              : (uint32_t)SP_TOK_KW_REQUIRE;
@@ -243,7 +245,8 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
     if (total > 0) {
         clauses = sp_arena_alloc_array(cx->arena, total,
                                        sizeof(SpNodeId));
-        if (clauses == NULL) {
+        asts = sp_arena_alloc_array(cx->arena, total, sizeof(SpAst *));
+        if (clauses == NULL || asts == NULL) {
             fail_at(cx, SP_ERR_OUT_OF_MEMORY, 0, 0,
                     "budget d'arene epuise (contrats herites)");
             return false;
@@ -254,13 +257,17 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
      * n'écrit jamais (garde explicite, pas implicite). */
     for (i = 0; i < def_count && total > 0; i++) {
         SpAst *mast = (SpAst *)cx->ast; /* CP-74 */
-        const SpAstNode *mn =
-            sp_ast_get((SpAst *)mast,
-                       method_def_in_class(cx, defs[i], &mast));
+        SpNodeId method_node = method_def_in_class(cx, defs[i], &mast);
+        const SpAstNode *mn = sp_ast_get(mast, method_node);
         SpNodeId c;
         uint32_t want = post ? (uint32_t)SP_TOK_KW_ENSURE
                              : (uint32_t)SP_TOK_KW_REQUIRE;
 
+        if (mn == NULL) {
+            fail_at(cx, SP_ERR_INTERNAL, 0, 0,
+                    "definition de methode illisible (resolver)");
+            return false;
+        }
         for (c = mn->first_child; c != SP_NODE_INVALID; ) {
             const SpAstNode *cn = sp_ast_get(mast, c);
 
@@ -270,13 +277,16 @@ static bool collect_clauses(SpContractCtx *cx, bool post, SpClauseSet *out)
                 return false;
             }
             if (cn->kind == SP_NODE_CONTRACT && cn->op == want) {
-                clauses[w++] = c;
+                clauses[w] = c;
+                asts[w] = mast;
+                w++;
             }
             c = cn->next_sibling;
         }
         group_ends[i] = w;
     }
     out->clauses = clauses;
+    out->asts = asts;
     out->count = total;
     out->group_ends = group_ends;
     out->groups = def_count;
@@ -626,28 +636,39 @@ static bool contract_expr(SpContractCtx *cx, const SpAstNode *n,
 
 /* La clause évalue-t-elle à vrai (vérité Ruby) ? false : échec OU
  * erreur (le diagnostic distingue). */
-static bool clause_holds(SpContractCtx *cx, SpNodeId clause_id,
-                         bool *holds)
+static bool clause_holds(SpContractCtx *cx, SpAst *ast,
+                         SpNodeId clause_id, bool *holds)
 {
-    const SpAstNode *clause = sp_ast_get(cx->ast, clause_id);
+    SpAst *saved = cx->ast;
+    const SpAstNode *clause;
     SpNodeId expr;
     SpValue v;
+    bool ok = false;
 
+    if (ast == NULL) {
+        ast = saved;
+    }
+    cx->ast = ast;
+    clause = sp_ast_get(cx->ast, clause_id);
     if (clause == NULL || clause->kind != SP_NODE_CONTRACT) {
         fail_at(cx, SP_ERR_INTERNAL, 0, 0, "clause illisible (interne)");
-        return false;
+        goto done;
     }
     expr = sp_ast_child(cx->ast, clause, 0);
     if (expr == SP_NODE_INVALID) {
         fail_node(cx, SP_ERR_INTERNAL, clause,
                   "clause de contrat sans expression");
-        return false;
+        goto done;
     }
     if (!contract_expr(cx, sp_ast_get(cx->ast, expr), 1, &v)) {
-        return false; /* erreur : propage avec son propre code */
+        goto done; /* erreur : propage avec son propre code */
     }
     *holds = sp_value_truthy(v);
-    return true;
+    ok = true;
+
+done:
+    cx->ast = saved;
+    return ok;
 }
 
 /* ---------------------------------------------------------------- */
@@ -740,6 +761,59 @@ static bool capture_old_expr(SpContractCtx *cx, SpAstNode *n,
     return true;
 }
 
+static bool count_old_clause(SpContractCtx *cx, SpAst *ast,
+                             SpNodeId clause_id, size_t *total)
+{
+    SpAst *saved = cx->ast;
+    SpAstNode *clause;
+    SpNodeId expr;
+    bool ok = false;
+
+    if (ast == NULL) {
+        ast = saved;
+    }
+    cx->ast = ast;
+    clause = sp_ast_get(cx->ast, clause_id);
+    if (clause == NULL || clause->kind != SP_NODE_CONTRACT) {
+        fail_at(cx, SP_ERR_INTERNAL, 0, 0, "clause illisible (interne)");
+        goto done;
+    }
+    expr = sp_ast_child(cx->ast, clause, 0);
+    if (expr == SP_NODE_INVALID) {
+        fail_node(cx, SP_ERR_INTERNAL, clause,
+                  "clause de contrat sans expression");
+        goto done;
+    }
+    ok = count_old_expr(cx, expr, total);
+
+done:
+    cx->ast = saved;
+    return ok;
+}
+
+static bool capture_old_clause(SpContractCtx *cx, SpAst *ast,
+                               SpNodeId clause_id, size_t *idx)
+{
+    SpAst *saved = cx->ast;
+    SpAstNode *clause;
+    bool ok = false;
+
+    if (ast == NULL) {
+        ast = saved;
+    }
+    cx->ast = ast;
+    clause = sp_ast_get(cx->ast, clause_id);
+    if (clause == NULL || clause->kind != SP_NODE_CONTRACT) {
+        fail_at(cx, SP_ERR_INTERNAL, 0, 0, "clause illisible (interne)");
+        goto done;
+    }
+    ok = capture_old_expr(cx, clause, idx);
+
+done:
+    cx->ast = saved;
+    return ok;
+}
+
 bool sp_contract_capture_old(SpContractCtx *cx)
 {
     SpClauseSet set;
@@ -756,11 +830,9 @@ bool sp_contract_capture_old(SpContractCtx *cx)
         return true;
     }
     for (i = 0; i < set.count; i++) {
-        if (!count_old_expr(cx, sp_ast_child(cx->ast,
-                                             sp_ast_get(cx->ast,
-                                                        set.clauses[i]),
-                                             0),
-                            &total)) {
+        SpAst *ast = set.asts != NULL ? set.asts[i] : cx->ast;
+
+        if (!count_old_clause(cx, ast, set.clauses[i], &total)) {
             return false;
         }
     }
@@ -778,8 +850,9 @@ bool sp_contract_capture_old(SpContractCtx *cx)
     }
     cx->old_count = total;
     for (i = 0; i < set.count; i++) {
-        if (!capture_old_expr(cx, sp_ast_get(cx->ast, set.clauses[i]),
-                              &idx)) {
+        SpAst *ast = set.asts != NULL ? set.asts[i] : cx->ast;
+
+        if (!capture_old_clause(cx, ast, set.clauses[i], &idx)) {
             return false;
         }
     }
@@ -885,6 +958,7 @@ bool sp_contract_prepare(SpArena *arena, SpDiag *diag, SpAst *ast,
     size_t total = 0;
     size_t idx = 0;
     size_t m;
+    size_t j;
     SpString *table = NULL;
 
     *out = NULL;
@@ -900,21 +974,27 @@ bool sp_contract_prepare(SpArena *arena, SpDiag *diag, SpAst *ast,
     /* compte les littéraux des clauses require/ensure de toutes les
      * méthodes, puis des invariants de classe (CP-12) : les seuls
      * endroits où un STR_LIT de contrat existe */
-    for (m = 0; m < prog->invariant_count; m++) {
-        SpNodeId e = sp_ast_child(ast, sp_ast_get(ast,
-                                                  prog->invariants[m]),
-                                  0);
+    for (m = 0; m < prog->class_count; m++) {
+        const SpClassInfo *ci = &prog->classes[m];
 
-        if (!count_lit_expr(&cx, e, &total, 0)) {
-            return false;
+        cx.ast = ci->ast != NULL ? (SpAst *)ci->ast : ast;
+        for (j = 0; j < ci->invariant_count; j++) {
+            SpNodeId inv = prog->invariants[ci->invariant_first + j];
+            SpNodeId e = sp_ast_child(cx.ast, sp_ast_get(cx.ast, inv), 0);
+
+            if (!count_lit_expr(&cx, e, &total, 0)) {
+                return false;
+            }
         }
     }
     for (m = 0; m < prog->method_count; m++) {
         SpAst *mast = prog->methods[m].ast != NULL
                             ? (SpAst *)prog->methods[m].ast : ast;
-        const SpAstNode *mn = sp_ast_get(mast, prog->methods[m].node);
+        const SpAstNode *mn;
         SpNodeId c;
 
+        cx.ast = mast;
+        mn = sp_ast_get(mast, prog->methods[m].node);
         if (mn == NULL) {
             fail_at(&cx, SP_ERR_INTERNAL, 0, 0,
                     "definition de methode illisible (resolver)");
@@ -949,21 +1029,27 @@ bool sp_contract_prepare(SpArena *arena, SpDiag *diag, SpAst *ast,
     }
     cx.lit_strings = table;
     cx.lit_count = total;
-    for (m = 0; m < prog->invariant_count; m++) {
-        SpNodeId e = sp_ast_child(ast, sp_ast_get(ast,
-                                                  prog->invariants[m]),
-                                  0);
+    for (m = 0; m < prog->class_count; m++) {
+        const SpClassInfo *ci = &prog->classes[m];
 
-        if (!fill_lit_expr(&cx, e, &idx, 0)) {
-            return false;
+        cx.ast = ci->ast != NULL ? (SpAst *)ci->ast : ast;
+        for (j = 0; j < ci->invariant_count; j++) {
+            SpNodeId inv = prog->invariants[ci->invariant_first + j];
+            SpNodeId e = sp_ast_child(cx.ast, sp_ast_get(cx.ast, inv), 0);
+
+            if (!fill_lit_expr(&cx, e, &idx, 0)) {
+                return false;
+            }
         }
     }
     for (m = 0; m < prog->method_count; m++) {
         SpAst *mast = prog->methods[m].ast != NULL
                             ? (SpAst *)prog->methods[m].ast : ast;
-        const SpAstNode *mn = sp_ast_get(mast, prog->methods[m].node);
+        const SpAstNode *mn;
         SpNodeId c;
 
+        cx.ast = mast;
+        mn = sp_ast_get(mast, prog->methods[m].node);
         if (mn == NULL) {
             fail_at(&cx, SP_ERR_INTERNAL, 0, 0,
                     "definition de methode illisible (resolver)");
@@ -1023,7 +1109,8 @@ bool sp_contract_check_pre(SpContractCtx *cx)
         for (i = start; i < set.group_ends[g]; i++) {
             bool holds = false;
 
-            if (!clause_holds(cx, set.clauses[i], &holds)) {
+            if (!clause_holds(cx, set.asts != NULL ? set.asts[i] : cx->ast,
+                             set.clauses[i], &holds)) {
                 return false;
             }
             if (!holds) {
@@ -1039,7 +1126,8 @@ bool sp_contract_check_pre(SpContractCtx *cx)
     /* aucune clause vraie : signaler la première clause du premier
      * groupe porteur (position la plus ancienne) */
     fail_clause(cx, SP_ERR_PRECONDITION,
-                sp_ast_get(cx->ast, set.clauses[0]), "precondition");
+                sp_ast_get(set.asts != NULL ? set.asts[0] : cx->ast,
+                           set.clauses[0]), "precondition");
     return false;
 }
 
@@ -1056,12 +1144,14 @@ bool sp_contract_check_post(SpContractCtx *cx)
     for (i = 0; i < set.count; i++) {
         bool holds = false;
 
-        if (!clause_holds(cx, set.clauses[i], &holds)) {
+        if (!clause_holds(cx, set.asts != NULL ? set.asts[i] : cx->ast,
+                             set.clauses[i], &holds)) {
             return false;
         }
         if (!holds) {
             fail_clause(cx, SP_ERR_POSTCONDITION,
-                        sp_ast_get(cx->ast, set.clauses[i]),
+                        sp_ast_get(set.asts != NULL ? set.asts[i] : cx->ast,
+                           set.clauses[i]),
                         "postcondition");
             return false;
         }
@@ -1182,11 +1272,13 @@ bool sp_contract_check_invariant(SpContractCtx *cx)
             SpNodeId cl = cx->prog->invariants[kl->invariant_first + m];
             bool holds = false;
 
-            if (!clause_holds(cx, cl, &holds)) {
+            SpAst *ast = kl->ast != NULL ? (SpAst *)kl->ast : cx->ast;
+
+            if (!clause_holds(cx, ast, cl, &holds)) {
                 return false; /* erreur : propage avec son code */
             }
             if (!holds) {
-                fail_invariant(cx, sp_ast_get(cx->ast, cl),
+                fail_invariant(cx, sp_ast_get(ast, cl),
                                (int32_t)chain[j]);
                 return false;
             }

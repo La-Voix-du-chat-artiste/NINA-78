@@ -13,6 +13,7 @@
 
 #include "checked.h"
 #include "config.h"
+#include "gfx_internal.h"
 
 /* Taille par défaut d'un nouveau bloc (payload). */
 #define SP_ARENA_CHUNK ((size_t)64 * 1024)
@@ -68,6 +69,7 @@ void sp_arena_destroy(SpArena *a)
     if (a == NULL) {
         return;
     }
+    GFX_cleanup_arena(a);
     b = a->head;
     while (b != NULL) {
         struct SpArenaBlock *next = b->next;
@@ -259,6 +261,11 @@ size_t sp_arena_gc(SpArena *a, const void **roots, size_t nroots)
     const size_t align = sizeof(max_align_t);
 
     if (a == NULL || !a->initialized) {
+        return 0;
+    }
+    /* Native GFX sessions have pool-global ownership and no GC finalizer.
+     * Do not collect an arena that can still own a usable session. */
+    if (GFX_arena_pinned(a)) {
         return 0;
     }
 

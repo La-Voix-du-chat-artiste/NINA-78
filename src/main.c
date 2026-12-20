@@ -87,6 +87,11 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
 
     for (i = 1; i < argc; i++) {
         const char *arg = argv[i];
+        if (*path != NULL) {
+            /* CP-75 : tout argument après le script appartient au programme,
+             * y compris ceux qui commencent par --. */
+            break;
+        }
         if (strcmp(arg, "--help") == 0) {
             usage(stdout);
             return 1;
@@ -175,12 +180,6 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
         } else if (strncmp(arg, "--", 2) == 0) {
             usage_error("option inconnue", arg);
             return 2;
-        } else if (*path != NULL && arg[0] == '-') {
-            usage_error("un seul fichier source est accepte", arg);
-            return 2;
-        } else if (*path != NULL) {
-            /* CP-75 : arguments après le script = args du programme */
-            break;
         } else {
             *path = arg;
             opts->prog_argc = argc - i - 1; /* CP-75 : args après le script */

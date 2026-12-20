@@ -7,6 +7,9 @@
 #include "graph.h"
 #include "property.h"
 #include "vector.h"
+#include "bytes.h"
+#include "checked.h"
+#include "gfx.h"
 #include "hash.h"
 #include "masgpack.h"
 
@@ -72,7 +75,8 @@ typedef enum {
     SP_RECV_HASH,    /* CP-49 */
     SP_RECV_GRAPH,   /* CP-62 */
     SP_RECV_PROPERTY, /* CP-64 */
-    SP_RECV_VECTOR   /* CP-78 */
+    SP_RECV_VECTOR,  /* CP-78 */
+    SP_RECV_BYTES    /* fixed-length byte buffer */
 } SpRecvKind;
 
 typedef bool (*SpBuiltinFn)(SpBuiltinCtx *x);
@@ -174,6 +178,8 @@ static bool write_value(SpDiag *diag, SpValue v, uint32_t line,
         return write_all(diag, v.as.string->bytes, v.as.string->len);
     case SP_VAL_ARRAY:
     case SP_VAL_HASH: /* CP-49 */
+    case SP_VAL_BYTES:
+    case SP_VAL_GFX_SESSION:
     case SP_VAL_OBJECT:
     case SP_VAL_CLASS:
     case SP_VAL_BLOCK: /* CP-25 */
@@ -386,6 +392,41 @@ static bool fn_path_kind(SpBuiltinCtx *x)
     return true;
 }
 
+/* value_type(value) -> a stable, target-independent type name.
+ * This is a runtime introspection helper, not a graphics platform call. */
+static bool fn_value_type(SpBuiltinCtx *x)
+{
+    const char *kind = "unknown";
+    SpString *s = NULL;
+
+    switch (x->args[0].tag) {
+    case SP_VAL_NIL: kind = "nil"; break;
+    case SP_VAL_BOOL: kind = "boolean"; break;
+    case SP_VAL_INT: kind = "integer"; break;
+    case SP_VAL_DECIMAL: kind = "decimal"; break;
+    case SP_VAL_FLOAT: kind = "float"; break;
+    case SP_VAL_STRING: kind = "string"; break;
+    case SP_VAL_ARRAY: kind = "array"; break;
+    case SP_VAL_HASH: kind = "hash"; break;
+    case SP_VAL_GRAPH: kind = "graph"; break;
+    case SP_VAL_PROPERTY: kind = "property"; break;
+    case SP_VAL_VECTOR: kind = "vector"; break;
+    case SP_VAL_OBJECT: kind = "object"; break;
+    case SP_VAL_CLASS: kind = "class"; break;
+    case SP_VAL_BLOCK: kind = "block"; break;
+    case SP_VAL_BYTES: kind = "bytes"; break;
+    case SP_VAL_GFX_SESSION: kind = "gfx_session"; break;
+    default: break;
+    }
+    if (!sp_string_from_bytes(x->arena, kind, strlen(kind), &s)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (value_type)");
+        return false;
+    }
+    *x->out = sp_value_string(s);
+    return true;
+}
+
 static bool fn_split(SpBuiltinCtx *x)
 {
     SpString *s = NULL;
@@ -508,6 +549,538 @@ static bool fn_array_pop(SpBuiltinCtx *x)
         return true;
     }
     *x->out = v;
+    return true;
+}
+
+/* Fixed-length byte buffer. Bytes.new(length) is the native pseudo-class
+ * constructor; length/size are receiver methods. */
+static bool fn_bytes_new(SpBuiltinCtx *x)
+{
+    int64_t n = 0;
+    SpBytes *bytes;
+
+    if (x->argc != 1 || !sp_value_as_int(x->args[0], &n) || n < 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "Bytes.new attend un entier positif ou nul");
+        return false;
+    }
+    if ((uint64_t)n > (uint64_t)SP_MAX_BYTES_LEN) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "Bytes trop grand (max %zu)", SP_MAX_BYTES_LEN);
+        return false;
+    }
+    bytes = sp_bytes_new(x->arena, (size_t)n);
+    if (bytes == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (Bytes.new)");
+        return false;
+    }
+    *x->out = sp_value_bytes(bytes);
+    return true;
+}
+
+static bool bytes_recv(SpBuiltinCtx *x, SpBytes **out, size_t want_arity)
+{
+    return sp_value_as_bytes(x->recv, out) && *out != NULL &&
+           x->argc == want_arity;
+}
+
+static bool fn_bytes_size(SpBuiltinCtx *x)
+{
+    SpBytes *bytes = NULL;
+
+    if (!bytes_recv(x, &bytes, 0)) {
+        sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                    "recepteur Bytes attendu");
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)sp_bytes_length(bytes));
+    return true;
+}
+
+/* Hosted graphics adapter. These seven builtins are bindings to the
+ * NINA_GFX_* operations, not another public platform API. NINA values
+ * never contain a native pointer: SpGfxSession is an arena-owned,
+ * generation-checked wrapper and Bytes is the only pixel storage. */
+static SpErrorCode gfx_status_error(NinaGfxStatus status)
+{
+    switch (status) {
+    case NINA_GFX_ERR_INVALID:
+        return SP_ERR_TYPE;
+    case NINA_GFX_ERR_STATE:
+        return SP_ERR_INDEX;
+    case NINA_GFX_ERR_LIMIT:
+        return SP_ERR_LIMIT;
+    case NINA_GFX_ERR_OVERFLOW:
+        return SP_ERR_INTEGER_OVERFLOW;
+    case NINA_GFX_ERR_UNSUPPORTED:
+        return SP_ERR_UNSUPPORTED;
+    case NINA_GFX_ERR_IO:
+        return SP_ERR_IO;
+    case NINA_GFX_ERR_OOM:
+        return SP_ERR_OUT_OF_MEMORY;
+    default:
+        return SP_ERR_INTERNAL;
+    }
+}
+
+static bool gfx_builtin_fail(SpBuiltinCtx *x, NinaGfxStatus status,
+                             const char *operation)
+{
+    const char *detail = NINA_GFX_ERROR();
+
+    if (detail == NULL) {
+        detail = "graphics operation failed";
+    }
+    sp_diag_set(x->diag, gfx_status_error(status), x->line, x->col,
+                "%s: %s", operation, detail);
+    return false;
+}
+
+static bool gfx_builtin_oom(SpBuiltinCtx *x, const char *operation)
+{
+    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                "budget d'arene epuise (%s)", operation);
+    return false;
+}
+
+static bool gfx_u32_arg(SpBuiltinCtx *x, size_t index, uint32_t *out,
+                        const char *name)
+{
+    int64_t value = 0;
+
+    if (!sp_value_as_int(x->args[index], &value)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "%s attend un entier", name);
+        return false;
+    }
+    if (!sp_checked_i64_to_u32(value, out)) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "%s est hors de la plage uint32", name);
+        return false;
+    }
+    return true;
+}
+
+static bool gfx_i32_arg(SpBuiltinCtx *x, size_t index, int32_t *out,
+                        const char *name)
+{
+    int64_t value = 0;
+
+    if (!sp_value_as_int(x->args[index], &value)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "%s attend un entier", name);
+        return false;
+    }
+    if (value < (int64_t)INT32_MIN || value > (int64_t)INT32_MAX) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "%s est hors de la plage int32", name);
+        return false;
+    }
+    *out = (int32_t)value;
+    return true;
+}
+
+static bool gfx_byte_arg(SpBuiltinCtx *x, size_t index, uint8_t *out,
+                         const char *name)
+{
+    int64_t value = 0;
+
+    if (!sp_value_as_int(x->args[index], &value) || value < 0 ||
+        value > 255) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "%s attend un octet entre 0 et 255", name);
+        return false;
+    }
+    *out = (uint8_t)value;
+    return true;
+}
+
+static bool gfx_session_arg(SpBuiltinCtx *x, size_t index,
+                            SpGfxSession **out)
+{
+    SpGfxSession *session = NULL;
+
+    if (!sp_value_as_gfx_session(x->args[index], &session) ||
+        session == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "session graphics attendue");
+        return false;
+    }
+    if (!sp_gfx_session_valid(session, x->arena)) {
+        sp_diag_set(x->diag, SP_ERR_INDEX, x->line, x->col,
+                    "session graphics invalide, fermee ou autre arene");
+        return false;
+    }
+    *out = session;
+    return true;
+}
+
+/* gfx_open(width, height, format, flags, title) ->
+ * [session, [width, height, output_width, output_height, format, flags]].
+ * Format 1 is RGB565 and format 2 is RGBA8888. The title is copied into
+ * the arena and is never retained by the native session. */
+static bool fn_gfx_open(SpBuiltinCtx *x)
+{
+    NinaGfxConfig config;
+    NinaGfxInfo info;
+    NinaGfxSession *native = NULL;
+    NinaGfxStatus status;
+    SpGfxSession *wrapper = NULL;
+    SpArray *result = NULL;
+    SpArray *info_array = NULL;
+    SpString *title_string = NULL;
+    char *title = NULL;
+    int64_t format = 0;
+
+    memset(&config, 0, sizeof(config));
+    memset(&info, 0, sizeof(info));
+    if (!gfx_u32_arg(x, 0, &config.width, "gfx_open width") ||
+        !gfx_u32_arg(x, 1, &config.height, "gfx_open height") ||
+        !gfx_u32_arg(x, 3, &config.flags, "gfx_open flags")) {
+        return false;
+    }
+    if (!sp_value_as_int(x->args[2], &format) ||
+        (format != (int64_t)NINA_GFX_FORMAT_RGB565 &&
+         format != (int64_t)NINA_GFX_FORMAT_RGBA8888)) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "gfx_open format: 1=RGB565, 2=RGBA8888");
+        return false;
+    }
+    config.format = (NinaGfxPixelFormat)format;
+    if (x->args[4].tag != SP_VAL_NIL) {
+        if (!sp_value_as_string(x->args[4], &title_string) ||
+            title_string == NULL) {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "gfx_open title attend une String ou nil");
+            return false;
+        }
+        if (title_string->len > NINA_GFX_MAX_TITLE ||
+            memchr(title_string->bytes, '\0', title_string->len) != NULL) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "gfx_open title est trop long ou contient NUL");
+            return false;
+        }
+        title = sp_arena_alloc(x->arena, title_string->len + 1);
+        if (title == NULL) {
+            return gfx_builtin_oom(x, "gfx_open title");
+        }
+        memcpy(title, title_string->bytes, title_string->len);
+        title[title_string->len] = '\0';
+    }
+    config.title = title;
+    status = NINA_GFX_OPEN(&config, &native, &info);
+    if (status != NINA_GFX_OK) {
+        return gfx_builtin_fail(x, status, "gfx_open");
+    }
+    wrapper = sp_gfx_session_wrap(x->arena, native);
+    if (wrapper == NULL) {
+        return gfx_builtin_fail(x, NINA_GFX_ERR_OOM, "gfx_open wrapper");
+    }
+    result = sp_array_new(x->arena);
+    info_array = sp_array_new(x->arena);
+    if (result == NULL || info_array == NULL ||
+        !sp_array_push(x->arena, result, sp_value_gfx_session(wrapper)) ||
+        !sp_array_push(x->arena, info_array, sp_value_int((int64_t)info.width)) ||
+        !sp_array_push(x->arena, info_array, sp_value_int((int64_t)info.height)) ||
+        !sp_array_push(x->arena, info_array, sp_value_int((int64_t)info.output_width)) ||
+        !sp_array_push(x->arena, info_array, sp_value_int((int64_t)info.output_height)) ||
+        !sp_array_push(x->arena, info_array, sp_value_int((int64_t)info.format)) ||
+        !sp_array_push(x->arena, info_array, sp_value_int((int64_t)info.flags)) ||
+        !sp_array_push(x->arena, result, sp_value_array(info_array))) {
+        if (wrapper != NULL) {
+            (void)NINA_GFX_CLOSE(wrapper->native);
+            sp_gfx_session_mark_closed(wrapper);
+        }
+        return gfx_builtin_oom(x, "gfx_open result");
+    }
+    *x->out = sp_value_array(result);
+    return true;
+}
+
+/* gfx_present(session, bytes, pitch, x, y, w, h, r, g, b, a) -> true.
+ * Source geometry and format come from the opaque session's frozen info. */
+static bool fn_gfx_present(SpBuiltinCtx *x)
+{
+    SpGfxSession *session = NULL;
+    SpBytes *bytes = NULL;
+    NinaGfxFrame frame;
+    NinaGfxStatus status;
+    size_t bpp;
+    size_t row_bytes;
+    size_t required;
+    uint32_t pitch = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    int32_t px = 0;
+    int32_t py = 0;
+    uint8_t r = 0;
+    uint8_t g = 0;
+    uint8_t b = 0;
+    uint8_t a = 0;
+
+    if (!gfx_session_arg(x, 0, &session) ||
+        !sp_value_as_bytes(x->args[1], &bytes) || bytes == NULL ||
+        !gfx_u32_arg(x, 2, &pitch, "gfx_present pitch") ||
+        !gfx_i32_arg(x, 3, &px, "gfx_present x") ||
+        !gfx_i32_arg(x, 4, &py, "gfx_present y") ||
+        !gfx_u32_arg(x, 5, &w, "gfx_present width") ||
+        !gfx_u32_arg(x, 6, &h, "gfx_present height") ||
+        !gfx_byte_arg(x, 7, &r, "gfx_present red") ||
+        !gfx_byte_arg(x, 8, &g, "gfx_present green") ||
+        !gfx_byte_arg(x, 9, &b, "gfx_present blue") ||
+        !gfx_byte_arg(x, 10, &a, "gfx_present alpha")) {
+        return false;
+    }
+    if (px < 0 || py < 0 || w == 0 || h == 0) {
+        sp_diag_set(x->diag, SP_ERR_INDEX, x->line, x->col,
+                    "gfx_present destination doit etre positive et non vide");
+        return false;
+    }
+    if (session->info.format == NINA_GFX_FORMAT_RGB565) {
+        bpp = 2;
+    } else if (session->info.format == NINA_GFX_FORMAT_RGBA8888) {
+        bpp = 4;
+    } else {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "gfx_present format de session inconnu");
+        return false;
+    }
+    if (sp_checked_mul_size((size_t)session->info.width, bpp, &row_bytes) !=
+            SP_ARITH_OK ||
+        pitch < row_bytes ||
+        sp_checked_mul_size((size_t)pitch, (size_t)session->info.height,
+                            &required) != SP_ARITH_OK) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "gfx_present pitch ou taille invalide");
+        return false;
+    }
+    if (sp_bytes_length(bytes) < required) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "gfx_present Bytes trop court: %zu < %zu",
+                    sp_bytes_length(bytes), required);
+        return false;
+    }
+    if (required > 0 && sp_bytes_data(bytes) == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "gfx_present tampon de pixels absent");
+        return false;
+    }
+    memset(&frame, 0, sizeof(frame));
+    frame.pixels = sp_bytes_data(bytes);
+    frame.width = session->info.width;
+    frame.height = session->info.height;
+    frame.pitch = pitch;
+    frame.format = session->info.format;
+    frame.destination.x = px;
+    frame.destination.y = py;
+    frame.destination.width = w;
+    frame.destination.height = h;
+    frame.background.r = r;
+    frame.background.g = g;
+    frame.background.b = b;
+    frame.background.a = a;
+    status = NINA_GFX_PRESENT(session->native, &frame);
+    if (status != NINA_GFX_OK) {
+        return gfx_builtin_fail(x, status, "gfx_present");
+    }
+    *x->out = sp_value_bool(true);
+    return true;
+}
+
+static bool gfx_event_value(SpBuiltinCtx *x, const NinaGfxEvent *event,
+                            SpValue *out)
+{
+    SpArray *array;
+    SpString *text;
+
+    if (event->type == NINA_GFX_EVENT_NONE) {
+        *out = sp_value_nil();
+        return true;
+    }
+    array = sp_array_new(x->arena);
+    if (array == NULL) {
+        return gfx_builtin_oom(x, "gfx_poll event");
+    }
+    switch (event->type) {
+    case NINA_GFX_EVENT_QUIT:
+    case NINA_GFX_EVENT_CLOSE:
+        if (!sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->type))) {
+            goto oom;
+        }
+        break;
+    case NINA_GFX_EVENT_RESIZE:
+        if (!sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->type)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->as.resize.width)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->as.resize.height))) {
+            goto oom;
+        }
+        break;
+    case NINA_GFX_EVENT_KEY:
+        if (!sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->type)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->as.key.key)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_bool(event->as.key.pressed))) {
+            goto oom;
+        }
+        break;
+    case NINA_GFX_EVENT_TEXT:
+        if (event->as.text.length > NINA_GFX_TEXT_MAX) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "gfx_poll texte trop long");
+            return false;
+        }
+        if (!sp_string_from_bytes(x->arena, event->as.text.bytes,
+                                  (size_t)event->as.text.length, &text) ||
+            !sp_array_push(x->arena, array, sp_value_int((int64_t)event->type)) ||
+            !sp_array_push(x->arena, array, sp_value_string(text))) {
+            goto oom;
+        }
+        break;
+    case NINA_GFX_EVENT_POINTER:
+        if (!sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->type)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->as.pointer.x)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->as.pointer.y)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->as.pointer.buttons))) {
+            goto oom;
+        }
+        break;
+    case NINA_GFX_EVENT_TOUCH:
+        if (!sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->type)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->as.touch.x)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->as.touch.y)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_int((int64_t)event->as.touch.id)) ||
+            !sp_array_push(x->arena, array,
+                           sp_value_bool(event->as.touch.down))) {
+            goto oom;
+        }
+        break;
+    default:
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "gfx_poll type d'evenement inconnu");
+        return false;
+    }
+    *out = sp_value_array(array);
+    return true;
+
+oom:
+    return gfx_builtin_oom(x, "gfx_poll event");
+}
+
+static bool fn_gfx_poll(SpBuiltinCtx *x)
+{
+    SpGfxSession *session = NULL;
+    NinaGfxEvent event;
+    NinaGfxStatus status;
+
+    if (!gfx_session_arg(x, 0, &session)) {
+        return false;
+    }
+    memset(&event, 0, sizeof(event));
+    status = NINA_GFX_POLL(session->native, &event);
+    if (status != NINA_GFX_OK) {
+        return gfx_builtin_fail(x, status, "gfx_poll");
+    }
+    if (event.type == NINA_GFX_EVENT_RESIZE) {
+        if (event.as.resize.width == 0 || event.as.resize.height == 0) {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "gfx_poll resize invalide");
+            return false;
+        }
+        session->info.output_width = event.as.resize.width;
+        session->info.output_height = event.as.resize.height;
+    }
+    return gfx_event_value(x, &event, x->out);
+}
+
+static bool fn_gfx_now_ns(SpBuiltinCtx *x)
+{
+    SpGfxSession *session = NULL;
+    uint64_t now = 0;
+    NinaGfxStatus status;
+
+    if (!gfx_session_arg(x, 0, &session)) {
+        return false;
+    }
+    status = NINA_GFX_NOW_NS(session->native, &now);
+    if (status != NINA_GFX_OK) {
+        return gfx_builtin_fail(x, status, "gfx_now_ns");
+    }
+    if (now > (uint64_t)INT64_MAX) {
+        sp_diag_set(x->diag, SP_ERR_INTEGER_OVERFLOW, x->line, x->col,
+                    "gfx_now_ns depasse INT64_MAX");
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)now);
+    return true;
+}
+
+static bool fn_gfx_sleep_ns(SpBuiltinCtx *x)
+{
+    SpGfxSession *session = NULL;
+    int64_t duration = 0;
+    NinaGfxStatus status;
+
+    if (!gfx_session_arg(x, 0, &session) ||
+        !sp_value_as_int(x->args[1], &duration) || duration < 0) {
+        if (!x->diag->has_error) {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "gfx_sleep_ns attend une duree positive ou nulle");
+        }
+        return false;
+    }
+    status = NINA_GFX_SLEEP_NS(session->native, (uint64_t)duration);
+    if (status != NINA_GFX_OK) {
+        return gfx_builtin_fail(x, status, "gfx_sleep_ns");
+    }
+    *x->out = sp_value_bool(true);
+    return true;
+}
+
+static bool fn_gfx_close(SpBuiltinCtx *x)
+{
+    SpGfxSession *session = NULL;
+    NinaGfxStatus status;
+
+    if (!gfx_session_arg(x, 0, &session)) {
+        return false;
+    }
+    status = NINA_GFX_CLOSE(session->native);
+    if (status != NINA_GFX_OK) {
+        return gfx_builtin_fail(x, status, "gfx_close");
+    }
+    sp_gfx_session_mark_closed(session);
+    *x->out = sp_value_bool(true);
+    return true;
+}
+
+static bool fn_gfx_error(SpBuiltinCtx *x)
+{
+    const char *error = NINA_GFX_ERROR();
+    SpString *string = NULL;
+
+    if (error == NULL) {
+        *x->out = sp_value_nil();
+        return true;
+    }
+    if (!sp_string_from_bytes(x->arena, error, strlen(error), &string)) {
+        return gfx_builtin_oom(x, "gfx_error");
+    }
+    *x->out = sp_value_string(string);
     return true;
 }
 
@@ -3468,6 +4041,21 @@ static bool fn_to_upper(SpBuiltinCtx *x)
     return true;
 }
 
+/* ord(char) -> Integer : code octet d'une chaîne d'exactement un octet. */
+static bool fn_ord(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+
+    if (x->argc != 1 || !sp_value_as_string(x->args[0], &s) ||
+        s == NULL || s->len != 1) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "ord attend une chaîne d'un octet");
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)(uint8_t)s->bytes[0]);
+    return true;
+}
+
 /* char_by_code(n) -> String : une chaîne d'un octet (0..255). */
 static bool fn_char_by_code(SpBuiltinCtx *x)
 {
@@ -4810,6 +5398,7 @@ static const SpBuiltinInfo k_builtins[] = {
     { "token_compare", 13, SP_RECV_NONE, 2, 2, fn_token_compare, NULL },
     { "parse_tokens", 12, SP_RECV_NONE, 1, 1, fn_parse_tokens, NULL },
     { "to_upper", 8, SP_RECV_NONE, 1, 1, fn_to_upper, NULL },
+    { "ord", 3, SP_RECV_NONE, 1, 1, fn_ord, NULL },
     { "char_by_code", 12, SP_RECV_NONE, 1, 1, fn_char_by_code, NULL },
     { "base64_decode", 13, SP_RECV_NONE, 1, 1, fn_base64_decode, NULL },
     { "exit",          4,  SP_RECV_NONE, 0, 1, fn_exit,          NULL },
@@ -4848,6 +5437,7 @@ static const SpBuiltinInfo k_builtins[] = {
     { "to_i",   4, SP_RECV_STRING, 0, 0, fn_str_to_i, NULL },
     { "[]",     2, SP_RECV_STRING, 1, 1, fn_str_index, NULL }, /* CP-76 */
     { "path_kind", 9, SP_RECV_NONE, 1, 1, fn_path_kind, NULL },
+    { "value_type", 10, SP_RECV_NONE, 1, 1, fn_value_type, NULL },
     { "html_escape", 11, SP_RECV_STRING, 0, 0, fn_html_escape, NULL },
     /* + et == : opérateurs binaires seulement (eval.c : concaténation
      * dans une nouvelle chaîne ; égalité par octets, value.c) — la
@@ -4876,6 +5466,18 @@ static const SpBuiltinInfo k_builtins[] = {
     { "values",  6, SP_RECV_HASH, 0, 0, fn_hash_values, NULL },
     { "each",    4, SP_RECV_HASH, 0, 0, fn_hash_each, NULL },
 
+    /* Native fixed-length byte buffer (Bytes.new via sentinelle -6). */
+    { "Bytes", 5, SP_RECV_NONE, 1, 1, fn_bytes_new, NULL },
+    { "length", 6, SP_RECV_BYTES, 0, 0, fn_bytes_size, NULL },
+    { "size", 4, SP_RECV_BYTES, 0, 0, fn_bytes_size, NULL },
+    /* Hosted GFX adapter: bindings to exactly seven NINA_GFX_* calls. */
+    { "gfx_open", 8, SP_RECV_NONE, 5, 5, fn_gfx_open, NULL },
+    { "gfx_present", 11, SP_RECV_NONE, 11, 11, fn_gfx_present, NULL },
+    { "gfx_poll", 8, SP_RECV_NONE, 1, 1, fn_gfx_poll, NULL },
+    { "gfx_now_ns", 10, SP_RECV_NONE, 1, 1, fn_gfx_now_ns, NULL },
+    { "gfx_sleep_ns", 12, SP_RECV_NONE, 2, 2, fn_gfx_sleep_ns, NULL },
+    { "gfx_close", 9, SP_RECV_NONE, 1, 1, fn_gfx_close, NULL },
+    { "gfx_error", 9, SP_RECV_NONE, 0, 0, fn_gfx_error, NULL },
     /* CP-78 : Vector (DISCOVERY.md §46 Option A) — Vector.new via
      * pseudo-classe sentinelle -5 (récepteur nil). */
     { "Vector", 6, SP_RECV_NONE, 1, 1, fn_vector_new, NULL },
@@ -4911,6 +5513,8 @@ static const SpBuiltinInfo *lookup(const char *name, size_t name_len,
         want = SP_RECV_PROPERTY;
     } else if (recv.tag == SP_VAL_VECTOR) { /* CP-78 */
         want = SP_RECV_VECTOR;
+    } else if (recv.tag == SP_VAL_BYTES) {
+        want = SP_RECV_BYTES;
     } else {
         return NULL; /* entier/bool/objet/classe : pas de builtin */
     }

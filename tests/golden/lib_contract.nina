@@ -1,0 +1,10 @@
+class ContractLoaded
+  invariant positive: @value > 0
+  def initialize(value)
+    require positive_arg: value > 0
+    @value = value
+  end
+  def get
+    @value
+  end
+end

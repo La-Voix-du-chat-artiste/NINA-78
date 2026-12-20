@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "config.h"
+#include "aot.h"
 #include "decimal.h"
 #include "hash.h"
 #include "object.h"
@@ -87,6 +88,26 @@ SpValue sp_value_vector(SpVector *v) /* CP-78 */
 
     out.tag = SP_VAL_VECTOR;
     out.as.vector = v;
+    return out;
+}
+
+SpValue sp_value_bytes(SpBytes *b)
+{
+    SpValue out = sp_value_nil();
+
+    out.tag = SP_VAL_BYTES;
+    out.as.bytes = b;
+    sp_aot_note_graphics_value();
+    return out;
+}
+
+SpValue sp_value_gfx_session(SpGfxSession *s)
+{
+    SpValue out = sp_value_nil();
+
+    out.tag = SP_VAL_GFX_SESSION;
+    out.as.gfx_session = s;
+    sp_aot_note_graphics_value();
     return out;
 }
 
@@ -216,6 +237,10 @@ bool sp_value_equal(SpValue x, SpValue y)
         return x.as.property == y.as.property;
     case SP_VAL_VECTOR: /* CP-78 : identité */
         return x.as.vector == y.as.vector;
+    case SP_VAL_BYTES:
+        return x.as.bytes == y.as.bytes;
+    case SP_VAL_GFX_SESSION:
+        return x.as.gfx_session == y.as.gfx_session;
     case SP_VAL_OBJECT:
         return x.as.object == y.as.object;
     case SP_VAL_CLASS:
@@ -287,6 +312,24 @@ bool sp_value_as_vector(SpValue v, SpVector **out) /* CP-78 */
         return false;
     }
     *out = v.as.vector;
+    return true;
+}
+
+bool sp_value_as_bytes(SpValue v, SpBytes **out)
+{
+    if (v.tag != SP_VAL_BYTES || out == NULL) {
+        return false;
+    }
+    *out = v.as.bytes;
+    return true;
+}
+
+bool sp_value_as_gfx_session(SpValue v, SpGfxSession **out)
+{
+    if (v.tag != SP_VAL_GFX_SESSION || out == NULL) {
+        return false;
+    }
+    *out = v.as.gfx_session;
     return true;
 }
 
@@ -447,6 +490,8 @@ SpCopyStatus sp_value_deep_copy(SpArena *dst, SpValue src, size_t depth,
     case SP_VAL_GRAPH: /* CP-62 : pointeur mutable, jamais partagé */
     case SP_VAL_PROPERTY: /* CP-64 : idem (un propriétaire par fichier) */
     case SP_VAL_VECTOR: /* CP-78 : idem (buffer mutable, arène privée) */
+    case SP_VAL_BYTES:
+    case SP_VAL_GFX_SESSION:
     case SP_VAL_OBJECT:
     case SP_VAL_CLASS:
     case SP_VAL_BLOCK: /* CP-25 : un bloc ne se copie pas entre arènes */

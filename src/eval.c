@@ -26,6 +26,7 @@
 #include "parser.h"
 #include "property.h"
 #include "vector.h"
+#include "bytes.h"
 #include "resolve.h"
 
 /* ---------------------------------------------------------------- */
@@ -634,6 +635,22 @@ static bool eval_index_read(SpEval *ev, const SpAstNode *n,
         }
         return true;
     }
+    if (recv.tag == SP_VAL_BYTES) {
+        SpBytes *bytes = NULL;
+        int64_t bi = 0;
+        uint8_t byte = 0;
+
+        if (!sp_value_as_bytes(recv, &bytes) || bytes == NULL ||
+            !value_as_int(ev, n, idx, &bi)) {
+            return false;
+        }
+        if (sp_bytes_get(bytes, bi, &byte) == SP_INDEX_OUT_OF_BOUNDS) {
+            *out = sp_value_nil();
+        } else {
+            *out = sp_value_int((int64_t)byte);
+        }
+        return true;
+    }
     if (recv.tag == SP_VAL_STRING) {
         /* CP-76 : String#[] -> caractère (1 octet) ou nil hors bornes */
         SpBuiltinStatus st;
@@ -740,6 +757,29 @@ static bool eval_index_write(SpEval *ev, const SpAstNode *n,
             fail_node(ev, SP_ERR_INDEX, n,
                       "index hors bornes en ecriture (Vector taille %zu)",
                       vec->len);
+            return false;
+        }
+        return true;
+    }
+    if (recv.tag == SP_VAL_BYTES) {
+        SpBytes *bytes = NULL;
+        int64_t bi = 0;
+        int64_t byte = 0;
+
+        if (!sp_value_as_bytes(recv, &bytes) || bytes == NULL ||
+            !value_as_int(ev, n, idx, &bi) ||
+            !value_as_int(ev, n, v, &byte)) {
+            return false;
+        }
+        if (byte < 0 || byte > 255) {
+            fail_node(ev, SP_ERR_TYPE, n,
+                      "Bytes#[]= attend un entier entre 0 et 255");
+            return false;
+        }
+        if (sp_bytes_set(bytes, bi, (uint8_t)byte) != SP_INDEX_OK) {
+            fail_node(ev, SP_ERR_INDEX, n,
+                      "index hors bornes en ecriture (Bytes taille %zu)",
+                      sp_bytes_length(bytes));
             return false;
         }
         return true;
@@ -1210,7 +1250,9 @@ static bool dispatch_object(SpEval *ev, const SpAstNode *n,
         SpAotFn aot = sp_aot_find(sym_name(ev, self->klass->name),
                                    sym_name(ev, sym));
 
-        if (aot != NULL) {
+        if (aot != NULL && ev->limits.contracts_disabled &&
+            !sp_aot_call_requires_fallback(sp_value_object(self), args,
+                                           argc)) {
             *out = aot(ev->arena, sp_value_object(self), args, argc);
             return true;
         }
@@ -1468,6 +1510,31 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
             }
             return st == SP_BUILTIN_ARITY ? false : ok;
         }
+        /* Native Bytes pseudo-class: Bytes.new(length). */
+        if (recv->ival == -6) {
+            SpValue *args = NULL;
+            SpBuiltinStatus st;
+            bool ok = false;
+
+            if (n->text_len != 3 || memcmp(n->text, "new", 3) != 0) {
+                fail_node(ev, SP_ERR_NAME, n,
+                          "methode de classe 'Bytes' inconnue (new seul)");
+                return false;
+            }
+            if (argc > 0 && !eval_args(ev, n, 1, argc, &args)) {
+                return false;
+            }
+            st = sp_builtin_dispatch(ev->arena, ev->diag, "Bytes", 5,
+                                     false, sp_value_nil(), args, argc,
+                                     n->line, n->col, out, &ok, ev->actors,
+                                     ev->current_actor, ev->ast, n->block);
+            if (st == SP_BUILTIN_NONE) {
+                fail_node(ev, SP_ERR_NAME, n,
+                          "methode 'Bytes.new' inconnue");
+                return false;
+            }
+            return st == SP_BUILTIN_ARITY ? false : ok;
+        }
         /* CP-62 : sentinelle -2 = pseudo-classe "Graph" (natif C). */
         if (recv->ival == -2) {
             if (n->text_len == 3 && memcmp(n->text, "new", 3) == 0) {
@@ -1596,7 +1663,8 @@ static bool eval_method_call(SpEval *ev, const SpAstNode *n, SpValue *out)
             recv_val.tag == SP_VAL_HASH ||
             recv_val.tag == SP_VAL_GRAPH || /* CP-62 */
             recv_val.tag == SP_VAL_PROPERTY || /* CP-64 */
-            recv_val.tag == SP_VAL_VECTOR) { /* CP-78 */
+            recv_val.tag == SP_VAL_VECTOR || /* CP-78 */
+            recv_val.tag == SP_VAL_BYTES) {
             /* méthodes natives String/Array (CP-10) : table unique,
              * arité vérifiée avant tout appel de fn */
             SpValue *args = NULL;

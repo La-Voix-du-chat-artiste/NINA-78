@@ -215,3 +215,31 @@ utilisable dans ce document :
   traduits. Sur le bench Levenshtein, --llvm (150 ms) reste sous le
   bytecode (78 ms) à cause des appels runtime non inlinés — l'AOT C
   (CP-79, 7 ms) reste la voie perf. Voir `src/llvmaot.h`.
+
+- **LIM-071** (graphisme hébergé) : `Bytes` est un buffer mutable à
+  longueur fixe dans l'arène et `SpGfxSession` est une valeur opaque
+  generation/propriétaire ; les deux sont non copiables entre arènes et non
+  sérialisables MasgPack. Le build par défaut accepte seulement les sessions
+  headless non double-bufferisées, avec 16 sessions maximum, horloge factice et
+  événements scriptés. Le build opt-in macOS ajoute une session native RGBA,
+  mais son observation visuelle/physique reste à documenter ; aucun panneau
+  Tab5 n'est accessible.
+- **LIM-072** (exécution GFX) : les requêtes bytecode/natives portant des
+  contrats retombent sur l'évaluateur AST vérifié, le bytecode `--contracts=off`
+  exerce les algorithmes avec les contrôles corps, et l'AOT/LLVM refuse les
+  valeurs GFX. Les fichiers `require` contenant uniquement des définitions de
+  classes/méthodes sont émis statiquement dans le NBC sérialisé ; ceux avec
+  du code top-level exécutable restent hors de ce gate de compatibilité.
+  Ces fallbacks hébergés ne constituent pas un support du bytecode cible NiNa_OS.
+- **LIM-073** (bibliothèque GFX) : la police est ASCII 5x7, pas Unicode ; le
+  double buffering n'est pas disponible headless. `blit` copie les octets bruts
+  et alloue un temporaire `Bytes` uniquement lorsque source et destination
+  partagent le même buffer, pour définir les chevauchements ; les surfaces
+  distinctes réutilisent leur buffer.
+- **LIM-074** (cibles et mesures) : le backend macOS est implémenté et ses
+  gates automatisés passent, mais son acceptation visuelle/physique manuelle
+  reste ouverte. Aucun backend Tab5, driver DSI/PSRAM, input matériel, timer
+  cible ou profil bytecode cible n'est implémenté/validé par cette milestone.
+  Les tailles flash/RAM et layouts PSRAM restent à mesurer après Gate 0
+  matériel ; voir `docs/graphics.md` et
+  `plans/NINA78_GRAPHICS_CODING_PLAN.md`.

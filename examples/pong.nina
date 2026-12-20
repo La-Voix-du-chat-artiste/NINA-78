@@ -1,0 +1,69 @@
+require "lib/gfx.nina"
+require "lib/pong.nina"
+
+screen = GFX.new(160, 120)
+game = PongGame.new(160, 120)
+input = PongInput.new
+renderer = PongRenderer.new(screen)
+pacer = GFXPacer.new(16666667)
+frames = 0
+input_error = false
+quit_sent = false
+
+puts(screen.open)
+puts(pacer.reset(screen.now))
+puts(screen.enqueue([4, 32, true]))
+puts(screen.enqueue([4, 32, false]))
+puts(screen.enqueue([4, 119, true]))
+puts(screen.enqueue([4, 119, false]))
+
+while frames < 120 && !game.quit_requested && !input_error
+  if frames == 60 && !quit_sent
+    if !screen.enqueue([4, 113, true])
+      input_error = true
+    end
+    quit_sent = true
+  end
+  event = input.poll(screen)
+  if event == false
+    input_error = true
+  elsif event != nil
+    if !game.handle_event(event)
+      input_error = true
+    end
+  end
+  if !input_error && !game.quit_requested
+    if game.state == 1
+      if !game.step
+        input_error = true
+      end
+    end
+    if !renderer.render(game)
+      input_error = true
+    end
+    if !renderer.present(game)
+      input_error = true
+    end
+    frames += 1
+    pacer.advance(screen.now)
+    remaining = pacer.remaining(screen.now)
+    if remaining > 0
+      if !screen.sleep(remaining)
+        input_error = true
+      end
+    end
+  end
+end
+
+puts(frames)
+puts(input_error)
+puts(game.frame_count)
+puts(game.state)
+puts(game.left_score)
+puts(game.right_score)
+puts(game.ball_x)
+puts(game.ball_y)
+puts(game.left_y)
+puts(game.right_y)
+puts(game.quit_requested)
+puts(screen.close)

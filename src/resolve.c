@@ -766,9 +766,15 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "env",
                                                "token_compare",
                                                "parse_tokens",
-                                               "to_upper",
+                                               "to_upper", "ord",
+                                               "value_type",
                                                "char_by_code",
-                                               "base64_decode" };
+                                               "base64_decode",
+                                               /* Hosted GFX adapter */
+                                               "gfx_open", "gfx_present",
+                                               "gfx_poll", "gfx_now_ns",
+                                               "gfx_sleep_ns", "gfx_close",
+                                               "gfx_error" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {
@@ -894,6 +900,12 @@ static bool walk_expr(SpResolver *r, SpNodeId e, const SpScope *sc,
         if (strlen(nb) == 6 && memcmp(nb, "Vector", 6) == 0) {
             n->op = (uint32_t)SP_RSLT_CLASS;
             n->ival = -5;
+            return true;
+        }
+        /* Native fixed-length byte buffer pseudo-class. */
+        if (strlen(nb) == 5 && memcmp(nb, "Bytes", 5) == 0) {
+            n->op = (uint32_t)SP_RSLT_CLASS;
+            n->ival = -6;
             return true;
         }
         ci = sp_resolve_class_by_name(r->prog, sym);

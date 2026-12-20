@@ -687,6 +687,34 @@ static bool cg_expr(Cg *g, SpNodeId id)
                 return cg_op(g, OP_SEND, n) && cg_u32(g, sym) &&
                        cg_u32(g, (uint32_t)argc);
             }
+            if (rn->ival == -6) {
+                /* Bytes.new(length) -> builtin "Bytes" without receiver. */
+                uint32_t sym;
+
+                if (n->text_len != 3 || memcmp(n->text, "new", 3) != 0) {
+                    cg_fail(g, SP_ERR_NAME, n,
+                            "methode de classe 'Bytes' inconnue (new seul)");
+                    return false;
+                }
+                if (!sp_intern(&g->prog->names, g->arena, "Bytes", 5,
+                               &sym)) {
+                    cg_fail(g, SP_ERR_OUT_OF_MEMORY, n,
+                            "arene (codegen sym)");
+                    return false;
+                }
+                if (!cg_op(g, OP_PUSH_NIL, n)) {
+                    return false;
+                }
+                for (c = rn->next_sibling; c != SP_NODE_INVALID;
+                     c = sp_ast_get(g->ast, c)->next_sibling) {
+                    if (!cg_expr(g, c)) {
+                        return false;
+                    }
+                    argc++;
+                }
+                return cg_op(g, OP_SEND, n) && cg_u32(g, sym) &&
+                       cg_u32(g, (uint32_t)argc);
+            }
             if (rn->ival == -2) {
                 uint32_t sym;
                 /* "new" -> builtin "Graph" ; "load" -> builtin "load" */
@@ -830,6 +858,68 @@ static bool cg_block_keep(Cg *g, SpNodeId block)
         }
     }
     return true;
+}
+
+/* A required file with only class/method definitions has no top-level
+ * side effects. Its classes are emitted statically by sp_codegen_emit, so a
+ * runtime require is unnecessary; this also keeps serialized NBC files
+ * independent of the in-memory required-file AST registry. Keep the old
+ * runtime path for every other file, including executable top-level code. */
+static bool cg_required_file_is_static(const Cg *g, const SpAstNode *path,
+                                       size_t depth)
+{
+    size_t i;
+
+    if (g == NULL || g->prog == NULL || path == NULL ||
+        path->kind != SP_NODE_STR_LIT || depth > 32) {
+        return false;
+    }
+    for (i = 0; i < g->prog->required_count; i++) {
+        const SpRequiredFile *r = &g->prog->required[i];
+        const SpAstNode *pn;
+        SpNodeId c;
+
+        if (r->path == NULL || r->path->len != path->text_len ||
+            memcmp(r->path->bytes, path->text, path->text_len) != 0) {
+            continue;
+        }
+        if (r->ast == NULL) {
+            return false;
+        }
+        pn = sp_ast_get(r->ast, r->prog);
+        if (pn == NULL) {
+            return false;
+        }
+        for (c = pn->first_child; c != SP_NODE_INVALID;) {
+            const SpAstNode *cn = sp_ast_get(r->ast, c);
+            SpNodeId next;
+
+            if (cn == NULL) {
+                return false;
+            }
+            next = sp_ast_get(r->ast, c)->next_sibling;
+            if (cn->kind == SP_NODE_CLASS_DEF ||
+                cn->kind == SP_NODE_METHOD_DEF) {
+                c = next;
+                continue;
+            }
+            if (cn->kind == SP_NODE_CONTRACT &&
+                cn->op == (uint32_t)SP_TOK_KW_REQUIRE) {
+                SpNodeId e = sp_ast_child(r->ast, cn, 0);
+                const SpAstNode *nested = e != SP_NODE_INVALID
+                    ? sp_ast_get(r->ast, e) : NULL;
+
+                if (nested != NULL && nested->kind == SP_NODE_STR_LIT &&
+                    cg_required_file_is_static(g, nested, depth + 1)) {
+                    c = next;
+                    continue;
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 static bool cg_stmt(Cg *g, SpNodeId id)
@@ -997,6 +1087,11 @@ static bool cg_stmt(Cg *g, SpNodeId id)
                     "clause de contrat hors corps de methode (codegen)");
             return false;
         }
+        if (cg_required_file_is_static(g, en, 0)) {
+            /* Classes are already emitted statically; preserve require's
+             * true result without needing its AST registry at run time. */
+            return cg_op(g, OP_PUSH_TRUE, n) && cg_op(g, OP_POP, n);
+        }
         if (!cg_op(g, OP_PUSH_NIL, n)) {
             return false;
         }
@@ -1040,7 +1135,8 @@ static bool cg_emit_class(Cg *g, SpAst *rast, SpProgram *prog, SpNodeId c)
             size_t ci2;
 
             for (ci2 = 0; ci2 < prog->class_count; ci2++) {
-                if (prog->classes[ci2].node == c) {
+                if (prog->classes[ci2].node == c &&
+                    prog->classes[ci2].ast == rast) {
                     class_idx = (int32_t)ci2;
                     break;
                 }
@@ -1079,7 +1175,8 @@ static bool cg_emit_class(Cg *g, SpAst *rast, SpProgram *prog, SpNodeId c)
                                 * (voir LIM-047) */
                 }
                 for (k = 0; k < prog->method_count; k++) {
-                    if (prog->methods[k].node == m) {
+                    if (prog->methods[k].node == m &&
+                        prog->methods[k].ast == rast) {
                         mi = &prog->methods[k];
                         break;
                     }

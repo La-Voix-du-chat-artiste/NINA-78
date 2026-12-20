@@ -21,6 +21,7 @@
 #include "object.h"
 #include "property.h"
 #include "vector.h"
+#include "bytes.h"
 #include "value.h"
 
 typedef struct {
@@ -580,7 +581,8 @@ static bool bc_send(Bc *b, size_t pc, uint32_t sym, uint32_t argc,
     if (recv.tag == SP_VAL_ARRAY || recv.tag == SP_VAL_STRING ||
         recv.tag == SP_VAL_HASH || recv.tag == SP_VAL_GRAPH || /* CP-49/62 */
         recv.tag == SP_VAL_PROPERTY || /* CP-64 */
-        recv.tag == SP_VAL_VECTOR) { /* CP-78 */
+        recv.tag == SP_VAL_VECTOR || /* CP-78 */
+        recv.tag == SP_VAL_BYTES) {
         SpBuiltinStatus st;
         bool ok = false;
         /* CP-43 : en bytecode, le bloc attaché est passé comme pc */
@@ -1218,6 +1220,21 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 } else {
                     r = sp_value_float(d);
                 }
+            } else if (recv.tag == SP_VAL_BYTES) {
+                SpBytes *bytes = NULL;
+                uint8_t byte = 0;
+
+                if (idx.tag != SP_VAL_INT ||
+                    !sp_value_as_bytes(recv, &bytes) || bytes == NULL) {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "Bytes#[] attend un entier");
+                    return false;
+                }
+                if (sp_bytes_get(bytes, idx.as.integer, &byte) != SP_INDEX_OK) {
+                    r = sp_value_nil();
+                } else {
+                    r = sp_value_int((int64_t)byte);
+                }
             } else if (recv.tag == SP_VAL_STRING) { /* CP-76/77 : String#[] inline (pas de builtin dispatch) */
                 SpString *s = NULL;
 
@@ -1322,6 +1339,27 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                 if (sp_vector_set(vec, idx.as.integer, d) != SP_INDEX_OK) {
                     bc_fail(b, SP_ERR_INDEX, bc_line(b, pc), 0,
                             "index hors bornes (Vector taille %zu)", vec->len);
+                    return false;
+                }
+            } else if (recv.tag == SP_VAL_BYTES) {
+                SpBytes *bytes = NULL;
+
+                if (idx.tag != SP_VAL_INT || val.tag != SP_VAL_INT ||
+                    !sp_value_as_bytes(recv, &bytes) || bytes == NULL) {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "Bytes#[]= attend un entier et un octet");
+                    return false;
+                }
+                if (val.as.integer < 0 || val.as.integer > 255) {
+                    bc_fail(b, SP_ERR_TYPE, bc_line(b, pc), 0,
+                            "Bytes#[]= attend un entier entre 0 et 255");
+                    return false;
+                }
+                if (sp_bytes_set(bytes, idx.as.integer,
+                                 (uint8_t)val.as.integer) != SP_INDEX_OK) {
+                    bc_fail(b, SP_ERR_INDEX, bc_line(b, pc), 0,
+                            "index hors bornes (Bytes taille %zu)",
+                            sp_bytes_length(bytes));
                     return false;
                 }
             } else if (recv.tag != SP_VAL_ARRAY || idx.tag != SP_VAL_INT) {
@@ -1502,7 +1540,10 @@ static bool bc_exec(Bc *b, size_t start_pc, bool stop_at_return,
                     bc_fail(b, SP_ERR_INTERNAL, 0, 0, "classe inconnue (def)");
                     return false;
                 }
-                b->klasses[a1] = sp_class_new(b->arena, a1, sup);
+                if (b->klasses[a1] == NULL) {
+                    b->klasses[a1] = sp_class_new(
+                        b->arena, b->prog->classes[a1].name, sup);
+                }
                 if (b->klasses[a1] == NULL) {
                     bc_fail(b, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (def class)");
                     return false;
@@ -1618,6 +1659,32 @@ bool sp_bc_run_ex(SpArena *arena, SpDiag *diag, SpBytecode *bc,
     if (b.klasses == NULL && prog->class_count > 0) {
         sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0, "arene (klasses)");
         return false;
+    }
+    /* Class metadata is static, just as in the AST evaluator. Required
+     * files are emitted after the main statements, so waiting for
+     * OP_DEF_CLASS would leave OP_NEW with NULL class slots. */
+    {
+        size_t k;
+
+        for (k = 0; k < prog->class_count; k++) {
+            int32_t sup = prog->classes[k].super;
+            SpClass *parent = NULL;
+
+            if (sup >= 0) {
+                if ((size_t)sup >= k) {
+                    sp_diag_set(diag, SP_ERR_INTERNAL, 0, 0,
+                                "ordre de classes incoherent (bytecode)");
+                    return false;
+                }
+                parent = b.klasses[sup];
+            }
+            b.klasses[k] = sp_class_new(arena, prog->classes[k].name, parent);
+            if (b.klasses[k] == NULL) {
+                sp_diag_set(diag, SP_ERR_OUT_OF_MEMORY, 0, 0,
+                            "arene (classes bytecode)");
+                return false;
+            }
+        }
     }
     sp_eval_set_prog_context(prog, &b.klasses); /* CP-74 : require */
     /* classe racine Object + objet principal */
