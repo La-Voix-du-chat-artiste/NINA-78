@@ -1,0 +1,238 @@
+# writer_checker.nina — client IMAP autonome du gate N3 : STORE, SEARCH,
+# UID, EXPUNGE, EXPIRE/READ-ONLY, CREATE/RENAME/DELETE, SUBSCRIBE/LSUB,
+# NAMESPACE, CLOSE/UNSELECT.
+# Usage: writer_checker.nina <port>
+
+class WriterChecker
+  def initialize(port)
+    @port = port
+    @checks = 0
+    @tag = 0
+  end
+
+  def find(s, needle, start)
+    n = needle.length
+    i = start
+    while i <= s.length - n
+      j = 0
+      ok = true
+      while j < n
+        if s[i + j] != needle[j]
+          ok = false
+          j = n
+        else
+          j = j + 1
+        end
+      end
+      if ok
+        return i
+      end
+      i = i + 1
+    end
+    return -1
+  end
+
+  def starts(s, p)
+    if p.length > s.length
+      return false
+    end
+    i = 0
+    while i < p.length
+      if s[i] != p[i]
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  def substr(s, start, len)
+    if start < 0
+      start = 0
+    end
+    if len < 0
+      len = 0
+    end
+    if start + len > s.length
+      len = s.length - start
+    end
+    out = ""
+    i = 0
+    while i < len
+      out = out + s[start + i]
+      i = i + 1
+    end
+    return out
+  end
+
+  def strip_eol(s)
+    out = s
+    if out.length > 0 && out[out.length - 1] == "\n"
+      out = self.substr(out, 0, out.length - 1)
+    end
+    if out.length > 0 && out[out.length - 1] == "\r"
+      out = self.substr(out, 0, out.length - 1)
+    end
+    return out
+  end
+
+  def read_line
+    out = ""
+    done = false
+    while !done
+      ch = tcp_read(@fd, 1)
+      if ch == nil || ch.length == 0
+        done = true
+      else
+        out = out + ch
+        if ch == "\n"
+          done = true
+        end
+      end
+    end
+    return self.strip_eol(out)
+  end
+
+  def next_tag
+    @tag = @tag + 1
+    return "w" + to_s(@tag)
+  end
+
+  def cmd(line)
+    tag = self.next_tag()
+    tcp_write(@fd, tag + " " + line + "\r\n")
+    lines = []
+    done = false
+    while !done
+      raw = self.read_line()
+      if raw.length == 0
+        done = true
+      else
+        lines.push(raw)
+        if self.starts(raw, tag + " ")
+          done = true
+        end
+      end
+    end
+    return [tag, lines]
+  end
+
+  def joined(lines)
+    out = ""
+    i = 0
+    while i < lines.length
+      out = out + lines[i] + "\n"
+      i = i + 1
+    end
+    return out
+  end
+
+  def check(ok, label)
+    @checks = @checks + 1
+    if !ok
+      puts("FAIL " + label)
+      exit(1)
+    end
+  end
+
+  def ok_line(pair)
+    tag = pair[0]
+    lines = pair[1]
+    i = 0
+    while i < lines.length
+      if self.starts(lines[i], tag + " OK")
+        return true
+      end
+      i = i + 1
+    end
+    return false
+  end
+
+  def run
+    @fd = tcp_connect("127.0.0.1", @port)
+    greet = self.read_line()
+    self.check(self.find(greet, "OK", 0) >= 0, "greeting")
+    p = self.cmd("LOGIN \"ada@example.net\" \"s3cret\"")
+    self.check(self.ok_line(p), "login")
+    p = self.cmd("SELECT INBOX")
+    all = self.joined(p[1])
+    self.check(self.find(all, "12 EXISTS", 0) >= 0, "select exists")
+    p = self.cmd("STATUS INBOX (UNSEEN MESSAGES)")
+    self.check(self.find(self.joined(p[1]), "UNSEEN 11", 0) >= 0, "unseen before")
+    p = self.cmd("STORE 1 +FLAGS (\\Seen)")
+    self.check(self.ok_line(p), "store ok")
+    p = self.cmd("STATUS INBOX (UNSEEN)")
+    self.check(self.find(self.joined(p[1]), "UNSEEN 10", 0) >= 0, "unseen after")
+    p = self.cmd("STORE 2 +FLAGS.SILENT (\\Flagged)")
+    all = self.joined(p[1])
+    self.check(self.find(all, " OK", 0) >= 0, "store silent ok")
+    p = self.cmd("FETCH 2 (FLAGS)")
+    self.check(self.find(self.joined(p[1]), "\\Flagged", 0) >= 0, "flag set")
+    p = self.cmd("STORE 2 -FLAGS (\\Flagged)")
+    self.check(self.ok_line(p), "store remove ok")
+    p = self.cmd("SEARCH UNSEEN")
+    self.check(self.find(self.joined(p[1]), "* SEARCH 2 3 4 5 6 7 8 9 10 11", 0) >= 0, "search unseen")
+    p = self.cmd("UID SEARCH SUBJECT \"Weekly status 3\"")
+    all = self.joined(p[1])
+    self.check(self.find(all, "* SEARCH 3", 0) >= 0, "uid search subject")
+    p = self.cmd("SEARCH SINCE 29-Sep-2026")
+    self.check(self.find(self.joined(p[1]), "* SEARCH 1 2 3 4 5 6 7 8 9 10 11 12", 0) >= 0, "search since")
+    p = self.cmd("SEARCH UNSEEN SINCE 29-Sep-2026")
+    self.check(self.find(self.joined(p[1]), "* SEARCH 2 3 4 5 6 7 8 9 10 11", 0) >= 0, "search combined")
+    p = self.cmd("SEARCH NOT SEEN")
+    self.check(self.find(self.joined(p[1]), "* SEARCH 2 3 4 5 6 7 8 9 10 11", 0) >= 0, "search not seen")
+    p = self.cmd("UID FETCH 1 (UID FLAGS)")
+    all = self.joined(p[1])
+    self.check(self.find(all, "UID 1", 0) >= 0, "uid fetch")
+    p = self.cmd("EXAMINE INBOX")
+    self.check(self.ok_line(p), "examine ok")
+    p = self.cmd("STORE 1 +FLAGS (\\Deleted)")
+    self.check(self.find(self.joined(p[1]), "NO", 0) >= 0, "examine read-only store")
+    p = self.cmd("SELECT INBOX")
+    self.check(self.ok_line(p), "reselect")
+    p = self.cmd("CREATE Archive")
+    self.check(self.ok_line(p), "create")
+    p = self.cmd("LIST \"\" \"*\"")
+    self.check(self.find(self.joined(p[1]), "\"Archive\"", 0) >= 0, "list archive")
+    p = self.cmd("RENAME Archive Archive2")
+    self.check(self.ok_line(p), "rename")
+    p = self.cmd("SUBSCRIBE INBOX")
+    self.check(self.ok_line(p), "subscribe")
+    p = self.cmd("LSUB \"\" \"*\"")
+    self.check(self.find(self.joined(p[1]), "INBOX", 0) >= 0, "lsub")
+    p = self.cmd("UNSUBSCRIBE INBOX")
+    self.check(self.ok_line(p), "unsubscribe")
+    p = self.cmd("SUBSCRIBE INBOX")
+    self.check(self.ok_line(p), "resubscribe")
+    p = self.cmd("DELETE Archive2")
+    self.check(self.ok_line(p), "delete")
+    p = self.cmd("NAMESPACE")
+    all = self.joined(p[1])
+    self.check(self.find(all, "NAMESPACE", 0) >= 0, "namespace")
+    p = self.cmd("UID STORE 4 +FLAGS (\\Deleted)")
+    self.check(self.ok_line(p), "uid store deleted")
+    p = self.cmd("EXPUNGE")
+    all = self.joined(p[1])
+    self.check(self.find(all, "EXPUNGE", 0) >= 0, "expunge untagged")
+    p = self.cmd("STATUS INBOX (MESSAGES)")
+    self.check(self.find(self.joined(p[1]), "MESSAGES 11", 0) >= 0, "messages 11")
+    p = self.cmd("UNSELECT")
+    self.check(self.ok_line(p), "unselect")
+    p = self.cmd("CLOSE")
+    all = self.joined(p[1])
+    self.check(self.find(all, "NO", 0) >= 0, "close not selected")
+    p = self.cmd("SELECT INBOX")
+    self.check(self.ok_line(p), "select again")
+    p = self.cmd("CLOSE")
+    self.check(self.ok_line(p), "close ok")
+    p = self.cmd("LOGOUT")
+    self.check(self.find(self.joined(p[1]), "BYE", 0) >= 0, "logout")
+    tcp_close(@fd)
+    puts("PASS " + to_s(@checks) + " checks")
+    exit(0)
+  end
+end
+
+a = args()
+wc = WriterChecker.new(a[0].to_i)
+wc.run()

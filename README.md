@@ -97,6 +97,7 @@ yields. Honest caveats are documented, not hidden: `docs/limitations.md`.
 
 ```sh
 make            # build/NINA-78 + build/libNINA-78.a
+make NINA78_TLS=1       # TLS optionnel (OpenSSL systeme) : STARTTLS + tls_*
 make test               # unit + safety + CLI tests
 make test-asan          # same under ASan/UBSan/LSan
 make fuzz               # libFuzzer harnesses for lexer/parser/eval

@@ -1,0 +1,220 @@
+# fetcher.nina — synchronisation IMAP upstream (LOGIN -> SELECT ->
+# UID FETCH incremental -> drain FlagWrite -> LOGOUT), reset UIDVALIDITY,
+# et logique de synchronisation partagee par `sync` et les enfants forkes
+# de `serve`.
+
+class Fetcher
+  invariant mime_present: @mime != nil
+
+  def initialize
+    @mime = MimeParser.new
+    @text = Text.new
+  end
+
+  def has_flag(flags, want)
+    if flags == nil
+      return false
+    end
+    i = 0
+    up_want = to_upper(want)
+    while i < flags.length
+      if to_upper(flags[i]) == up_want
+        return true
+      end
+      i = i + 1
+    end
+    return false
+  end
+
+  def clean_flags(flags)
+    out = []
+    if flags != nil
+      i = 0
+      while i < flags.length
+        if flags[i] != "\\Recent"
+          out.push(flags[i])
+        end
+        i = i + 1
+      end
+    end
+    return out
+  end
+
+  def sync_once(store, email, host, port)
+    mb = store.mailbox_get(email)
+    if mb == nil
+      puts("sync: unknown mailbox " + email)
+      return false
+    end
+    if mb["fetch_enabled"] != "1"
+      puts("sync: fetch disabled for " + email)
+      return false
+    end
+    pass = store.decrypt_upstream_password(email)
+    if pass == nil || pass.length == 0
+      puts("sync: no upstream credentials for " + email)
+      return false
+    end
+    client = ImapClient.new(host, port)
+    tls_mode = env("NINAPS_UPSTREAM_TLS")
+    ca_file = env("NINAPS_UPSTREAM_CA_FILE")
+    if tls_mode == "tls"
+      if !client.connect_tls(ca_file)
+        puts("sync: tls connect failed: " + tls_last_error())
+        return false
+      end
+    else
+      if !client.connect()
+        puts("sync: connect failed")
+        return false
+      end
+      if tls_mode == "starttls"
+        if !client.starttls(ca_file)
+          puts("sync: starttls failed: " + tls_last_error())
+          return false
+        end
+      end
+    end
+    if !client.login(email, pass)
+      puts("sync: login failed")
+      client.logout()
+      return false
+    end
+    sel = client.select("INBOX")
+    if sel["ok"] != true
+      puts("sync: select failed")
+      client.logout()
+      return false
+    end
+    store.reload
+    canon = store.find_folder(email, "INBOX")
+    if canon == nil
+      canon = store.ensure_inbox(email)
+    end
+    f = store.folder_get(email, canon)
+    stored_uv = f["uidvalidity"]
+    last = f["last_upstream_uid"]
+    if last == nil || last < 0
+      last = 0
+    end
+    before = store.messages(email, canon).length
+    up_uv = sel["uidvalidity"]
+    if before > 0 || last > 0
+      if up_uv > 0 && up_uv != stored_uv
+        puts("resetting INBOX uidvalidity " + to_s(up_uv))
+        store.clear_flag_writes(email, canon)
+        store.wipe_folder_messages(email, canon)
+        store.folder_set(email, canon, "uidnext", 1)
+        store.folder_set(email, canon, "last_upstream_uid", 0)
+        store.folder_set(email, canon, "uidvalidity", up_uv)
+        last = 0
+      end
+    else
+      if up_uv > 0 && up_uv != stored_uv
+        store.folder_set(email, canon, "uidvalidity", up_uv)
+      end
+      last = 0
+    end
+    store.folder_set(email, canon, "upstream_mapped", "1")
+    count = 0
+    batch_start = last + 1
+    up_next = sel["uidnext"]
+    limit = -1
+    if up_next != nil && up_next > 0
+      limit = up_next - 1
+    end
+    more = true
+    if limit >= 0 && batch_start > limit
+      more = false
+    end
+    while more
+      batch_stop = batch_start + 99
+      if limit >= 0 && batch_stop > limit
+        batch_stop = limit
+      end
+      fetched = client.uid_fetch_range(batch_start, batch_stop)
+      if fetched == nil
+        puts("sync: uid fetch failed")
+        client.logout()
+        return false
+      end
+      if fetched.length > 0
+        i = 0
+        while i < fetched.length
+          msg = fetched[i]
+          raw = msg["raw"]
+          if raw != nil
+            parsed = @mime.parse(raw)
+            flags_in = msg["flags"]
+            recent = self.has_flag(flags_in, "\\Recent")
+            flags = self.clean_flags(flags_in)
+            uid = msg["uid"]
+            if uid == nil || uid <= 0
+              uid = nil
+            end
+            opts = {
+              "flags" => flags,
+              "recent" => recent,
+              "raw" => raw,
+              "size" => raw.length,
+              "upstream" => true
+            }
+            if uid != nil
+              opts["uid"] = uid
+            end
+            idate = msg["internal_date"]
+            if idate != nil && idate.length > 0
+              opts["internal_date"] = idate
+              opts["internal_ts"] = @mime.parse_imap_date(idate)
+            else
+              d0 = @mime.now_imap_date()
+              opts["internal_date"] = d0
+              opts["internal_ts"] = @mime.parse_imap_date(d0)
+            end
+            store.insert_parsed(email, canon, parsed, opts)
+            count = count + 1
+          end
+          i = i + 1
+        end
+      end
+      # Avance toujours d'une fenetre complete : un UID FETCH par plage
+      # retourne tout ce qui existe dans [batch_start, batch_stop], meme si
+      # la fenetre est vide (trou de UID). On ne s'arrete qu'a UIDNEXT-1
+      # lorsqu'il est connu, sinon apres la premiere fenetre vide.
+      batch_start = batch_stop + 1
+      if limit >= 0
+        if batch_start > limit
+          more = false
+        end
+      elsif fetched.length == 0
+        more = false
+      end
+    end
+    puts(to_s(count) + " messages fetched")
+    ff = store.folder_get(email, canon)
+    if ff != nil
+      puts("uidnext=" + to_s(ff["uidnext"]))
+    end
+    # Drain de la file FlagWrite (snapshot le plus recent par UID).
+    rows = store.flag_writes(email, canon)
+    ri = 0
+    while ri < rows.length
+      row = rows[ri]
+      uid = row["uid"]
+      flags = row["flags"]
+      if flags == nil
+        flags = []
+      end
+      if client.uid_store(uid, flags)
+        store.drain_flag_write(email, canon, uid)
+        puts("flag write drained for uid " + to_s(uid))
+      else
+        store.bump_flag_write_attempts(email, canon, uid)
+        puts("flag write failed for uid " + to_s(uid))
+      end
+      ri = ri + 1
+    end
+    client.logout()
+    return true
+  end
+end

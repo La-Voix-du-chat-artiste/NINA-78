@@ -1,0 +1,258 @@
+# imap_parser.nina — parseur wire IMAP (RFC 3501) : tokens, quoted
+# strings avec espaces/echappements, listes parenthesees, sets, litteraux.
+# Autonome (concatene aussi avec fake_upstream sans store.nina).
+
+class ImapParser
+  # Tokenisation ecrite en NINA (pas parse_tokens) : les parentheses ne
+  # sont detachees qu'hors guillemets, les echappements \" et \\ sont
+  # respectes, et un atome entre crochets (BODY.PEEK[HEADER.FIELDS (X)])
+  # reste un seul token, espaces inclus.
+  # Tokenisation native C (parse_imap_tokens) : parentheses separees hors
+  # guillemets, atomes [...] preserves, chaines vides conservees. Le
+  # parseur C evite d'exploser SP_ACTOR_STEP_BUDGET par session.
+  def tokenize(line)
+    if line == nil
+      return []
+    end
+    return parse_imap_tokens(line)
+  end
+
+  def parse_line(line)
+    if line == nil
+      return nil
+    end
+    toks = self.tokenize(line)
+    if toks.length < 2
+      return nil
+    end
+    tag = toks[0]
+    verb = toks[1]
+    args = []
+    depth = 0
+    i = 2
+    while i < toks.length
+      t = toks[i]
+      if t == "("
+        depth = depth + 1
+        if depth > 32
+          return nil
+        end
+      elsif t == ")"
+        depth = depth - 1
+        if depth < 0
+          return nil
+        end
+      end
+      args.push(t)
+      i = i + 1
+    end
+    if depth != 0
+      return nil
+    end
+    return {"tag" => tag, "verb" => verb, "args" => args}
+  end
+
+  def strip_eol(line)
+    n = line.length
+    if n > 0 && line[n - 1] == "\n"
+      n = n - 1
+    end
+    if n > 0 && line[n - 1] == "\r"
+      n = n - 1
+    end
+    return self.substr_local(line, 0, n)
+  end
+
+  def substr_local(s, start, len)
+    out = ""
+    i = 0
+    while i < len && start + i < s.length
+      out = out + s[start + i]
+      i = i + 1
+    end
+    return out
+  end
+
+  def all_digits(s)
+    if s.length == 0
+      return false
+    end
+    i = 0
+    while i < s.length
+      c = s[i]
+      code = self.cc(c)
+      if code < 48 || code > 57
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  def cc(c)
+    if @codes == nil
+      @codes = {}
+      i = 0
+      while i < 128
+        @codes[char_by_code(i)] = i
+        i = i + 1
+      end
+    end
+    v = @codes[c]
+    if v == nil
+      return 0
+    end
+    return v
+  end
+
+  # parse_set("1:4,7", max) -> Array de valeurs croissantes uniques,
+  # [] si vide, nil si syntaxe invalide.
+  def parse_set(setstr, maxv)
+    if setstr == nil || setstr.length == 0
+      return nil
+    end
+    parts = setstr.split(",")
+    seen = {}
+    out = []
+    i = 0
+    while i < parts.length
+      part = parts[i]
+      if part.length == 0
+        return nil
+      end
+      rp = part.split(":")
+      if rp.length > 2
+        return nil
+      end
+      a = rp[0]
+      b = a
+      if rp.length == 2
+        b = rp[1]
+      end
+      if a == "*" && b == "*" && rp.length == 1
+        lo = 1
+        hi = maxv
+      elsif a == "*" || b == "*"
+        if rp.length != 2
+          return nil
+        end
+        if a == "*" && b == "*"
+          lo = 1
+          hi = maxv
+        elsif a == "*"
+          if !self.all_digits(b)
+            return nil
+          end
+          bv = b.to_i
+          if bv <= 0
+            return nil
+          end
+          lo = maxv
+          hi = bv
+          if lo > hi
+            tmp = lo
+            lo = hi
+            hi = tmp
+          end
+        else
+          if !self.all_digits(a)
+            return nil
+          end
+          av = a.to_i
+          if av <= 0
+            return nil
+          end
+          lo = av
+          hi = maxv
+        end
+      else
+        if !self.all_digits(a) || !self.all_digits(b)
+          return nil
+        end
+        av = a.to_i
+        bv = b.to_i
+        if av <= 0 || bv <= 0
+          return nil
+        end
+        lo = av
+        hi = bv
+        if lo > hi
+          tmp = lo
+          lo = hi
+          hi = tmp
+        end
+      end
+      if lo < 1
+        lo = 1
+      end
+      if hi > maxv
+        hi = maxv
+      end
+      if lo <= hi
+        v = lo
+        while v <= hi
+          vk = to_s(v)
+          if seen[vk] == nil
+            seen[vk] = true
+            out.push(v)
+          end
+          v = v + 1
+        end
+      end
+      i = i + 1
+    end
+    # tri croissant (insertion)
+    j = 1
+    while j < out.length
+      key = out[j]
+      k = j - 1
+      while k >= 0 && out[k] > key
+        out[k + 1] = out[k]
+        k = k - 1
+      end
+      out[k + 1] = key
+      j = j + 1
+    end
+    return out
+  end
+
+  # ligne se terminant par {n} / {n+} -> hash ou nil
+  def literal_info(line)
+    # Fast path : la quasi-totalite des commandes n'a pas de litteral.
+    if line.split("{").length <= 1
+      return nil
+    end
+    l = self.strip_eol(line)
+    n = l.length
+    if n < 3 || l[n - 1] != "}"
+      return nil
+    end
+    lb = -1
+    i = n - 2
+    while i >= 0
+      if l[i] == "{"
+        lb = i
+        i = -1
+      else
+        i = i - 1
+      end
+    end
+    if lb < 0
+      return nil
+    end
+    inner = self.substr_local(l, lb + 1, n - lb - 2)
+    non_sync = false
+    if inner.length > 0 && inner[inner.length - 1] == "+"
+      non_sync = true
+      inner = self.substr_local(inner, 0, inner.length - 1)
+    end
+    if !self.all_digits(inner)
+      return nil
+    end
+    return {
+      "n" => inner.to_i,
+      "non_sync" => non_sync,
+      "prefix" => self.substr_local(l, 0, lb)
+    }
+  end
+end

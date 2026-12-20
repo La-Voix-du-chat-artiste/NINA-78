@@ -1,0 +1,5 @@
+---
+triple:          'arm64-apple-darwin'
+binary-path:     'build-macos/native_gfx_macos'
+relocations:     []
+...

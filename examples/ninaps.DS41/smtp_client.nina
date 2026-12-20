@@ -1,0 +1,109 @@
+# smtp_client.nina — client SMTP autonome du gate N2 : EHLO, MAIL, RCPT,
+# DATA (message "Weekly status" vers ada@example.net), QUIT.
+# Usage: smtp_client.nina <port>
+
+class SmtpClient
+  def initialize(port)
+    @port = port
+    @checks = 0
+  end
+
+  def starts(s, p)
+    if p.length > s.length
+      return false
+    end
+    i = 0
+    while i < p.length
+      if s[i] != p[i]
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  def substr(s, start, len)
+    out = ""
+    i = 0
+    while i < len && start + i < s.length
+      out = out + s[start + i]
+      i = i + 1
+    end
+    return out
+  end
+
+  def read_line
+    out = ""
+    done = false
+    while !done
+      ch = tcp_read(@fd, 1)
+      if ch == nil || ch.length == 0
+        done = true
+      else
+        out = out + ch
+        if ch == "\n"
+          done = true
+        end
+      end
+    end
+    return out
+  end
+
+  def expect(code)
+    line = self.read_line()
+    @checks = @checks + 1
+    if !self.starts(line, code)
+      puts("FAIL expected " + code + " got " + line)
+      exit(1)
+    end
+    return line
+  end
+
+  def send_line(s)
+    tcp_write(@fd, s + "\r\n")
+  end
+
+  def run
+    @fd = tcp_connect("127.0.0.1", @port)
+    self.expect("220 ")
+    self.send_line("EHLO tester.example")
+    line = self.read_line()
+    done = false
+    while !done
+      if self.starts(line, "250 ")
+        done = true
+      elsif self.starts(line, "250-")
+        line = self.read_line()
+      else
+        puts("FAIL EHLO reply " + line)
+        exit(1)
+      end
+    end
+    @checks = @checks + 1
+    self.send_line("MAIL FROM:<ada@example.net>")
+    self.expect("250")
+    self.send_line("RCPT TO:<ada@example.net>")
+    self.expect("250")
+    self.send_line("DATA")
+    self.expect("354")
+    self.send_line("Date: Tue, 29 Sep 2026 22:03:10 -0400")
+    self.send_line("From: Ada Lovelace <ada@example.net>")
+    self.send_line("To: Ada Lovelace <ada@example.net>")
+    self.send_line("Subject: Weekly status")
+    self.send_line("Message-ID: <m1@example.net>")
+    self.send_line("Content-Type: text/plain; charset=UTF-8")
+    self.send_line("")
+    self.send_line("Hello from SMTP.")
+    self.send_line(".")
+    self.expect("250")
+    self.send_line("QUIT")
+    self.expect("221")
+    tcp_close(@fd)
+    puts("PASS " + to_s(@checks) + " checks")
+    exit(0)
+  end
+end
+
+a = args()
+cl = SmtpClient.new(a[0].to_i)
+cl.run()

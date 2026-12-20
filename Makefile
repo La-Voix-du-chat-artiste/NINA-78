@@ -28,6 +28,15 @@ LLVM_CFLAGS  :=
 LLVM_LDFLAGS :=
 endif
 
+# CP-82 : TLS optionnel (OpenSSL systeme). Sans NINA78_TLS=1, src/tls.c
+# est compile en stubs et le binaire reste autonome.
+ifeq ($(NINA78_TLS),1)
+TLS_CFLAGS  := $(shell pkg-config --cflags openssl 2>/dev/null) -DSP_HAVE_TLS=1
+TLS_LDFLAGS := $(shell pkg-config --libs openssl 2>/dev/null || echo -lssl -lcrypto)
+else
+TLS_CFLAGS  :=
+TLS_LDFLAGS :=
+endif
 
 # Optional native macOS backend. The default build remains headless and does
 # not compile or link AppKit. Use a separate BUILD directory for native runs.
@@ -40,7 +49,7 @@ GFX_MACOS_SRC     :=
 GFX_MACOS_CFLAGS  :=
 GFX_MACOS_LDFLAGS :=
 endif
-LINK_LIBS := $(LLVM_LDFLAGS) $(GFX_MACOS_LDFLAGS)
+LINK_LIBS := $(LLVM_LDFLAGS) $(TLS_LDFLAGS) $(GFX_MACOS_LDFLAGS)
 
 LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
              src/ast.c src/parser.c src/resolve.c src/value.c src/object.c \
@@ -50,6 +59,7 @@ LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
              src/graph.c src/masgpack.c src/property.c src/vector.c \
              src/bytes.c src/gfx.c \
              src/aot.c \
+             src/tls.c \
              src/native_arm64.c \
              $(LLVM_SRC) \
              src/crypto/sha256.c src/crypto/pbkdf2.c \
@@ -58,7 +68,7 @@ MAIN_SRC  := src/main.c
 LIB_OBJ   := $(LIB_SRC:src/%.c=$(BUILD)/%.o) $(GFX_MACOS_SRC:src/%.m=$(BUILD)/%.o)
 MAIN_OBJ  := $(BUILD)/main.o
 
-ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP $(LLVM_CFLAGS) $(GFX_MACOS_CFLAGS)
+ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP $(LLVM_CFLAGS) $(TLS_CFLAGS) $(GFX_MACOS_CFLAGS)
 DEPS       := $(wildcard $(BUILD)/*.d)
 
 .PHONY: all test test-asan test-macos check-alloc fuzz test-compilers print-lib-src clean

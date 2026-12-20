@@ -12,6 +12,7 @@
 #include "gfx.h"
 #include "hash.h"
 #include "masgpack.h"
+#include "tls.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -20,6 +21,7 @@
 #include <dirent.h> /* CP-75 : list_dir */
 #include <stdio.h>
 #include <sys/stat.h> /* CP-75 : path_kind */
+#include <sys/file.h> /* NINAPS : verrou fichier partage */
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -1352,6 +1354,75 @@ static bool fn_clock_ms(SpBuiltinCtx *x)
     return true;
 }
 
+/* NINAPS : time_now() -> entier : secondes epoch UTC (CLOCK_REALTIME). */
+static bool fn_time_now(SpBuiltinCtx *x)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "time_now: clock_gettime a echoue");
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)ts.tv_sec);
+    return true;
+}
+
+/* NINAPS : file_lock(path) -> fd : flock(LOCK_EX) bloquant sur un
+ * fichier de verrou (cree si absent, mode 0600). */
+static bool fn_file_lock(SpBuiltinCtx *x)
+{
+    SpString *path = NULL;
+    char pbuf[4096];
+    int fd;
+
+    if (!sp_value_as_string(x->args[0], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "file_lock attend une chaine (chemin)");
+        return false;
+    }
+    if (path->len >= sizeof(pbuf)) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "file_lock: chemin trop long");
+        return false;
+    }
+    memcpy(pbuf, path->bytes, path->len);
+    pbuf[path->len] = '\0';
+    fd = open(pbuf, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "file_lock: open a echoue: %s", strerror(errno));
+        return false;
+    }
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "file_lock: flock a echoue: %s", strerror(errno));
+        (void)close(fd);
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)fd);
+    return true;
+}
+
+/* NINAPS : file_unlock(fd) -> bool : deverrouille et ferme le fd. */
+static bool fn_file_unlock(SpBuiltinCtx *x)
+{
+    int64_t fd;
+
+    if (!sp_value_as_int(x->args[0], &fd) || fd < 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "file_unlock attend un descripteur entier >= 0");
+        return false;
+    }
+    (void)flock((int)fd, LOCK_UN);
+    (void)close((int)fd);
+    *x->out = sp_value_bool(true);
+    return true;
+}
+
 /* CP-46 : tcp_poll(fd, timeout_ms) -> bool : poll() en lecture sur le
  * descripteur (accept non bloquant dans la boucle serveur). */
 static bool fn_tcp_poll(SpBuiltinCtx *x)
@@ -1365,6 +1436,10 @@ static bool fn_tcp_poll(SpBuiltinCtx *x)
         sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
                     "tcp_poll attend (descripteur, timeout_ms)");
         return false;
+    }
+    if (sp_tls_is_active((int)fd) && sp_tls_pending((int)fd) > 0) {
+        *x->out = sp_value_bool(true);
+        return true;
     }
     pfd.fd = (int)fd;
     pfd.events = POLLIN;
@@ -2238,11 +2313,15 @@ static bool fn_graph_open(SpBuiltinCtx *x)
             }
         }
         (void)fclose(f);
-        if (len > 0 &&
-            !sp_graph_wal_replay(x->arena, g, buf, len)) {
-            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
-                        "Graph.open: WAL corrompu ou tronque");
-            return false;
+        if (len > 0) {
+            if (!sp_graph_wal_replay(x->arena, g, buf, len)) {
+                sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                            "Graph.open: WAL corrompu ou tronque");
+                return false;
+            }
+            /* Le WAL contient des deltas absents du snapshot : un
+             * checkpoint doit pouvoir compacter snapshot + WAL. */
+            g->dirty = 1;
         }
     }
     /* CP-71 : scan du .ghist -> génération / watermark */
@@ -3558,37 +3637,22 @@ static bool fn_tcp_listen(SpBuiltinCtx *x)
     return true;
 }
 
-/* tcp_connect(host, port) -> descripteur connecté (entier, bloquant). */
-static bool fn_tcp_connect(SpBuiltinCtx *x)
+/* Connexion TCP brute partagee par tcp_connect et tls_connect. */
+static bool tcp_connect_raw(const char *hbuf, int64_t port, int *out_fd,
+                            SpDiag *diag, uint32_t line, uint32_t col)
 {
-    SpString *host = NULL;
-    int64_t port = 0;
-    char hbuf[256];
     char pbuf[8];
     struct addrinfo hints;
     struct addrinfo *res = NULL;
     struct addrinfo *ai;
     int fd = -1;
 
-    if (!sp_value_as_string(x->args[0], &host) || host == NULL ||
-        host->len >= sizeof(hbuf)) {
-        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
-                    "tcp_connect attend une chaine host");
-        return false;
-    }
-    if (!sp_value_as_int(x->args[1], &port) || port <= 0 || port > 65535) {
-        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
-                    "tcp_connect attend un port (1..65535)");
-        return false;
-    }
-    memcpy(hbuf, host->bytes, host->len);
-    hbuf[host->len] = '\0';
     snprintf(pbuf, sizeof(pbuf), "%lld", (long long)port);
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(hbuf, pbuf, &hints, &res) != 0) {
-        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+        sp_diag_set(diag, SP_ERR_IO, line, col,
                     "getaddrinfo(%s) a echoue", hbuf);
         return false;
     }
@@ -3605,9 +3669,37 @@ static bool fn_tcp_connect(SpBuiltinCtx *x)
     }
     freeaddrinfo(res);
     if (fd < 0) {
-        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
-                    "connect(%s:%lld) a echoue : %s", hbuf, (long long)port,
-                    strerror(errno));
+        sp_diag_set(diag, SP_ERR_IO, line, col,
+                    "connect(%s:%lld) a echoue : %s", hbuf,
+                    (long long)port, strerror(errno));
+        return false;
+    }
+    *out_fd = fd;
+    return true;
+}
+
+/* tcp_connect(host, port) -> descripteur connecté (entier, bloquant). */
+static bool fn_tcp_connect(SpBuiltinCtx *x)
+{
+    SpString *host = NULL;
+    int64_t port = 0;
+    char hbuf[256];
+    int fd = -1;
+
+    if (!sp_value_as_string(x->args[0], &host) || host == NULL ||
+        host->len >= sizeof(hbuf)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tcp_connect attend une chaine host");
+        return false;
+    }
+    if (!sp_value_as_int(x->args[1], &port) || port <= 0 || port > 65535) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tcp_connect attend un port (1..65535)");
+        return false;
+    }
+    memcpy(hbuf, host->bytes, host->len);
+    hbuf[host->len] = '\0';
+    if (!tcp_connect_raw(hbuf, port, &fd, x->diag, x->line, x->col)) {
         return false;
     }
     if (reactor_on(x)) {
@@ -3670,24 +3762,37 @@ static bool fn_tcp_read(SpBuiltinCtx *x)
                     SP_TCP_READ_MAX);
         return false;
     }
-    for (;;) {
-        n = read(cfd, buf, (size_t)max);
-        if (n >= 0) {
-            break;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            if (reactor_on(x) && !io_yield(x, cfd, POLLIN)) {
-                return false; /* yield : message re-joué plus tard */
+    {
+        int tls = sp_tls_is_active(cfd);
+
+        for (;;) {
+            if (tls) {
+                n = sp_tls_read(cfd, buf, (size_t)max);
+            } else {
+                n = read(cfd, buf, (size_t)max);
             }
-            continue; /* main hors acteur : poll bloquant puis retry */
+            if (n >= 0) {
+                break;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (reactor_on(x) && !io_yield(x, cfd, POLLIN)) {
+                    return false; /* yield : message re-joué plus tard */
+                }
+                continue; /* main hors acteur : poll bloquant puis retry */
+            }
+            if (errno == ECONNRESET || errno == EPIPE) {
+                n = 0; /* ISS-057 : reset client = EOF, pas un crash */
+                break;
+            }
+            if (tls) {
+                sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                            "%s", sp_tls_last_error());
+            } else {
+                sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                            "read() a echoue : %s", strerror(errno));
+            }
+            return false;
         }
-        if (errno == ECONNRESET || errno == EPIPE) {
-            n = 0; /* ISS-057 : reset client = EOF, pas un crash */
-            break;
-        }
-        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
-                    "read() a echoue : %s", strerror(errno));
-        return false;
     }
     if (!sp_string_from_bytes(x->arena, buf, (size_t)n, &s)) {
         sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
@@ -3713,24 +3818,38 @@ static bool fn_tcp_write(SpBuiltinCtx *x)
                     "tcp_write attend une chaine");
         return false;
     }
-    while (off < s->len) {
-        ssize_t n = write(cfd, s->bytes + off, s->len - off);
+    {
+        int tls = sp_tls_is_active(cfd);
 
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (reactor_on(x) && !io_yield(x, cfd, POLLOUT)) {
-                return false; /* yield : message re-joué plus tard */
+        while (off < s->len) {
+            ssize_t n;
+
+            if (tls) {
+                n = sp_tls_write(cfd, s->bytes + off, s->len - off);
+            } else {
+                n = write(cfd, s->bytes + off, s->len - off);
             }
-            continue; /* main hors acteur : poll bloquant puis retry */
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (reactor_on(x) && !io_yield(x, cfd, POLLOUT)) {
+                    return false; /* yield : message re-joué plus tard */
+                }
+                continue; /* main hors acteur : poll bloquant puis retry */
+            }
+            if (n < 0 && (errno == ECONNRESET || errno == EPIPE)) {
+                break; /* ISS-057 : reset client = fin de connexion, pas un crash */
+            }
+            if (n <= 0) {
+                if (tls) {
+                    sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                                "%s", sp_tls_last_error());
+                } else {
+                    sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                                "write() a echoue : %s", strerror(errno));
+                }
+                return false;
+            }
+            off += (size_t)n;
         }
-        if (n < 0 && (errno == ECONNRESET || errno == EPIPE)) {
-            break; /* ISS-057 : reset client = fin de connexion, pas un crash */
-        }
-        if (n <= 0) {
-            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
-                        "write() a echoue : %s", strerror(errno));
-            return false;
-        }
-        off += (size_t)n;
     }
     *x->out = sp_value_int((int64_t)off);
     return true;
@@ -3744,8 +3863,157 @@ static bool fn_tcp_close(SpBuiltinCtx *x)
     if (!fd_arg(x, 0, &fd)) {
         return false;
     }
+    sp_tls_close(fd);
     (void)close(fd);
     *x->out = sp_value_nil();
+    return true;
+}
+
+/* CP-82 : builtins TLS optionnels. Les echecs de handshake/verification
+ * ne sont pas des erreurs fatales du VM : ils renvoient -1/false et le
+ * message est lisible via tls_last_error(). */
+static bool tls_path_arg(SpBuiltinCtx *x, size_t i, char *buf, size_t cap)
+{
+    SpString *s = NULL;
+
+    if (!sp_value_as_string(x->args[i], &s) || s == NULL ||
+        s->len >= cap) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "argument chemin TLS invalide");
+        return false;
+    }
+    memcpy(buf, s->bytes, s->len);
+    buf[s->len] = '\0';
+    return true;
+}
+
+static bool fn_tls_available(SpBuiltinCtx *x)
+{
+    *x->out = sp_value_bool(sp_tls_available() != 0);
+    return true;
+}
+
+static bool fn_tls_server_new(SpBuiltinCtx *x)
+{
+    char cert[4096];
+    char key[4096];
+    int handle;
+
+    if (!tls_path_arg(x, 0, cert, sizeof(cert)) ||
+        !tls_path_arg(x, 1, key, sizeof(key))) {
+        return false;
+    }
+    handle = sp_tls_server_new(cert, key);
+    *x->out = sp_value_int((int64_t)handle);
+    return true;
+}
+
+static bool fn_tls_accept(SpBuiltinCtx *x)
+{
+    int64_t ctx = 0;
+    int fd = -1;
+    int res;
+
+    if (!sp_value_as_int(x->args[0], &ctx) || ctx < 0 ||
+        ctx > INT_MAX) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tls_accept attend un contexte serveur >= 0");
+        return false;
+    }
+    if (!fd_arg(x, 1, &fd)) {
+        return false;
+    }
+    res = sp_tls_accept((int)ctx, fd);
+    *x->out = sp_value_int((int64_t)res);
+    return true;
+}
+
+static bool fn_tls_connect(SpBuiltinCtx *x)
+{
+    SpString *host = NULL;
+    int64_t port = 0;
+    char hbuf[256];
+    char cabuf[4096];
+    int fd = -1;
+
+    if (!sp_value_as_string(x->args[0], &host) || host == NULL ||
+        host->len >= sizeof(hbuf)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tls_connect attend une chaine host");
+        return false;
+    }
+    if (!sp_value_as_int(x->args[1], &port) || port <= 0 || port > 65535) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tls_connect attend un port (1..65535)");
+        return false;
+    }
+    if (!tls_path_arg(x, 2, cabuf, sizeof(cabuf))) {
+        return false;
+    }
+    memcpy(hbuf, host->bytes, host->len);
+    hbuf[host->len] = '\0';
+    if (!tcp_connect_raw(hbuf, port, &fd, x->diag, x->line, x->col)) {
+        return false;
+    }
+    if (sp_tls_client_start(fd, hbuf, cabuf) != 1) {
+        (void)close(fd);
+        *x->out = sp_value_int((int64_t)-1);
+        return true;
+    }
+    if (reactor_on(x)) {
+        set_nonblock(fd);
+    }
+    *x->out = sp_value_int((int64_t)fd);
+    return true;
+}
+
+static bool fn_tls_starttls(SpBuiltinCtx *x)
+{
+    int fd = -1;
+    char hbuf[256];
+    char cabuf[4096];
+    SpString *host = NULL;
+
+    if (!fd_arg(x, 0, &fd)) {
+        return false;
+    }
+    if (!sp_value_as_string(x->args[1], &host) || host == NULL ||
+        host->len >= sizeof(hbuf)) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "tls_starttls attend une chaine host");
+        return false;
+    }
+    if (!tls_path_arg(x, 2, cabuf, sizeof(cabuf))) {
+        return false;
+    }
+    memcpy(hbuf, host->bytes, host->len);
+    hbuf[host->len] = '\0';
+    *x->out = sp_value_bool(sp_tls_client_start(fd, hbuf, cabuf) == 1);
+    return true;
+}
+
+static bool fn_tls_is_active(SpBuiltinCtx *x)
+{
+    int fd = -1;
+
+    if (!fd_arg(x, 0, &fd)) {
+        return false;
+    }
+    *x->out = sp_value_bool(sp_tls_is_active(fd) != 0);
+    return true;
+}
+
+static bool fn_tls_last_error(SpBuiltinCtx *x)
+{
+    const char *msg = sp_tls_last_error();
+    SpString *s = NULL;
+
+    if (!sp_string_from_bytes(x->arena, msg, strlen(msg), &s)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (tls_last_error)");
+        return false;
+    }
+    *x->out = sp_value_string(s);
     return true;
 }
 
@@ -3998,6 +4266,147 @@ static bool fn_parse_tokens(SpBuiltinCtx *x)
                 !sp_array_push(x->arena, out, sp_value_string(tok))) {
                 sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
                             "budget d'arene epuise (parse_tokens)");
+                return false;
+            }
+        }
+    }
+    *x->out = sp_value_array(out);
+    return true;
+}
+
+/* parse_imap_tokens(line) -> Array<String> : tokénisation IMAP pour
+ * ImapParser (NINAPS). Comme parse_tokens, mais : (1) les parenthèses
+ * hors guillemets deviennent des tokens séparés, (2) un atome entre
+ * crochets (BODY.PEEK[HEADER.FIELDS (SUBJECT)]) reste un seul token,
+ * (3) une chaîne vide "" est conservée (LIST "" "*"), (4) tout est
+ * coupé au premier CR/LF. Implémenté en C pour ne pas exploser le
+ * budget de pas par session (SP_ACTOR_STEP_BUDGET). */
+static bool fn_parse_imap_tokens(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpArray *out = NULL;
+    size_t i = 0;
+    size_t n = 0;
+
+    if (x->argc != 1 || !sp_value_as_string(x->args[0], &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "parse_imap_tokens attend une String");
+        return false;
+    }
+    n = s->len;
+    for (i = 0; i < n; i++) {
+        if (s->bytes[i] == '\r' || s->bytes[i] == '\n') {
+            n = i;
+            break;
+        }
+    }
+    out = sp_array_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (parse_imap_tokens)");
+        return false;
+    }
+    i = 0;
+    while (i < n) {
+        char c = s->bytes[i];
+        if (c == ' ' || c == '\t') {
+            i = i + 1;
+            continue;
+        }
+        if (c == '(' || c == ')') {
+            SpString *p = sp_string_new(x->arena);
+            if (p == NULL || !sp_string_append(x->arena, p, &c, 1) ||
+                !sp_array_push(x->arena, out, sp_value_string(p))) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (parse_imap_tokens)");
+                return false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if (c == '"') {
+            SpString *tok = sp_string_new(x->arena);
+            if (tok == NULL) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (parse_imap_tokens)");
+                return false;
+            }
+            i = i + 1;
+            while (i < n) {
+                c = s->bytes[i];
+                if (c == '\\' && i + 1 < n) {
+                    if (!sp_string_append(x->arena, tok, s->bytes + i + 1, 1)) {
+                        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                                    "budget d'arene epuise (parse_imap_tokens)");
+                        return false;
+                    }
+                    i = i + 2;
+                    continue;
+                }
+                if (c == '"') {
+                    i = i + 1;
+                    break;
+                }
+                if (!sp_string_append(x->arena, tok, s->bytes + i, 1)) {
+                    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                                "budget d'arene epuise (parse_imap_tokens)");
+                    return false;
+                }
+                i = i + 1;
+            }
+            if (!sp_array_push(x->arena, out, sp_value_string(tok))) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (parse_imap_tokens)");
+                return false;
+            }
+            continue;
+        }
+        {
+            SpString *tok = sp_string_new(x->arena);
+            bool in_bracket = false;
+            if (tok == NULL) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (parse_imap_tokens)");
+                return false;
+            }
+            while (i < n) {
+                c = s->bytes[i];
+                if (in_bracket) {
+                    if (!sp_string_append(x->arena, tok, &c, 1)) {
+                        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                                    "budget d'arene epuise (parse_imap_tokens)");
+                        return false;
+                    }
+                    if (c == ']') {
+                        in_bracket = false;
+                    }
+                    i = i + 1;
+                    continue;
+                }
+                if (c == '[') {
+                    in_bracket = true;
+                    if (!sp_string_append(x->arena, tok, &c, 1)) {
+                        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                                    "budget d'arene epuise (parse_imap_tokens)");
+                        return false;
+                    }
+                    i = i + 1;
+                    continue;
+                }
+                if (c == ' ' || c == '\t' || c == '(' || c == ')' || c == '"') {
+                    break;
+                }
+                if (!sp_string_append(x->arena, tok, &c, 1)) {
+                    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                                "budget d'arene epuise (parse_imap_tokens)");
+                    return false;
+                }
+                i = i + 1;
+            }
+            if (tok->len > 0 &&
+                !sp_array_push(x->arena, out, sp_value_string(tok))) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (parse_imap_tokens)");
                 return false;
             }
         }
@@ -5392,11 +5801,27 @@ static const SpBuiltinInfo k_builtins[] = {
     { "tcp_read",    8,  SP_RECV_NONE, 2, 2, fn_tcp_read,    NULL },
     { "tcp_write",   9,  SP_RECV_NONE, 2, 2, fn_tcp_write,   NULL },
     { "tcp_close",   9,  SP_RECV_NONE, 1, 1, fn_tcp_close,   NULL },
+    /* CP-82 : TLS optionnel (stubs sans NINA78_TLS=1). tcp_read/write/
+     * close/poll sont transparents apres upgrade. */
+    { "tls_available", 13, SP_RECV_NONE, 0, 0, fn_tls_available, NULL },
+    { "tls_server_new", 14, SP_RECV_NONE, 2, 2, fn_tls_server_new, NULL },
+    { "tls_accept", 10, SP_RECV_NONE, 2, 2, fn_tls_accept, NULL },
+    { "tls_connect", 11, SP_RECV_NONE, 3, 3, fn_tls_connect, NULL },
+    { "tls_starttls", 12, SP_RECV_NONE, 3, 3, fn_tls_starttls, NULL },
+    { "tls_is_active", 13, SP_RECV_NONE, 1, 1, fn_tls_is_active, NULL },
+    { "tls_last_error", 14, SP_RECV_NONE, 0, 0, fn_tls_last_error, NULL },
+    { "tls_read",   8,  SP_RECV_NONE, 2, 2, fn_tcp_read,    NULL },
+    { "tls_write",  9,  SP_RECV_NONE, 2, 2, fn_tcp_write,   NULL },
+    { "tls_close",  9,  SP_RECV_NONE, 1, 1, fn_tcp_close,   NULL },
     { "tcp_peer_addr", 13, SP_RECV_NONE, 1, 1, fn_tcp_peer_addr, NULL },
     { "shutdown",      8,  SP_RECV_NONE, 0, 0, fn_shutdown,      NULL },
+    { "time_now",      8,  SP_RECV_NONE, 0, 0, fn_time_now,      NULL },
+    { "file_lock",     9,  SP_RECV_NONE, 1, 1, fn_file_lock,     NULL },
+    { "file_unlock",  11,  SP_RECV_NONE, 1, 1, fn_file_unlock,   NULL },
     { "hot_restart",   11, SP_RECV_NONE, 0, 0, fn_hot_restart,   NULL },
     { "token_compare", 13, SP_RECV_NONE, 2, 2, fn_token_compare, NULL },
     { "parse_tokens", 12, SP_RECV_NONE, 1, 1, fn_parse_tokens, NULL },
+    { "parse_imap_tokens", 17, SP_RECV_NONE, 1, 1, fn_parse_imap_tokens, NULL },
     { "to_upper", 8, SP_RECV_NONE, 1, 1, fn_to_upper, NULL },
     { "ord", 3, SP_RECV_NONE, 1, 1, fn_ord, NULL },
     { "char_by_code", 12, SP_RECV_NONE, 1, 1, fn_char_by_code, NULL },

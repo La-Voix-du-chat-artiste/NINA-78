@@ -1,0 +1,2044 @@
+# imap_session.nina — FSM de session IMAP (not_auth / auth / selected),
+# un run() par connexion. Dispatch complet : CAPABILITY, NOOP, LOGOUT,
+# LOGIN, AUTHENTICATE PLAIN, SELECT/EXAMINE, LIST/LSUB, STATUS, FETCH,
+# STORE, SEARCH, EXPUNGE, CLOSE, UNSELECT, COPY, APPEND, CREATE/DELETE/
+# RENAME/SUBSCRIBE/UNSUBSCRIBE, NAMESPACE, ID, IDLE.
+
+class ImapSession
+  invariant state_valid: @state == "not_auth" || @state == "auth" || @state == "selected"
+
+  def initialize(fd, store, tls_ctx)
+    @fd = fd
+    @store = store
+    @parser = ImapParser.new
+    @respond = ImapRespond.new
+    @mime = MimeParser.new
+    @text = Text.new
+    @tls_ctx = tls_ctx
+    @state = "not_auth"
+    @line_too_long = false
+    @timed_out = false
+    @last_activity = 0
+    @email = nil
+    @folder = nil
+    @read_only = false
+    @uid_mode = false
+    @buf = ""
+    @eof = false
+    @closed = false
+    @search_tokens = []
+    @search_pos = 0
+    @search_is_uid = false
+    @search_bad = false
+    @msgs = []
+    @cur_msn = 0
+    @cur_uid = 0
+    @cur_msg = nil
+    @tls_active = false
+    @allow_insecure = false
+    if env("NIMAPS_ALLOW_INSECURE") == "1" || env("NINAPS_ALLOW_INSECURE") == "1"
+      @allow_insecure = true
+    end
+  end
+
+  def activate_tls
+    @tls_active = true
+    true
+  end
+
+  def capability_text
+    base = @respond.capability
+    if !@tls_active && @tls_ctx != nil && @tls_ctx >= 0
+      base = base + " STARTTLS"
+    end
+    if !@tls_active && !@allow_insecure
+      return base + " LOGINDISABLED"
+    end
+    return base
+  end
+
+  def send_raw(s)
+    tcp_write(@fd, s)
+  end
+
+  def send_line(s)
+    tcp_write(@fd, s + "\r\n")
+  end
+
+  def tagged(tag, rest)
+    self.send_line(tag + " " + rest)
+  end
+
+  def close_conn
+    if !@closed
+      @closed = true
+      tcp_close(@fd)
+    end
+  end
+
+  def read_more
+    if @last_activity == 0
+      @last_activity = clock_ms()
+    end
+    got = false
+    while !got && !@eof
+      if tcp_poll(@fd, 1000)
+        got = true
+      elsif clock_ms() - @last_activity > 1800000
+        @timed_out = true
+        @eof = true
+        return
+      end
+    end
+    if !got
+      @eof = true
+      return
+    end
+    data = tcp_read(@fd, 65536)
+    if data.length == 0
+      @eof = true
+    else
+      @buf = @buf + data
+      @last_activity = clock_ms()
+    end
+  end
+
+  # Lignes bornees a 64 Ko (hors litteraux, geres par read_exact).
+  # Extraction via String#split (natif C) pour ne pas consommer le
+  # budget de pas de l'acteur.
+  def read_line
+    @line_too_long = false
+    limit = 65536
+    while true
+      nl = @text.find(@buf, "\n", 0)
+      if nl >= 0
+        if nl + 1 > limit || @line_too_long
+          parts = @buf.split("\n")
+          rest = ""
+          j = 1
+          while j < parts.length
+            if j > 1
+              rest = rest + "\n"
+            end
+            rest = rest + parts[j]
+            j = j + 1
+          end
+          @buf = rest
+          @line_too_long = true
+          return ""
+        end
+        parts = @buf.split("\n")
+        line = parts[0] + "\n"
+        rest = ""
+        j = 1
+        while j < parts.length
+          if j > 1
+            rest = rest + "\n"
+          end
+          rest = rest + parts[j]
+          j = j + 1
+        end
+        @buf = rest
+        return line
+      end
+      if @buf.length > limit
+        @buf = ""
+        @line_too_long = true
+      end
+      if @eof
+        if @timed_out || @line_too_long
+          @buf = ""
+          return nil
+        end
+        if @buf.length > 0
+          line = @buf
+          @buf = ""
+          return line
+        end
+        return nil
+      end
+      self.read_more
+    end
+    return nil
+  end
+
+  def read_exact(n)
+    while @buf.length < n && !@eof
+      self.read_more
+    end
+    if @timed_out || @buf.length < n
+      @buf = ""
+      return nil
+    end
+    if @buf.length == n
+      out = @buf
+      @buf = ""
+      return out
+    end
+    out = @text.substr(@buf, 0, n)
+    @buf = @text.slice_from(@buf, n)
+    return out
+  end
+
+  def discard_bytes(n)
+    rem = n
+    while rem > 0
+      if @buf.length > 0
+        take = @buf.length
+        if take > rem
+          take = rem
+        end
+        @buf = @text.slice_from(@buf, take)
+        rem = rem - take
+      elsif @eof
+        return false
+      else
+        self.read_more
+        if @timed_out
+          return false
+        end
+      end
+    end
+    return true
+  end
+
+  def run
+    @last_activity = clock_ms()
+    self.send_line("* OK [CAPABILITY " + self.capability_text() + "] nimaps 0.3 ready")
+    while !@eof && !@closed
+      line = self.read_line()
+      if @line_too_long
+        self.send_line("* BYE line too long")
+        @closed = true
+      elsif line == nil
+        if @timed_out && !@closed
+          self.send_line("* BYE inactivity timeout")
+        end
+        @eof = true
+      else
+        @last_activity = clock_ms()
+        self.process_line(line, nil)
+      end
+    end
+    self.close_conn
+    return true
+  end
+
+  def process_line(line, forced_literal)
+    lit = nil
+    if forced_literal == nil
+      li = @parser.literal_info(line)
+      if li != nil
+        n = li["n"]
+        if n > 26214400
+          tag = self.first_token(line)
+          if tag != nil
+            self.tagged(tag, "NO [LIMIT] literal too large")
+          end
+          # Litteral non synchronise : le client a deja envoye les octets,
+          # il faut les drainer (borne) pour ne pas desynchroniser le flux.
+          # Litteral synchronise : le client attend notre continuation et
+          # n'enverra rien ; la commande se termine au CRLF deja consomme.
+          if li["non_sync"]
+            if n <= 104857600
+              if !self.discard_bytes(n)
+                self.close_conn()
+                return
+              end
+              self.read_line()
+            else
+              self.close_conn()
+            end
+          end
+          return
+        end
+        if !li["non_sync"]
+          self.send_line("+ Ready for literal data")
+        end
+        data = self.read_exact(n)
+        if data == nil
+          if !@closed
+            self.send_line("* BYE truncated literal")
+          end
+          self.close_conn()
+          return
+        end
+        # consommer le CRLF qui termine la commande apres le litteral
+        tail = self.read_line()
+        if tail == nil || @line_too_long
+          self.close_conn()
+          return
+        end
+        line = li["prefix"]
+        lit = data
+      end
+    else
+      lit = forced_literal
+    end
+    parsed = @parser.parse_line(line)
+    if parsed == nil
+      self.send_line("* BAD invalid command")
+      return
+    end
+    tag = parsed["tag"]
+    verb = to_upper(parsed["verb"])
+    args = parsed["args"]
+    @uid_mode = false
+    if verb == "UID"
+      if args.length == 0
+        self.tagged(tag, "BAD UID needs a subcommand")
+        return
+      end
+      sub = to_upper(args[0])
+      subargs = []
+      i = 1
+      while i < args.length
+        subargs.push(args[i])
+        i = i + 1
+      end
+      @uid_mode = true
+      if sub == "FETCH"
+        self.cmd_fetch(tag, subargs)
+      elsif sub == "STORE"
+        self.cmd_store(tag, subargs)
+      elsif sub == "SEARCH"
+        self.cmd_search(tag, subargs)
+      elsif sub == "EXPUNGE"
+        self.cmd_expunge(tag, subargs, true)
+      elsif sub == "COPY"
+        self.cmd_copy(tag, subargs)
+      else
+        self.tagged(tag, "BAD unknown UID subcommand")
+      end
+      return
+    end
+    if verb == "CAPABILITY"
+      self.cmd_capability(tag)
+    elsif verb == "NOOP"
+      self.tagged(tag, "OK NOOP completed")
+    elsif verb == "CHECK"
+      if @state != "selected"
+        self.tagged(tag, "NO [NOTSELECTED] no folder selected")
+      else
+        self.tagged(tag, "OK CHECK completed")
+      end
+    elsif verb == "LOGOUT"
+      self.send_line("* BYE nimaps signing off")
+      self.tagged(tag, "OK logout complete")
+      self.close_conn
+    elsif verb == "LOGIN"
+      self.cmd_login(tag, args)
+    elsif verb == "AUTHENTICATE"
+      self.cmd_authenticate(tag, args)
+    elsif verb == "SELECT"
+      self.cmd_select(tag, args, false)
+    elsif verb == "EXAMINE"
+      self.cmd_select(tag, args, true)
+    elsif verb == "LIST"
+      self.cmd_list(tag, args, false)
+    elsif verb == "LSUB"
+      self.cmd_list(tag, args, true)
+    elsif verb == "STATUS"
+      self.cmd_status(tag, args)
+    elsif verb == "FETCH"
+      self.cmd_fetch(tag, args)
+    elsif verb == "STORE"
+      self.cmd_store(tag, args)
+    elsif verb == "SEARCH"
+      self.cmd_search(tag, args)
+    elsif verb == "EXPUNGE"
+      self.cmd_expunge(tag, args, false)
+    elsif verb == "CLOSE"
+      self.cmd_close(tag)
+    elsif verb == "UNSELECT"
+      self.cmd_unselect(tag)
+    elsif verb == "COPY"
+      self.cmd_copy(tag, args)
+    elsif verb == "CREATE"
+      self.cmd_create(tag, args)
+    elsif verb == "DELETE"
+      self.cmd_delete(tag, args)
+    elsif verb == "RENAME"
+      self.cmd_rename(tag, args)
+    elsif verb == "SUBSCRIBE"
+      self.cmd_subscribe(tag, args, true)
+    elsif verb == "UNSUBSCRIBE"
+      self.cmd_subscribe(tag, args, false)
+    elsif verb == "NAMESPACE"
+      self.cmd_namespace(tag)
+    elsif verb == "ID"
+      self.cmd_id(tag, args)
+    elsif verb == "APPEND"
+      self.cmd_append(tag, args, lit)
+    elsif verb == "IDLE"
+      self.cmd_idle(tag)
+    elsif verb == "STARTTLS"
+      self.cmd_starttls(tag, args)
+    else
+      self.tagged(tag, "BAD unknown command")
+    end
+  end
+
+  # RFC 3501 §6.2.1 : STARTTLS uniquement en etat non authentifie, sans
+  # argument. L'etat de session est jete et le lecteur repart sur le
+  # socket chiffre (tout octet en clair deja bufferise est ecarte).
+  def cmd_starttls(tag, args)
+    if @tls_active
+      self.tagged(tag, "BAD TLS already active")
+      return
+    end
+    if @tls_ctx == nil || @tls_ctx < 0
+      self.tagged(tag, "NO [UNAVAILABLE] TLS not configured")
+      return
+    end
+    if @state != "not_auth"
+      self.tagged(tag, "BAD STARTTLS only in not authenticated state")
+      return
+    end
+    if args.length > 0
+      self.tagged(tag, "BAD STARTTLS takes no arguments")
+      return
+    end
+    self.tagged(tag, "OK Begin TLS negotiation now")
+    res = tls_accept(@tls_ctx, @fd)
+    if res < 0
+      self.close_conn()
+      return
+    end
+    @tls_active = true
+    @buf = ""
+    @line_too_long = false
+    @timed_out = false
+    @last_activity = clock_ms()
+    @email = nil
+    @folder = nil
+    @read_only = false
+    @uid_mode = false
+    @state = "not_auth"
+  end
+
+  def first_token(line)
+    toks = @parser.tokenize(line)
+    if toks.length == 0
+      return nil
+    end
+    return toks[0]
+  end
+
+  def auth_ok
+    return @state == "auth" || @state == "selected"
+  end
+
+  def cmd_capability(tag)
+    self.send_line("* CAPABILITY " + self.capability_text())
+    self.tagged(tag, "OK CAPABILITY completed")
+  end
+
+  # Transition d'authentification : précondition DbC — la session ne peut
+  # être établie que sur canal TLS ou override lab explicite. Le gate
+  # protocolaire (NO [PRIVACYREQUIRED]) reste en amont dans cmd_login /
+  # cmd_authenticate ; cette précondition protège les appels internes.
+  def establish_session(canon)
+    require secure_login: @tls_active || @allow_insecure
+    @email = canon
+    @state = "auth"
+  end
+
+  def cmd_login(tag, args)
+    if @state != "not_auth"
+      self.tagged(tag, "BAD already authenticated")
+      return
+    end
+    if args.length < 2
+      self.tagged(tag, "BAD LOGIN needs user and password")
+      return
+    end
+    if !@tls_active && !@allow_insecure
+      self.tagged(tag, "NO [PRIVACYREQUIRED] TLS required (set NIMAPS_ALLOW_INSECURE=1 for lab)")
+      return
+    end
+    user = args[0]
+    pass = args[1]
+    ip = tcp_peer_addr(@fd)
+    if @store.rate_is_limited(ip)
+      self.tagged(tag, "NO [UNAVAILABLE] too many failed attempts")
+      return
+    end
+    canon = @store.find_mailbox(user)
+    ok = false
+    if canon != nil
+      ok = @store.verify_client_password(canon, pass)
+    end
+    if !ok
+      @store.rate_failure(ip)
+      self.tagged(tag, "NO [AUTHENTICATIONFAILED] invalid credentials")
+      return
+    end
+    @store.rate_clear(ip)
+    self.establish_session(canon)
+    self.tagged(tag, "OK [CAPABILITY " + self.capability_text() + "] logged in")
+  end
+
+  def cmd_authenticate(tag, args)
+    if @state != "not_auth"
+      self.tagged(tag, "BAD already authenticated")
+      return
+    end
+    if !@tls_active && !@allow_insecure
+      self.tagged(tag, "NO [PRIVACYREQUIRED] TLS required (set NIMAPS_ALLOW_INSECURE=1 for lab)")
+      return
+    end
+    mech = "PLAIN"
+    if args.length > 0
+      mech = to_upper(args[0])
+    end
+    if mech != "PLAIN"
+      self.tagged(tag, "NO [UNAVAILABLE] unsupported mechanism")
+      return
+    end
+    self.send_line("+ ")
+    line = self.read_line()
+    if line == nil
+      return
+    end
+    raw = base64_decode(@text.trim(@parser.strip_eol(line)))
+    # format \0user\0pass
+    parts = []
+    cur = ""
+    i = 0
+    while i < raw.length
+      if raw[i] == char_by_code(0)
+        parts.push(cur)
+        cur = ""
+      else
+        cur = cur + raw[i]
+      end
+      i = i + 1
+    end
+    parts.push(cur)
+    user = ""
+    pass = ""
+    if parts.length >= 3
+      user = parts[1]
+      pass = parts[2]
+    end
+    ip = tcp_peer_addr(@fd)
+    if @store.rate_is_limited(ip)
+      self.tagged(tag, "NO [UNAVAILABLE] too many failed attempts")
+      return
+    end
+    canon = @store.find_mailbox(user)
+    ok = false
+    if canon != nil
+      ok = @store.verify_client_password(canon, pass)
+    end
+    if !ok
+      @store.rate_failure(ip)
+      self.tagged(tag, "NO [AUTHENTICATIONFAILED] invalid credentials")
+      return
+    end
+    @store.rate_clear(ip)
+    self.establish_session(canon)
+    self.tagged(tag, "OK [CAPABILITY " + self.capability_text() + "] logged in")
+  end
+
+  def cmd_select(tag, args, examine)
+    if !self.auth_ok
+      self.tagged(tag, "NO [NOTAUTHENTICATED] login first")
+      return
+    end
+    if args.length == 0
+      self.tagged(tag, "BAD SELECT needs a mailbox")
+      return
+    end
+    @store.reload
+    canon = @store.find_folder(@email, args[0])
+    if canon == nil
+      self.tagged(tag, "NO [NONEXISTENT] no such mailbox")
+      return
+    end
+    @folder = canon
+    @state = "selected"
+    @read_only = examine
+    if !examine
+      msgs = @store.messages(@email, canon)
+      di = 0
+      while di < msgs.length
+        if self.flag_present(msgs[di]["flags"], "\\Deleted")
+          @store.remove_message(@email, canon, msgs[di]["uid"])
+        end
+        di = di + 1
+      end
+    end
+    counts = @store.counts(@email, canon)
+    f = @store.folder_get(@email, canon)
+    self.send_line("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)")
+    if !examine
+      self.send_line("* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] flags")
+    end
+    self.send_line("* " + to_s(counts["total"]) + " EXISTS")
+    self.send_line("* " + to_s(counts["recent"]) + " RECENT")
+    if counts["first_unseen"] > 0
+      self.send_line("* OK [UNSEEN " + to_s(counts["first_unseen"]) + "] first unseen")
+    end
+    self.send_line("* OK [UIDVALIDITY " + to_s(f["uidvalidity"]) + "] uidvalidity")
+    self.send_line("* OK [UIDNEXT " + to_s(f["uidnext"]) + "] next uid")
+    if examine
+      self.tagged(tag, "OK [READ-ONLY] examined")
+    else
+      self.tagged(tag, "OK [READ-WRITE] selected")
+    end
+  end
+
+  def wild_match(pattern, s)
+    p = @text.to_lower(pattern)
+    t = @text.to_lower(s)
+    m = p.length
+    n = t.length
+    prev = []
+    j = 0
+    while j <= n
+      prev.push(false)
+      j = j + 1
+    end
+    prev[0] = true
+    i = 0
+    while i < m
+      cur = []
+      j = 0
+      while j <= n
+        cur.push(false)
+        j = j + 1
+      end
+      pc = p[i]
+      if pc == "*"
+        cur[0] = prev[0]
+        j = 1
+        while j <= n
+          if prev[j] || cur[j - 1]
+            cur[j] = true
+          end
+          j = j + 1
+        end
+      elsif pc == "%"
+        cur[0] = prev[0]
+        j = 1
+        while j <= n
+          if t[j - 1] != "/" && (prev[j] || cur[j - 1])
+            cur[j] = true
+          end
+          j = j + 1
+        end
+      else
+        j = 1
+        while j <= n
+          if t[j - 1] == pc && prev[j - 1]
+            cur[j] = true
+          end
+          j = j + 1
+        end
+      end
+      prev = cur
+      i = i + 1
+    end
+    return prev[n]
+  end
+
+  def cmd_list(tag, args, lsub)
+    if !self.auth_ok
+      self.tagged(tag, "NO [NOTAUTHENTICATED] login first")
+      return
+    end
+    ref = ""
+    pat = "*"
+    if args.length > 0
+      ref = args[0]
+    end
+    if args.length > 1
+      pat = args[1]
+    end
+    fullpat = pat
+    if ref.length > 0 && pat.length > 0 && pat[0] != "/"
+      fullpat = ref + pat
+    end
+    @store.reload
+    names = @store.list_folders(@email, lsub)
+    i = 0
+    while i < names.length
+      nm = names[i]
+      if self.wild_match(fullpat, nm)
+        if lsub
+          self.send_line("* LSUB (\\HasNoChildren) \"/\" " + @text.quote(nm))
+        else
+          self.send_line("* LIST (\\HasNoChildren) \"/\" " + @text.quote(nm))
+        end
+      end
+      i = i + 1
+    end
+    if lsub
+      self.tagged(tag, "OK LSUB done")
+    else
+      self.tagged(tag, "OK LIST done")
+    end
+  end
+
+  def cmd_status(tag, args)
+    if !self.auth_ok
+      self.tagged(tag, "NO [NOTAUTHENTICATED] login first")
+      return
+    end
+    if args.length < 2
+      self.tagged(tag, "BAD STATUS needs mailbox and items")
+      return
+    end
+    @store.reload
+    canon = @store.find_folder(@email, args[0])
+    if canon == nil
+      self.tagged(tag, "NO [NONEXISTENT] no such mailbox")
+      return
+    end
+    counts = @store.counts(@email, canon)
+    f = @store.folder_get(@email, canon)
+    items = []
+    out = []
+    i = 1
+    while i < args.length
+      a = args[i]
+      if a != "(" && a != ")"
+        up = to_upper(a)
+        if up == "MESSAGES"
+          items.push("MESSAGES " + to_s(counts["total"]))
+        elsif up == "RECENT"
+          items.push("RECENT " + to_s(counts["recent"]))
+        elsif up == "UIDNEXT"
+          items.push("UIDNEXT " + to_s(f["uidnext"]))
+        elsif up == "UIDVALIDITY"
+          items.push("UIDVALIDITY " + to_s(f["uidvalidity"]))
+        elsif up == "UNSEEN"
+          items.push("UNSEEN " + to_s(counts["unseen"]))
+        end
+      end
+      i = i + 1
+    end
+    j = 0
+    joined = ""
+    while j < items.length
+      if j > 0
+        joined = joined + " "
+      end
+      joined = joined + items[j]
+      j = j + 1
+    end
+    shown = canon
+    if @text.contains(canon, " ") || @text.contains(canon, "\"")
+      shown = @text.quote(canon)
+    end
+    self.send_line("* STATUS " + shown + " (" + joined + ")")
+    self.tagged(tag, "OK STATUS")
+  end
+
+  # ---- FETCH ----
+
+  def parse_targets(setstr, msgs)
+    total = msgs.length
+    max_uid = 0
+    if total > 0
+      max_uid = msgs[total - 1]["uid"]
+    end
+    if @uid_mode
+      vals = @parser.parse_set(setstr, max_uid)
+      if vals == nil
+        return nil
+      end
+      out = []
+      i = 0
+      while i < msgs.length
+        uid = msgs[i]["uid"]
+        j = 0
+        hit = false
+        while j < vals.length
+          if vals[j] == uid
+            hit = true
+          end
+          j = j + 1
+        end
+        if hit
+          out.push([i + 1, msgs[i]])
+        end
+        i = i + 1
+      end
+      return out
+    else
+      vals = @parser.parse_set(setstr, total)
+      if vals == nil
+        return nil
+      end
+      out = []
+      i = 0
+      while i < vals.length
+        msn = vals[i]
+        if msn >= 1 && msn <= total
+          out.push([msn, msgs[msn - 1]])
+        end
+        i = i + 1
+      end
+      return out
+    end
+  end
+
+  def parse_fetch_items(args)
+    items = []
+    i = 1
+    while i < args.length
+      a = args[i]
+      if a != "(" && a != ")"
+        items.push(a)
+      end
+      i = i + 1
+    end
+    if items.length == 0
+      return ["UID", "FLAGS", "INTERNALDATE", "ENVELOPE"]
+    end
+    if items.length == 1
+      up = to_upper(items[0])
+      if up == "ALL"
+        return ["FLAGS", "INTERNALDATE", "RFC822.SIZE", "ENVELOPE"]
+      end
+      if up == "FAST"
+        return ["FLAGS", "INTERNALDATE", "RFC822.SIZE"]
+      end
+      if up == "FULL"
+        return ["FLAGS", "INTERNALDATE", "RFC822.SIZE", "ENVELOPE", "BODY"]
+      end
+    end
+    return items
+  end
+
+  def flag_present(flags, name)
+    if flags == nil
+      return false
+    end
+    want = to_upper(name)
+    i = 0
+    while i < flags.length
+      if to_upper(flags[i]) == want
+        return true
+      end
+      i = i + 1
+    end
+    return false
+  end
+
+  def header_only_section(section)
+    up = to_upper(section)
+    if up == "MIME" || @text.starts_with(up, "HEADER")
+      return true
+    end
+    if @text.find(up, ".MIME", 0) >= 0 || @text.find(up, ".HEADER", 0) >= 0
+      return true
+    end
+    return false
+  end
+
+  def mark_seen(msg)
+    if @read_only
+      return
+    end
+    uid = msg["uid"]
+    flags = msg["flags"]
+    if flags == nil
+      flags = []
+    end
+    if !self.flag_present(flags, "\\Seen")
+      nf = []
+      i = 0
+      while i < flags.length
+        nf.push(flags[i])
+        i = i + 1
+      end
+      nf.push("\\Seen")
+      @store.set_flags(@email, @folder, uid, nf)
+      msg["flags"] = nf
+    end
+  end
+
+  def cmd_fetch(tag, args)
+    if @state != "selected"
+      self.tagged(tag, "NO [NOTSELECTED] no folder selected")
+      return
+    end
+    if args.length == 0
+      self.tagged(tag, "BAD FETCH needs a sequence set")
+      return
+    end
+    @store.reload
+    msgs = @store.messages(@email, @folder)
+    targets = self.parse_targets(args[0], msgs)
+    if targets == nil
+      self.tagged(tag, "BAD invalid sequence set")
+      return
+    end
+    items = self.parse_fetch_items(args)
+    if @uid_mode
+      has_uid = false
+      k = 0
+      while k < items.length
+        if to_upper(items[k]) == "UID"
+          has_uid = true
+        end
+        k = k + 1
+      end
+      if !has_uid
+        nitems = ["UID"]
+        k = 0
+        while k < items.length
+          nitems.push(items[k])
+          k = k + 1
+        end
+        items = nitems
+      end
+    end
+    ti = 0
+    while ti < targets.length
+      msn = targets[ti][0]
+      msg = targets[ti][1]
+      uid = msg["uid"]
+      parts = []
+      mark = false
+      k = 0
+      while k < items.length
+        item = items[k]
+        up = to_upper(item)
+        if up == "UID"
+          parts.push("UID " + to_s(uid))
+        elsif up == "FLAGS"
+          parts.push("FLAGS " + @respond.flags_list(msg["flags"]))
+        elsif up == "INTERNALDATE"
+          parts.push("INTERNALDATE " + @respond.internaldate(msg))
+        elsif up == "RFC822.SIZE"
+          sz = msg["size"]
+          if sz == nil
+            raw0 = msg["raw"]
+            if raw0 == nil
+              raw0 = ""
+            end
+            sz = raw0.length
+          end
+          parts.push("RFC822.SIZE " + to_s(sz))
+        elsif up == "ENVELOPE"
+          parts.push(@respond.envelope(msg))
+        elsif up == "RFC822"
+          raw = msg["raw"]
+          if raw == nil
+            raw = ""
+          end
+          mark = true
+          parts.push("RFC822 {" + to_s(raw.length) + "}\r\n" + raw)
+        elsif up == "RFC822.HEADER"
+          h = msg["headers_raw"]
+          if h == nil
+            h = ""
+          end
+          parts.push("RFC822.HEADER {" + to_s(h.length) + "}\r\n" + h)
+        elsif up == "RFC822.TEXT"
+          b = msg["body_encoded"]
+          if b == nil
+            b = msg["body_raw"]
+          end
+          if b == nil
+            b = ""
+          end
+          mark = true
+          parts.push("RFC822.TEXT {" + to_s(b.length) + "}\r\n" + b)
+        elsif up == "BODY" || up == "BODYSTRUCTURE"
+          parts.push(up + " " + @respond.bodystructure(msg))
+        elsif @text.starts_with(up, "BODY[") || @text.starts_with(up, "BODY.PEEK[")
+          peek = @text.starts_with(up, "BODY.PEEK[")
+          lb = @text.find(item, "[", 0)
+          rb = @text.find(item, "]", lb + 1)
+          section = ""
+          if lb >= 0 && rb > lb
+            section = @text.substr(item, lb + 1, rb - lb - 1)
+          end
+          # plage partielle <offset.count>
+          partial = nil
+          if @text.ends_with(section, ">")
+            lt = @text.find(section, "<", 0)
+            if lt >= 0
+              sp = @text.substr(section, lt + 1, section.length - lt - 2)
+              partial = sp
+              section = @text.substr(section, 0, lt)
+            end
+          end
+          data = @respond.body_section_text(msg, section)
+          if partial != nil
+            pp = partial.split(".")
+            off = pp[0].to_i
+            cnt = 0
+            if pp.length > 1
+              cnt = pp[1].to_i
+            end
+            if off < 0
+              off = 0
+            end
+            if off > data.length
+              off = data.length
+            end
+            if pp.length > 1
+              data = @text.substr(data, off, cnt)
+            else
+              data = @text.slice_from(data, off)
+            end
+          end
+          if !peek && !self.header_only_section(section)
+            mark = true
+          end
+          label = "BODY[" + section
+          if partial != nil
+            label = label + "<" + partial + ">"
+          end
+          label = label + "]"
+          parts.push(label + " {" + to_s(data.length) + "}\r\n" + data)
+        else
+          # item inconnu : ignore
+        end
+        k = k + 1
+      end
+      joined = ""
+      p = 0
+      while p < parts.length
+        if p > 0
+          joined = joined + " "
+        end
+        joined = joined + parts[p]
+        p = p + 1
+      end
+      if joined.length > 0
+        self.send_line("* " + to_s(msn) + " FETCH (" + joined + ")")
+      end
+      if mark && !@read_only
+        self.mark_seen(msg)
+      end
+      ti = ti + 1
+    end
+    self.tagged(tag, "OK fetched")
+  end
+
+  # ---- STORE ----
+
+  def canonical_flag(f)
+    up = to_upper(f)
+    if up == "\\ANSWERED"
+      return "\\Answered"
+    end
+    if up == "\\FLAGGED"
+      return "\\Flagged"
+    end
+    if up == "\\DELETED"
+      return "\\Deleted"
+    end
+    if up == "\\SEEN"
+      return "\\Seen"
+    end
+    if up == "\\DRAFT"
+      return "\\Draft"
+    end
+    if up == "\\RECENT"
+      return "\\Recent"
+    end
+    return f
+  end
+
+  def cmd_store(tag, args)
+    if @state != "selected"
+      self.tagged(tag, "NO [NOTSELECTED] no folder selected")
+      return
+    end
+    if @read_only
+      self.tagged(tag, "NO [READ-ONLY] mailbox is read-only")
+      return
+    end
+    if args.length < 2
+      self.tagged(tag, "BAD STORE needs set and flags")
+      return
+    end
+    @store.reload
+    msgs = @store.messages(@email, @folder)
+    targets = self.parse_targets(args[0], msgs)
+    if targets == nil
+      self.tagged(tag, "BAD invalid sequence set")
+      return
+    end
+    mode_tok = to_upper(args[1])
+    silent = false
+    if @text.ends_with(mode_tok, ".SILENT")
+      silent = true
+      mode_tok = @text.substr(mode_tok, 0, mode_tok.length - 7)
+    end
+    if mode_tok != "+FLAGS" && mode_tok != "-FLAGS" && mode_tok != "FLAGS"
+      self.tagged(tag, "BAD invalid STORE mode")
+      return
+    end
+    req = []
+    i = 2
+    while i < args.length
+      a = args[i]
+      if a != "(" && a != ")" && a.length > 0
+        req.push(self.canonical_flag(a))
+      end
+      i = i + 1
+    end
+    wb = false
+    mb = @store.mailbox_get(@email)
+    if mb != nil && mb["upstream_writeback"] == "1" && @store.folder_upstream_mapped(@email, @folder)
+      wb = true
+    end
+    ti = 0
+    while ti < targets.length
+      msn = targets[ti][0]
+      msg = targets[ti][1]
+      uid = msg["uid"]
+      curf = msg["flags"]
+      if curf == nil
+        curf = []
+      end
+      nf = []
+      if mode_tok == "FLAGS"
+        j = 0
+        while j < req.length
+          if !self.flag_present(nf, req[j])
+            nf.push(req[j])
+          end
+          j = j + 1
+        end
+      elsif mode_tok == "+FLAGS"
+        j = 0
+        while j < curf.length
+          nf.push(curf[j])
+          j = j + 1
+        end
+        j = 0
+        while j < req.length
+          if !self.flag_present(nf, req[j])
+            nf.push(req[j])
+          end
+          j = j + 1
+        end
+      else
+        j = 0
+        while j < curf.length
+          drop = false
+          k = 0
+          while k < req.length
+            if to_upper(curf[j]) == to_upper(req[k])
+              drop = true
+            end
+            k = k + 1
+          end
+          if !drop
+            nf.push(curf[j])
+          end
+          j = j + 1
+        end
+      end
+      @store.set_flags(@email, @folder, uid, nf)
+      if wb
+        snap = []
+        j = 0
+        while j < nf.length
+          if to_upper(nf[j]) != "\\RECENT"
+            snap.push(nf[j])
+          end
+          j = j + 1
+        end
+        @store.enqueue_flag_write(@email, @folder, uid, snap)
+      end
+      if !silent
+        self.send_line("* " + to_s(msn) + " FETCH (UID " + to_s(uid) + " FLAGS " + @respond.flag_array(nf) + ")")
+      end
+      ti = ti + 1
+    end
+    self.tagged(tag, "OK stored")
+  end
+
+  # ---- SEARCH ----
+
+  def st_next
+    if @search_pos >= @search_tokens.length
+      return nil
+    end
+    t = @search_tokens[@search_pos]
+    @search_pos = @search_pos + 1
+    return t
+  end
+
+  def st_peek
+    if @search_pos >= @search_tokens.length
+      return nil
+    end
+    return @search_tokens[@search_pos]
+  end
+
+  def st_contains(hay, needle)
+    if hay == nil
+      return false
+    end
+    return @text.contains(to_upper(hay), to_upper(needle))
+  end
+
+  def st_header_has(msg, name, value)
+    lines = msg["headers_raw"]
+    if lines == nil
+      lines = ""
+    end
+    want = to_upper(name)
+    val = to_upper(value)
+    arr = lines.split("\r\n")
+    i = 0
+    while i < arr.length
+      line = arr[i]
+      cp = @text.find(line, ":", 0)
+      if cp > 0
+        hn = to_upper(@text.trim(@text.substr(line, 0, cp)))
+        if hn == want
+          hv = to_upper(@text.slice_from(line, cp + 1))
+          if @text.contains(hv, val)
+            return true
+          end
+        end
+      end
+      i = i + 1
+    end
+    return false
+  end
+
+  def eval_search_one
+    tok = self.st_next()
+    if tok == nil
+      @search_bad = true
+      return false
+    end
+    t = to_upper(tok)
+    msg = @cur_msg
+    flags = msg["flags"]
+    if t == "("
+      res = true
+      while true
+        nx = self.st_peek()
+        if nx == nil
+          @search_bad = true
+          return false
+        end
+        if nx == ")"
+          @search_pos = @search_pos + 1
+          return res
+        end
+        v = self.eval_search_one()
+        if !v
+          res = false
+        end
+      end
+    end
+    if t == ")"
+      @search_bad = true
+      return false
+    end
+    if t == "NOT"
+      return !self.eval_search_one()
+    end
+    if t == "OR"
+      a = self.eval_search_one()
+      b = self.eval_search_one()
+      return a || b
+    end
+    if t == "ALL"
+      return true
+    end
+    if t == "ANSWERED"
+      return self.flag_present(flags, "\\Answered")
+    end
+    if t == "UNANSWERED"
+      return !self.flag_present(flags, "\\Answered")
+    end
+    if t == "DELETED"
+      return self.flag_present(flags, "\\Deleted")
+    end
+    if t == "UNDELETED"
+      return !self.flag_present(flags, "\\Deleted")
+    end
+    if t == "DRAFT"
+      return self.flag_present(flags, "\\Draft")
+    end
+    if t == "UNDRAFT"
+      return !self.flag_present(flags, "\\Draft")
+    end
+    if t == "FLAGGED"
+      return self.flag_present(flags, "\\Flagged")
+    end
+    if t == "UNFLAGGED"
+      return !self.flag_present(flags, "\\Flagged")
+    end
+    if t == "SEEN"
+      return self.flag_present(flags, "\\Seen")
+    end
+    if t == "UNSEEN"
+      return !self.flag_present(flags, "\\Seen")
+    end
+    if t == "RECENT"
+      return msg["recent"] == "1"
+    end
+    if t == "OLD"
+      return msg["recent"] != "1"
+    end
+    if t == "NEW"
+      return msg["recent"] == "1" && !self.flag_present(flags, "\\Seen")
+    end
+    if t == "KEYWORD" || t == "UNKEYWORD"
+      kw = self.st_next()
+      if kw == nil
+        @search_bad = true
+        return false
+      end
+      has = self.flag_present(flags, kw)
+      if t == "KEYWORD"
+        return has
+      end
+      return !has
+    end
+    if t == "FROM" || t == "TO" || t == "CC" || t == "BCC" || t == "SUBJECT"
+      val = self.st_next()
+      if val == nil
+        @search_bad = true
+        return false
+      end
+      if t == "SUBJECT"
+        return self.st_contains(msg["subject"], val) || self.st_contains(msg["subject_raw"], val)
+      end
+      key = "hdr_" + @text.to_lower(t)
+      return self.st_contains(msg[key], val)
+    end
+    if t == "HEADER"
+      hn = self.st_next()
+      hv = self.st_next()
+      if hn == nil || hv == nil
+        @search_bad = true
+        return false
+      end
+      return self.st_header_has(msg, hn, hv)
+    end
+    if t == "BODY"
+      val = self.st_next()
+      if val == nil
+        @search_bad = true
+        return false
+      end
+      return self.st_contains(msg["body_raw"], val)
+    end
+    if t == "TEXT"
+      val = self.st_next()
+      if val == nil
+        @search_bad = true
+        return false
+      end
+      return self.st_contains(msg["headers_raw"], val) || self.st_contains(msg["body_raw"], val)
+    end
+    if t == "BEFORE" || t == "ON" || t == "SINCE" || t == "SENTBEFORE" || t == "SENTON" || t == "SENTSINCE"
+      ds = self.st_next()
+      if ds == nil
+        @search_bad = true
+        return false
+      end
+      if @search_dates == nil
+        @search_dates = {}
+      end
+      day = @search_dates[ds]
+      if day == nil
+        day = @mime.parse_day_date(ds)
+        @search_dates[ds] = day
+      end
+      if t == "SENTBEFORE" || t == "SENTON" || t == "SENTSINCE"
+        ts = msg["date_ts"]
+        if ts == nil
+          ts = 0
+        end
+      else
+        ts = msg["internal_ts"]
+        if ts == nil
+          ts = 0
+        end
+      end
+      if ts == 0 || day == 0
+        return false
+      end
+      if t == "BEFORE" || t == "SENTBEFORE"
+        return ts < day
+      end
+      if t == "ON" || t == "SENTON"
+        return ts >= day && ts < day + 86400
+      end
+      return ts >= day
+    end
+    if t == "LARGER" || t == "SMALLER"
+      ns = self.st_next()
+      if ns == nil
+        @search_bad = true
+        return false
+      end
+      lim = ns.to_i
+      sz = msg["size"]
+      if sz == nil
+        raw0 = msg["raw"]
+        if raw0 == nil
+          raw0 = ""
+        end
+        sz = raw0.length
+      end
+      if t == "LARGER"
+        return sz > lim
+      end
+      return sz < lim
+    end
+    if t == "UID"
+      ss = self.st_next()
+      if ss == nil
+        @search_bad = true
+        return false
+      end
+      maxu = 0
+      if @msgs.length > 0
+        maxu = @msgs[@msgs.length - 1]["uid"]
+      end
+      vals = @parser.parse_set(ss, maxu)
+      if vals == nil
+        @search_bad = true
+        return false
+      end
+      i = 0
+      while i < vals.length
+        if vals[i] == @cur_uid
+          return true
+        end
+        i = i + 1
+      end
+      return false
+    end
+    if t == "CHARSET"
+      self.st_next()
+      return true
+    end
+    # ensemble de sequence nu
+    if self.looks_like_set(tok)
+      if @search_is_uid
+        maxu = 0
+        if @msgs.length > 0
+          maxu = @msgs[@msgs.length - 1]["uid"]
+        end
+        vals = @parser.parse_set(tok, maxu)
+        if vals == nil
+          @search_bad = true
+          return false
+        end
+        i = 0
+        while i < vals.length
+          if vals[i] == @cur_uid
+            return true
+          end
+          i = i + 1
+        end
+        return false
+      else
+        vals = @parser.parse_set(tok, @msgs.length)
+        if vals == nil
+          @search_bad = true
+          return false
+        end
+        i = 0
+        while i < vals.length
+          if vals[i] == @cur_msn
+            return true
+          end
+          i = i + 1
+        end
+        return false
+      end
+    end
+    @search_bad = true
+    return false
+  end
+
+  def looks_like_set(tok)
+    if tok.length == 0
+      return false
+    end
+    i = 0
+    while i < tok.length
+      c = tok[i]
+      cc = @text.char_code(c)
+      if !((cc >= 48 && cc <= 57) || c == "*" || c == ":" || c == ",")
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  def cmd_search(tag, args)
+    if @state != "selected"
+      self.tagged(tag, "NO [NOTSELECTED] no folder selected")
+      return
+    end
+    @store.reload
+    keys = []
+    i = 0
+    # CHARSET eventuel en tete
+    if args.length >= 2 && to_upper(args[0]) == "CHARSET"
+      cs = to_upper(args[1])
+      if cs != "US-ASCII" && cs != "UTF-8"
+        self.tagged(tag, "NO [BADCHARSET (US-ASCII UTF-8)] unsupported charset")
+        return
+      end
+      i = 2
+    end
+    # retirer les parentheses englobantes eventuelles
+    while i < args.length
+      keys.push(args[i])
+      i = i + 1
+    end
+    if keys.length == 0
+      self.tagged(tag, "BAD SEARCH needs keys")
+      return
+    end
+    msgs = @store.messages(@email, @folder)
+    @msgs = msgs
+    @search_tokens = keys
+    @search_is_uid = @uid_mode
+    @search_bad = false
+    @search_dates = {}
+    found_list = []
+    mi = 0
+    while mi < msgs.length
+      @cur_msn = mi + 1
+      @cur_msg = msgs[mi]
+      @cur_uid = msgs[mi]["uid"]
+      @search_pos = 0
+      matched = true
+      while @search_pos < @search_tokens.length
+        tok = self.st_peek()
+        if tok == ")"
+          @search_pos = @search_pos + 1
+        else
+          v = self.eval_search_one()
+          if !v
+            matched = false
+          end
+        end
+        if @search_bad
+          matched = false
+          @search_pos = @search_tokens.length
+        end
+      end
+      if matched && !@search_bad
+        if @uid_mode
+          found_list.push(@cur_uid)
+        else
+          found_list.push(@cur_msn)
+        end
+      end
+      mi = mi + 1
+    end
+    if @search_bad
+      self.tagged(tag, "BAD invalid SEARCH key")
+      return
+    end
+    line = "* SEARCH"
+    j = 0
+    while j < found_list.length
+      line = line + " " + to_s(found_list[j])
+      j = j + 1
+    end
+    self.send_line(line)
+    self.tagged(tag, "OK SEARCH completed")
+  end
+
+  # ---- EXPUNGE / CLOSE / UNSELECT ----
+
+  def cmd_expunge(tag, args, uid_only)
+    if @state != "selected"
+      self.tagged(tag, "NO [NOTSELECTED] no folder selected")
+      return
+    end
+    if @read_only
+      self.tagged(tag, "NO [READ-ONLY] mailbox is read-only")
+      return
+    end
+    @store.reload
+    msgs = @store.messages(@email, @folder)
+    wanted = nil
+    if uid_only && args.length > 0
+      maxu = 0
+      if msgs.length > 0
+        maxu = msgs[msgs.length - 1]["uid"]
+      end
+      wanted = @parser.parse_set(args[0], maxu)
+      if wanted == nil
+        self.tagged(tag, "BAD invalid UID set")
+        return
+      end
+    end
+    victims = []
+    i = 0
+    while i < msgs.length
+      m = msgs[i]
+      if self.flag_present(m["flags"], "\\Deleted")
+        ok = true
+        if wanted != nil
+          ok = false
+          j = 0
+          while j < wanted.length
+            if wanted[j] == m["uid"]
+              ok = true
+            end
+            j = j + 1
+          end
+        end
+        if ok
+          victims.push([i + 1, m["uid"]])
+        end
+      end
+      i = i + 1
+    end
+    # supprimer (Property) puis emettre les EXPUNGE en ordre decroissant :
+    # les MSN des messages restants plus bas ne sont pas decales.
+    k = 0
+    while k < victims.length
+      @store.remove_message(@email, @folder, victims[k][1])
+      k = k + 1
+    end
+    k = victims.length - 1
+    while k >= 0
+      self.send_line("* " + to_s(victims[k][0]) + " EXPUNGE")
+      k = k - 1
+    end
+    @store.persist
+    self.tagged(tag, "OK expunged")
+  end
+
+  def cmd_close(tag)
+    if @state != "selected"
+      self.tagged(tag, "NO [NOTSELECTED] no folder selected")
+      return
+    end
+    if @read_only
+      self.tagged(tag, "NO [READ-ONLY] mailbox is read-only")
+      return
+    end
+    @store.reload
+    msgs = @store.messages(@email, @folder)
+    i = 0
+    while i < msgs.length
+      m = msgs[i]
+      if self.flag_present(m["flags"], "\\Deleted")
+        @store.remove_message(@email, @folder, m["uid"])
+      end
+      i = i + 1
+    end
+    @store.persist
+    @state = "auth"
+    @folder = nil
+    @read_only = false
+    self.tagged(tag, "OK closed")
+  end
+
+  def cmd_unselect(tag)
+    if @state != "selected"
+      self.tagged(tag, "NO [NOTSELECTED] no folder selected")
+      return
+    end
+    @state = "auth"
+    @folder = nil
+    @read_only = false
+    self.tagged(tag, "OK unselected")
+  end
+
+  # ---- COPY ----
+
+  def cmd_copy(tag, args)
+    if @state != "selected"
+      self.tagged(tag, "NO [NOTSELECTED] no folder selected")
+      return
+    end
+    if args.length < 2
+      self.tagged(tag, "BAD COPY needs set and destination")
+      return
+    end
+    @store.reload
+    dest = @store.find_folder(@email, args[1])
+    if dest == nil
+      self.tagged(tag, "NO [TRYCREATE] no such destination mailbox")
+      return
+    end
+    msgs = @store.messages(@email, @folder)
+    targets = self.parse_targets(args[0], msgs)
+    if targets == nil
+      self.tagged(tag, "BAD invalid sequence set")
+      return
+    end
+    src_ids = []
+    dst_ids = []
+    ti = 0
+    while ti < targets.length
+      m = targets[ti][1]
+      copy = MasgPack.unpack(MasgPack.pack(m))
+      copy["node_id"] = nil
+      flags = copy["flags"]
+      if flags == nil
+        flags = []
+      end
+      opts = {
+        "flags" => flags,
+        "recent" => false,
+        "raw" => copy["raw"],
+        "internal_date" => copy["internal_date"],
+        "internal_ts" => copy["internal_ts"],
+        "size" => copy["size"]
+      }
+      nuid = @store.insert_parsed(@email, dest, copy, opts)
+      src_ids.push(m["uid"])
+      dst_ids.push(nuid)
+      ti = ti + 1
+    end
+    f = @store.folder_get(@email, dest)
+    src_s = ""
+    dst_s = ""
+    j = 0
+    while j < src_ids.length
+      if j > 0
+        src_s = src_s + ","
+        dst_s = dst_s + ","
+      end
+      src_s = src_s + to_s(src_ids[j])
+      dst_s = dst_s + to_s(dst_ids[j])
+      j = j + 1
+    end
+    self.tagged(tag, "OK [COPYUID " + to_s(f["uidvalidity"]) + " " + src_s + " " + dst_s + "] copied")
+  end
+
+  # ---- folders ----
+
+  def cmd_create(tag, args)
+    if !self.auth_ok
+      self.tagged(tag, "NO [NOTAUTHENTICATED] login first")
+      return
+    end
+    if args.length == 0
+      self.tagged(tag, "BAD CREATE needs a mailbox")
+      return
+    end
+    @store.reload
+    if @store.find_folder(@email, args[0]) != nil
+      self.tagged(tag, "NO [ALREADYEXISTS] mailbox exists")
+      return
+    end
+    @store.create_folder(@email, args[0], true, false)
+    self.tagged(tag, "OK CREATE completed")
+  end
+
+  def cmd_delete(tag, args)
+    if !self.auth_ok
+      self.tagged(tag, "NO [NOTAUTHENTICATED] login first")
+      return
+    end
+    if args.length == 0
+      self.tagged(tag, "BAD DELETE needs a mailbox")
+      return
+    end
+    @store.reload
+    canon = @store.find_folder(@email, args[0])
+    if canon == nil
+      self.tagged(tag, "NO [NONEXISTENT] no such mailbox")
+      return
+    end
+    if to_upper(canon) == "INBOX"
+      self.tagged(tag, "NO [PERMISSIONDENIED] cannot delete INBOX")
+      return
+    end
+    if @store.folder_upstream_mapped(@email, canon)
+      self.tagged(tag, "NO [PERMISSIONDENIED] folder is upstream-mapped")
+      return
+    end
+    @store.delete_folder(@email, canon)
+    self.tagged(tag, "OK DELETE completed")
+  end
+
+  def cmd_rename(tag, args)
+    if !self.auth_ok
+      self.tagged(tag, "NO [NOTAUTHENTICATED] login first")
+      return
+    end
+    if args.length < 2
+      self.tagged(tag, "BAD RENAME needs two mailboxes")
+      return
+    end
+    @store.reload
+    oldname = @store.find_folder(@email, args[0])
+    if oldname == nil
+      self.tagged(tag, "NO [NONEXISTENT] no such mailbox")
+      return
+    end
+    if @store.find_folder(@email, args[1]) != nil
+      self.tagged(tag, "NO [ALREADYEXISTS] destination exists")
+      return
+    end
+    if @store.folder_upstream_mapped(@email, oldname)
+      self.tagged(tag, "NO [PERMISSIONDENIED] folder is upstream-mapped")
+      return
+    end
+    @store.rename_folder(@email, oldname, args[1])
+    self.tagged(tag, "OK RENAME completed")
+  end
+
+  def cmd_subscribe(tag, args, on)
+    if !self.auth_ok
+      self.tagged(tag, "NO [NOTAUTHENTICATED] login first")
+      return
+    end
+    if args.length == 0
+      self.tagged(tag, "BAD SUBSCRIBE needs a mailbox")
+      return
+    end
+    @store.reload
+    canon = @store.find_folder(@email, args[0])
+    if canon == nil
+      self.tagged(tag, "NO [NONEXISTENT] no such mailbox")
+      return
+    end
+    sv = "0"
+    if on
+      sv = "1"
+    end
+    @store.folder_set(@email, canon, "subscribed", sv)
+    if on
+      self.tagged(tag, "OK SUBSCRIBE completed")
+    else
+      self.tagged(tag, "OK UNSUBSCRIBE completed")
+    end
+  end
+
+  def cmd_namespace(tag)
+    self.send_line("* NAMESPACE ((\"\" \"/\")) NIL NIL")
+    self.tagged(tag, "OK NAMESPACE completed")
+  end
+
+  def cmd_id(tag, args)
+    self.send_line("* ID (\"name\" \"nimaps\" \"version\" \"0.3\")")
+    self.tagged(tag, "OK ID completed")
+  end
+
+  # ---- APPEND ----
+
+  def cmd_append(tag, args, literal)
+    if !self.auth_ok
+      self.tagged(tag, "NO [NOTAUTHENTICATED] login first")
+      return
+    end
+    if args.length == 0
+      self.tagged(tag, "BAD APPEND needs a mailbox")
+      return
+    end
+    if literal == nil
+      self.tagged(tag, "BAD APPEND needs a literal")
+      return
+    end
+    if literal.length > 26214400
+      self.tagged(tag, "NO [LIMIT] message too large")
+      return
+    end
+    @store.reload
+    canon = @store.find_folder(@email, args[0])
+    if canon == nil
+      self.tagged(tag, "NO [TRYCREATE] no such mailbox")
+      return
+    end
+    flags = []
+    date_str = nil
+    in_flags = false
+    i = 1
+    while i < args.length
+      a = args[i]
+      if a == "("
+        in_flags = true
+      elsif a == ")"
+        in_flags = false
+      elsif in_flags
+        flags.push(self.canonical_flag(a))
+      elsif @text.starts_with(a, "\\")
+        flags.push(self.canonical_flag(a))
+      elsif date_str == nil
+        date_str = a
+      end
+      i = i + 1
+    end
+    parsed = @mime.parse(literal)
+    if parsed["message_id"] == "<msg@nimaps.local>"
+      # identifiant deterministe pour un message sans Message-ID
+      parsed["message_id"] = "<append@" + canon + ">"
+    end
+    internal = @mime.now_imap_date()
+    its = @mime.parse_imap_date(internal)
+    if date_str != nil
+      ds = @text.trim(date_str)
+      if ds.length > 0 && ds[0] == "\""
+        ds = @text.substr(ds, 1, ds.length - 2)
+      end
+      if ds.length > 0
+        internal = ds
+        p2 = @mime.parse_imap_date(ds)
+        if p2 != 0
+          its = p2
+        end
+      end
+    end
+    opts = {
+      "flags" => flags,
+      "recent" => false,
+      "raw" => literal,
+      "size" => literal.length,
+      "internal_date" => internal,
+      "internal_ts" => its
+    }
+    uid = @store.insert_parsed(@email, canon, parsed, opts)
+    f = @store.folder_get(@email, canon)
+    self.tagged(tag, "OK [APPENDUID " + to_s(f["uidvalidity"]) + " " + to_s(uid) + "] APPEND completed")
+  end
+
+  # ---- IDLE ----
+
+  def cmd_idle(tag)
+    if @state != "selected"
+      self.tagged(tag, "NO [NOTSELECTED] no folder selected")
+      return
+    end
+    self.send_line("+ idling")
+    # livraison fixture en attente (evenement non sollicite)
+    @store.reload
+    base_snap = @store.idle_snapshot(@email, @folder)
+    pend = @store.take_idle_pending(@email, @folder)
+    if pend != nil
+      p = pend["parsed"]
+      raw = pend["raw"]
+      if raw == nil
+        raw = ""
+      end
+      idate = @mime.now_imap_date()
+      opts = {
+        "flags" => [],
+        "recent" => true,
+        "raw" => raw,
+        "size" => raw.length,
+        "internal_date" => idate,
+        "internal_ts" => @mime.parse_imap_date(idate)
+      }
+      @store.insert_parsed(@email, @folder, p, opts)
+    end
+    snap = @store.idle_snapshot(@email, @folder)
+    if snap.length > base_snap.length
+      self.send_line("* " + to_s(snap.length) + " EXISTS")
+    end
+    last_total = snap.length
+    start = clock_ms()
+    done = false
+    while !done && !@eof
+      nl = @text.find(@buf, "\n", 0)
+      if nl >= 0
+        line = @text.substr(@buf, 0, nl + 1)
+        @buf = @text.slice_from(@buf, nl + 1)
+        if to_upper(@text.trim(@parser.strip_eol(line))) == "DONE"
+          done = true
+        end
+      else
+        if clock_ms() - start > 1740000
+          self.tagged(tag, "OK IDLE terminated")
+          return
+        end
+        pret = tcp_poll(@fd, 500)
+        if pret == true
+          data = tcp_read(@fd, 65536)
+          if data.length == 0
+            @eof = true
+          else
+            @buf = @buf + data
+          end
+        else
+          # Un seul chargement Property par poll : idle_snapshot relit le
+          # store et retourne l'ordre des UID + flags.
+          snap2 = @store.idle_snapshot(@email, @folder)
+          old_present = {}
+          prev = {}
+          i = 0
+          while i < snap.length
+            key0 = to_s(snap[i]["uid"])
+            old_present[key0] = true
+            prev[key0] = @respond.flags_list(snap[i]["flags"])
+            i = i + 1
+          end
+          present = {}
+          has_new = false
+          i = 0
+          while i < snap2.length
+            key1 = to_s(snap2[i]["uid"])
+            present[key1] = true
+            if old_present[key1] == nil
+              has_new = true
+            end
+            i = i + 1
+          end
+          # RFC 3501 : les EXPUNGE sont emis par MSN courant. Parcourir
+          # l'ancien snapshot de la fin vers le debut evite tout decalage
+          # lorsque des messages arbitraires (pas seulement la queue) ont
+          # ete supprimes.
+          i = snap.length - 1
+          while i >= 0
+            if present[to_s(snap[i]["uid"])] == nil
+              self.send_line("* " + to_s(i + 1) + " EXPUNGE")
+            end
+            i = i - 1
+          end
+          if has_new || snap2.length > last_total
+            self.send_line("* " + to_s(snap2.length) + " EXISTS")
+          end
+          last_total = snap2.length
+          i = 0
+          while i < snap2.length
+            key = to_s(snap2[i]["uid"])
+            nf = @respond.flags_list(snap2[i]["flags"])
+            ov = prev[key]
+            if ov != nil && ov != nf
+              self.send_line("* " + to_s(i + 1) + " FETCH (FLAGS " + nf + ")")
+            end
+            i = i + 1
+          end
+          snap = snap2
+        end
+      end
+    end
+    if done
+      self.tagged(tag, "OK IDLE terminated")
+    end
+  end
+end
+
+# Handler d'acteur (un acteur par connexion TCP) : recoit le descripteur
+# et les chemins de stockage, puis execute la session IMAP complete.
+class ImapHandler
+  def handle
+    m = actor_receive()
+    @fd = m["fd"]
+    store = Store.new(m["ngb"], m["prp"])
+    ctx = -1
+    if m["tls_ctx"] != nil
+      ctx = m["tls_ctx"]
+    end
+    sess = ImapSession.new(@fd, store, ctx)
+    sess.run()
+  end
+end

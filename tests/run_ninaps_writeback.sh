@@ -2,6 +2,7 @@
 # N4: FlagWrite writeback (PRD §8.4) — STORE enqueues a flags row (persisted);
 # the next fetcher sync drains it upstream (UID STORE FLAGS.SILENT) and the
 # row disappears. Fake upstream is the in-process mock.
+export NIMAPS_ALLOW_INSECURE=1
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -15,15 +16,15 @@ WORK=tmp/ninaps_writeback
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
-cat examples/ninaps/store.nina examples/ninaps/mime_parse.nina \
-    examples/ninaps/imap_parser.nina examples/ninaps/imap_respond.nina \
-    examples/ninaps/imap_client.nina examples/ninaps/imap_session.nina \
-    examples/ninaps/fetcher.nina examples/ninaps/ninaps.nina > "$WORK/ninaps_server.nina"
+cat examples/ninaps.DS41/store.nina examples/ninaps.DS41/mime_parse.nina \
+    examples/ninaps.DS41/imap_parser.nina examples/ninaps.DS41/imap_respond.nina \
+    examples/ninaps.DS41/imap_client.nina examples/ninaps.DS41/imap_session.nina \
+    examples/ninaps.DS41/fetcher.nina examples/ninaps.DS41/ninaps.nina > "$WORK/ninaps_server.nina"
 
-cat examples/ninaps/imap_parser.nina examples/ninaps/fake_upstream.nina > "$WORK/fake_upstream.nina"
+cat examples/ninaps.DS41/imap_parser.nina examples/ninaps.DS41/fake_upstream.nina > "$WORK/fake_upstream.nina"
 
 # standalone FIFO checker: store.nina + a tiny main
-cat examples/ninaps/store.nina > "$WORK/flag_check.nina"
+cat examples/ninaps.DS41/store.nina > "$WORK/flag_check.nina"
 cat >> "$WORK/flag_check.nina" << 'NIA'
 store = Store.new(args()[0], args()[1])
 rows = store.flag_writes(args()[2], args()[3])

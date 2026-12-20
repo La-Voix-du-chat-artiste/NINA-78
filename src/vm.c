@@ -37,6 +37,15 @@ bool sp_vm_init(SpVm *vm, const SpVmOptions *opts, const char *source_path)
         vm->opts.io_reactor = false;
         vm->opts.threads = 1;
     }
+    vm->opts.dump_ast = vm->opts.dump_ast != 0;
+    vm->opts.io_reactor = vm->opts.io_reactor != 0;
+    vm->opts.infer = vm->opts.infer != 0;
+    if (vm->opts.heap_max_bytes == 0) {
+        vm->opts.heap_max_bytes = vm->opts.heap_bytes;
+    }
+    if (vm->opts.threads == 0) {
+        vm->opts.threads = 1;
+    }
     if (vm->opts.heap_bytes == 0 || vm->opts.max_call_depth == 0) {
         return false;
     }

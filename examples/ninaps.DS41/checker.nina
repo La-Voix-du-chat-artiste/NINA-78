@@ -1,0 +1,246 @@
+# checker.nina — client IMAP autonome des gates N1/N2 : login, SELECT,
+# LIST, STATUS, SEARCH SUBJECT ; verifie count / uidvalidity / uidnext /
+# recent / unseen / INBOX / UID du resultat de recherche.
+# Usage: checker.nina <port> <count> <uidvalidity|0> <uidnext> <recent> <unseen> <search_uid> <subject>
+
+class Checker
+  def initialize(port, ec, euv, eun, er, eu, esuid, query)
+    @port = port
+    @ec = ec
+    @euv = euv
+    @eun = eun
+    @er = er
+    @eu = eu
+    @esuid = esuid
+    @query = query
+    @checks = 0
+  end
+
+  def find(s, needle, start)
+    n = needle.length
+    i = start
+    while i <= s.length - n
+      j = 0
+      ok = true
+      while j < n
+        if s[i + j] != needle[j]
+          ok = false
+          j = n
+        else
+          j = j + 1
+        end
+      end
+      if ok
+        return i
+      end
+      i = i + 1
+    end
+    return -1
+  end
+
+  def char_code(c)
+    i = 0
+    while i < 256
+      if char_by_code(i) == c
+        return i
+      end
+      i = i + 1
+    end
+    return 0
+  end
+
+  def substr(s, start, len)
+    if start < 0
+      start = 0
+    end
+    if len < 0
+      len = 0
+    end
+    if start + len > s.length
+      len = s.length - start
+    end
+    out = ""
+    i = 0
+    while i < len
+      out = out + s[start + i]
+      i = i + 1
+    end
+    return out
+  end
+
+  def starts(s, p)
+    if p.length > s.length
+      return false
+    end
+    i = 0
+    while i < p.length
+      if s[i] != p[i]
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  def quote(s)
+    return "\"" + s + "\""
+  end
+
+  def num_after(line, needle)
+    p = self.find(line, needle, 0)
+    if p < 0
+      return -1
+    end
+    i = p + needle.length
+    out = ""
+    while i < line.length
+      c = line[i]
+      cc = self.char_code(c)
+      if cc >= 48 && cc <= 57
+        out = out + c
+        i = i + 1
+      else
+        i = line.length + 1
+      end
+    end
+    if out.length == 0
+      return -1
+    end
+    return out.to_i
+  end
+
+  def read_line
+    out = ""
+    while true
+      ch = tcp_read(@fd, 1)
+      if ch == nil || ch.length == 0
+        return out
+      end
+      out = out + ch
+      if ch == "\n"
+        return out
+      end
+    end
+  end
+
+  def strip_eol(s)
+    out = s
+    if out.length > 0 && out[out.length - 1] == "\n"
+      out = self.substr(out, 0, out.length - 1)
+    end
+    if out.length > 0 && out[out.length - 1] == "\r"
+      out = self.substr(out, 0, out.length - 1)
+    end
+    return out
+  end
+
+  def cmd(line, tag)
+    tcp_write(@fd, line + "\r\n")
+    lines = []
+    done = false
+    while !done
+      raw = self.read_line()
+      if raw == nil || raw.length == 0
+        done = true
+      else
+        l = self.strip_eol(raw)
+        lines.push(l)
+        if self.starts(l, tag + " ")
+          done = true
+        end
+      end
+    end
+    return lines
+  end
+
+  def check(ok, label)
+    @checks = @checks + 1
+    if !ok
+      puts("FAIL " + label)
+      exit(1)
+    end
+  end
+
+  def run
+    @fd = tcp_connect("127.0.0.1", @port)
+    greeting = self.strip_eol(self.read_line())
+    self.check(self.find(greeting, "OK", 0) >= 0, "greeting")
+    self.cmd("c1 LOGIN " + self.quote("ada@example.net") + " " + self.quote("s3cret"), "c1")
+    lines = self.cmd("c2 SELECT INBOX", "c2")
+    exists = -1
+    recent = -1
+    uidv = -1
+    uidnext = -1
+    unseen = -1
+    ok_sel = false
+    i = 0
+    while i < lines.length
+      l = lines[i]
+      if self.find(l, " EXISTS", 0) >= 0
+        exists = self.num_after(l, "* ")
+      end
+      if self.find(l, " RECENT", 0) >= 0
+        recent = self.num_after(l, "* ")
+      end
+      if self.find(l, "UIDVALIDITY", 0) >= 0
+        uidv = self.num_after(l, "UIDVALIDITY ")
+      end
+      if self.find(l, "UIDNEXT", 0) >= 0
+        uidnext = self.num_after(l, "UIDNEXT ")
+      end
+      if self.starts(l, "c2 OK")
+        ok_sel = true
+      end
+      i = i + 1
+    end
+    self.check(ok_sel, "select ok")
+    self.check(exists == @ec, "exists expected " + to_s(@ec) + " got " + to_s(exists))
+    if @euv != 0
+      self.check(uidv == @euv, "uidvalidity expected " + to_s(@euv) + " got " + to_s(uidv))
+    end
+    self.check(uidnext == @eun, "uidnext expected " + to_s(@eun) + " got " + to_s(uidnext))
+    self.check(recent == @er, "recent expected " + to_s(@er) + " got " + to_s(recent))
+    list_lines = self.cmd("c3 LIST \"\" \"*\"", "c3")
+    has_inbox = false
+    j = 0
+    while j < list_lines.length
+      if self.find(list_lines[j], "\"INBOX\"", 0) >= 0
+        has_inbox = true
+      end
+      j = j + 1
+    end
+    self.check(has_inbox, "LIST has INBOX")
+    st = self.cmd("c4 STATUS INBOX (UNSEEN)", "c4")
+    st_unseen = -1
+    k = 0
+    while k < st.length
+      if self.find(st[k], "UNSEEN", 0) >= 0
+        st_unseen = self.num_after(st[k], "UNSEEN ")
+      end
+      k = k + 1
+    end
+    self.check(st_unseen == @eu, "unseen expected " + to_s(@eu) + " got " + to_s(st_unseen))
+    sl = self.cmd("c5 UID SEARCH SUBJECT " + self.quote(@query), "c5")
+    found = -1
+    m = 0
+    while m < sl.length
+      if self.starts(sl[m], "* SEARCH")
+        rest = ""
+        if sl[m].length > 8
+          rest = self.substr(sl[m], 9, sl[m].length - 9)
+        end
+        found = self.num_after(rest, "")
+      end
+      m = m + 1
+    end
+    self.check(found == @esuid, "search expected uid " + to_s(@esuid) + " got " + to_s(found))
+    self.cmd("c6 LOGOUT", "c6")
+    tcp_close(@fd)
+    puts("PASS " + to_s(@checks) + " checks")
+    exit(0)
+  end
+end
+
+a = args()
+ck = Checker.new(a[0].to_i, a[1].to_i, a[2].to_i, a[3].to_i, a[4].to_i, a[5].to_i, a[6].to_i, a[7])
+ck.run()

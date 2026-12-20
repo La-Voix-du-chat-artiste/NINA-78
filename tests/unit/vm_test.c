@@ -44,7 +44,7 @@ static void test_parse_size(void)
 static void test_vm_lifecycle(void)
 {
     SpVm vm;
-    SpVmOptions opts;
+    SpVmOptions opts = {0};
 
     ASSERT_TRUE(sp_vm_init(&vm, NULL, "script.rb"));
     ASSERT_EQ(vm.opts.heap_bytes, SP_DEFAULT_HEAP_BYTES);
@@ -149,7 +149,7 @@ static void test_exit_code_mapping(void)
 static void test_vm_run_integration(void)
 {
     SpVm vm;
-    SpVmOptions opts;
+    SpVmOptions opts = {0};
     SpAst ast;
     SpNodeId program = SP_NODE_INVALID;
     SpProgram prog;

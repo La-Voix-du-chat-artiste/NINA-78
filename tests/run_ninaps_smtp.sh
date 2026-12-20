@@ -1,5 +1,6 @@
 #!/bin/bash
 # N2 — SMTP receive (RFC 5321) via `serve`.
+export NIMAPS_ALLOW_INSECURE=1
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -11,15 +12,15 @@ WORK=tmp/ninaps_n2
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
-cat examples/ninaps/store.nina \
-    examples/ninaps/mime_parse.nina \
-    examples/ninaps/imap_parser.nina \
-    examples/ninaps/imap_respond.nina \
-    examples/ninaps/imap_client.nina \
-    examples/ninaps/imap_session.nina \
-    examples/ninaps/fetcher.nina \
-    examples/ninaps/smtp_server.nina \
-    examples/ninaps/ninaps.nina > "$WORK/ninaps_server.nina"
+cat examples/ninaps.DS41/store.nina \
+    examples/ninaps.DS41/mime_parse.nina \
+    examples/ninaps.DS41/imap_parser.nina \
+    examples/ninaps.DS41/imap_respond.nina \
+    examples/ninaps.DS41/imap_client.nina \
+    examples/ninaps.DS41/imap_session.nina \
+    examples/ninaps.DS41/fetcher.nina \
+    examples/ninaps.DS41/smtp_server.nina \
+    examples/ninaps.DS41/ninaps.nina > "$WORK/ninaps_server.nina"
 
 FAIL=0
 cleanup() {
@@ -33,12 +34,12 @@ nohup ./build/NINA-78 "$WORK/ninaps_server.nina" serve "$IMAP_PORT" "$WORK/a.ngb
 SRV_PID=$!
 sleep 1.2
 
-OUT=$(./build/NINA-78 examples/ninaps/smtp_client.nina "$SMTP_PORT")
+OUT=$(./build/NINA-78 examples/ninaps.DS41/smtp_client.nina "$SMTP_PORT")
 echo "$OUT"
 echo "$OUT" | grep -q "^PASS" || FAIL=1
 
 # IMAP view of the inserted message
-OUT=$(./build/NINA-78 examples/ninaps/checker.nina "$IMAP_PORT" 1 0 2 1 1 1 "Weekly status")
+OUT=$(./build/NINA-78 examples/ninaps.DS41/checker.nina "$IMAP_PORT" 1 0 2 1 1 1 "Weekly status")
 echo "$OUT"
 echo "$OUT" | grep -q "^PASS" || FAIL=1
 

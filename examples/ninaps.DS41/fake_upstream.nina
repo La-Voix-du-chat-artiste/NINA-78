@@ -1,0 +1,334 @@
+# fake_upstream.nina — upstream IMAP4rev1 deterministe pour les tests
+# (concatene avec imap_parser.nina). Repond sur le wire format reel :
+# greeting CAPABILITY, SELECT untagged, UID FETCH avec ENVELOPE et
+# litteral BODY[] {n}, UID STORE. Messages 1..count : sujet
+# "Weekly status <n>", UID = n, \Seen si n % 3 == 0, \Recent si n == 1.
+
+class FakeUpstream
+  def initialize(port, uidvalidity, count)
+    @port = port
+    @uv = uidvalidity
+    @count = count
+    @parser = ImapParser.new
+    @fd = -1
+    @buf = ""
+    @eof = false
+    @tls_ctx = -1
+    @implicit_tls = false
+    @tls_active = false
+  end
+
+  def capability_text
+    base = "IMAP4rev1 SASL-IR UIDPLUS IDLE"
+    if @tls_ctx >= 0 && !@tls_active
+      base = base + " STARTTLS"
+    end
+    return base
+  end
+
+  def all_digits(s)
+    if s == nil || s.length == 0
+      return false
+    end
+    i = 0
+    while i < s.length
+      c = s[i]
+      if c != "0" && c != "1" && c != "2" && c != "3" && c != "4" && c != "5" && c != "6" && c != "7" && c != "8" && c != "9"
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  def reap(pids)
+    alive = []
+    i = 0
+    while i < pids.length
+      p = pids[i]
+      st = actor_fork_check(p)
+      if st == -1
+        alive.push(p)
+      end
+      i = i + 1
+    end
+    return alive
+  end
+
+  def serve
+    cert = env("TLS_CERT_FILE")
+    key = env("TLS_KEY_FILE")
+    if cert.length > 0 && key.length > 0
+      if !tls_available()
+        puts("fake upstream tls: binary built without TLS")
+        exit(1)
+      end
+      ctx = tls_server_new(cert, key)
+      if ctx < 0
+        puts("fake upstream tls: " + tls_last_error())
+        exit(1)
+      end
+      @tls_ctx = ctx
+      if env("FAKE_UPSTREAM_IMPLICIT_TLS") == "1"
+        @implicit_tls = true
+      end
+    end
+    l = tcp_listen(@port)
+    puts("fake upstream listening on " + to_s(@port) + " uv=" + to_s(@uv) + " count=" + to_s(@count))
+    pids = []
+    # SP_FORK_MAX cote natif = 64 : rester sous cette limite (et garder de
+    # la marge pour les autres forks du processus).
+    max_conns = 48
+    while true
+      pret = tcp_poll(l, 100)
+      if pret == true
+        c = tcp_accept(l)
+        if pids.length >= max_conns
+          pids = self.reap(pids)
+        end
+        if pids.length < max_conns
+          pid = actor_fork()
+          if pid == 0
+            tcp_close(l)
+            if @implicit_tls
+              res = tls_accept(@tls_ctx, c)
+              if res < 0
+                tcp_close(c)
+                actor_fork_exit(1)
+              end
+            end
+            self.handle_conn(c)
+            actor_fork_exit(0)
+          else
+            tcp_close(c)
+            pids.push(pid)
+          end
+        else
+          tcp_close(c)
+        end
+      end
+      pids = self.reap(pids)
+    end
+  end
+
+  def read_more
+    if @fd < 0
+      @eof = true
+      return
+    end
+    data = tcp_read(@fd, 65536)
+    if data.length == 0
+      @eof = true
+    else
+      @buf = @buf + data
+    end
+  end
+
+  def read_line
+    done = false
+    out = nil
+    while !done
+      nl = -1
+      i = 0
+      while i < @buf.length && nl < 0
+        if @buf[i] == "\n"
+          nl = i
+        end
+        i = i + 1
+      end
+      if nl >= 0
+        out = ""
+        j = 0
+        while j <= nl
+          out = out + @buf[j]
+          j = j + 1
+        end
+        rest = ""
+        j = nl + 1
+        while j < @buf.length
+          rest = rest + @buf[j]
+          j = j + 1
+        end
+        @buf = rest
+        done = true
+      elsif @eof
+        if @buf.length > 0
+          out = @buf
+          @buf = ""
+        end
+        done = true
+      else
+        self.read_more()
+      end
+    end
+    return out
+  end
+
+  def send_line(s)
+    if @fd >= 0
+      tcp_write(@fd, s + "\r\n")
+    end
+  end
+
+  def join_str(arr, sep)
+    out = ""
+    i = 0
+    while i < arr.length
+      if i > 0
+        out = out + sep
+      end
+      out = out + arr[i]
+      i = i + 1
+    end
+    return out
+  end
+
+  def raw_message(uid)
+    return "Date: Tue, 29 Sep 2026 22:03:10 -0400\r\nFrom: Ada Lovelace <ada@example.net>\r\nTo: Ada Lovelace <ada@example.net>\r\nSubject: Weekly status " + to_s(uid) + "\r\nMessage-ID: <m" + to_s(uid) + "@example.net>\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nBody of message " + to_s(uid) + ".\r\n"
+  end
+
+  def flags_for(uid)
+    fl = []
+    if uid % 3 == 0
+      fl.push("\\Seen")
+    end
+    if uid == 1
+      fl.push("\\Recent")
+    end
+    return "(" + self.join_str(fl, " ") + ")"
+  end
+
+  def send_fetch(uid)
+    raw = self.raw_message(uid)
+    n = raw.length
+    self.send_line("* " + to_s(uid) + " FETCH (UID " + to_s(uid) + " FLAGS " + self.flags_for(uid) + " INTERNALDATE \"30-Sep-2026 12:03:11 +0000\" RFC822.SIZE " + to_s(n) + " ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) BODY[] {" + to_s(n) + "}")
+    tcp_write(@fd, raw)
+    tcp_write(@fd, ")\r\n")
+  end
+
+  def handle_conn(c)
+    @fd = c
+    @buf = ""
+    @eof = false
+    @tls_active = @implicit_tls
+    self.send_line("* OK [CAPABILITY " + self.capability_text() + "] fake upstream ready")
+    running = true
+    while running
+      line = self.read_line()
+      if line == nil
+        running = false
+      else
+        toks = @parser.tokenize(line)
+        if toks.length < 2
+          self.send_line("* BAD empty")
+        else
+          tag = toks[0]
+          verb = to_upper(toks[1])
+          if verb == "CAPABILITY"
+            self.send_line("* CAPABILITY " + self.capability_text())
+            self.send_line(tag + " OK CAPABILITY completed")
+          elsif verb == "STARTTLS"
+            if @tls_ctx >= 0 && !@tls_active
+              self.send_line(tag + " OK Begin TLS negotiation now")
+              res = tls_accept(@tls_ctx, @fd)
+              if res < 0
+                running = false
+              else
+                @tls_active = true
+                @buf = ""
+              end
+            else
+              self.send_line(tag + " BAD STARTTLS unavailable")
+            end
+          elsif verb == "LOGIN"
+            self.send_line(tag + " OK logged in")
+          elsif verb == "SELECT" || verb == "EXAMINE"
+            self.send_line("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)")
+            self.send_line("* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] flags")
+            self.send_line("* " + to_s(@count) + " EXISTS")
+            self.send_line("* 0 RECENT")
+            self.send_line("* OK [UIDVALIDITY " + to_s(@uv) + "] uidvalidity")
+            self.send_line("* OK [UIDNEXT " + to_s(@count + 1) + "] next uid")
+            if verb == "EXAMINE"
+              self.send_line(tag + " OK [READ-ONLY] examined")
+            else
+              self.send_line(tag + " OK [READ-WRITE] selected")
+            end
+          elsif verb == "UID" && toks.length >= 4 && to_upper(toks[2]) == "FETCH"
+            setstr = toks[3]
+            if setstr.length >= 1 && setstr[0] == "("
+              if toks.length >= 5
+                setstr = toks[4]
+              else
+                setstr = "1:*"
+              end
+            end
+            rng = setstr.split(",")[0]
+            parts = rng.split(":")
+            a = parts[0]
+            b = a
+            if parts.length > 1
+              b = parts[1]
+            end
+            start = 1
+            finish = @count
+            if self.all_digits(a)
+              start = a.to_i
+            elsif a == "*"
+              start = @count
+            else
+              start = 1
+            end
+            if self.all_digits(b)
+              finish = b.to_i
+            elsif b == "*"
+              finish = @count
+            else
+              finish = @count
+            end
+            if start > finish
+              tmp = start
+              start = finish
+              finish = tmp
+            end
+            if start < 1
+              start = 1
+            end
+            if finish > @count
+              finish = @count
+            end
+            if start <= finish
+              u = start
+              while u <= finish
+                self.send_fetch(u)
+                u = u + 1
+              end
+            end
+            self.send_line(tag + " OK FETCH completed")
+          elsif verb == "UID" && toks.length >= 4 && to_upper(toks[2]) == "STORE"
+            self.send_line(tag + " OK stored")
+          elsif verb == "UID" && toks.length >= 4 && to_upper(toks[2]) == "SEARCH"
+            self.send_line("* SEARCH")
+            self.send_line(tag + " OK SEARCH completed")
+          elsif verb == "NOOP" || verb == "CHECK"
+            self.send_line(tag + " OK NOOP completed")
+          elsif verb == "LOGOUT"
+            self.send_line("* BYE fake upstream signing off")
+            self.send_line(tag + " OK logout complete")
+            running = false
+          else
+            self.send_line(tag + " BAD unsupported")
+          end
+        end
+      end
+    end
+    if @fd >= 0
+      tcp_close(@fd)
+      @fd = -1
+    end
+  end
+end
+
+a = args()
+fu = FakeUpstream.new(a[0].to_i, a[1].to_i, a[2].to_i)
+fu.serve()

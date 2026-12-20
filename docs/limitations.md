@@ -162,7 +162,7 @@ utilisable dans ce document :
 - **LIM-038** (`Array#each { |x| ... }` spawne un acteur par élément, exécuté en vagues de `SP_ACTOR_MAX` avec drain du scheduler ; synchrone, ordre déterministe ; bloc `each` limité à 0/1/2 paramètres) : `docs/grammar.md` §9.3.
 - **LIM-039** (`clock_ms()` non déterministe : benchmark uniquement, jamais en fixture golden) : `docs/grammar.md` §9.4.
 - **LIM-040** (un bloc ne se deep-copy pas entre arènes — `SP_COPY_UNSUPPORTED` ; seul l'id de noeud, stable entre arènes, est transmis à un acteur-bloc) : `docs/grammar.md` §9.3, `src/value.c`.
-- **LIM-041** (réseau CP-30 : sockets TCP bloquants uniquement, un seul thread OS, accept séquentiel — chaque connexion est traitée par un acteur spawned via `actor_drain()` ; pas de TLS, pas d'UDP, pas de HTTP/2, pas de keep-alive ; `tcp_read` plafonné à 65 536 octets par appel, tampon de pile — aucun malloc hors arène) : `docs/grammar.md` §10.
+- **LIM-041** (réseau CP-30 : sockets TCP bloquants uniquement, un seul thread OS, accept séquentiel — chaque connexion est traitée par un acteur spawned via `actor_drain()` ; pas d'UDP, pas de HTTP/2, pas de keep-alive ; `tcp_read` plafonné à 65 536 octets par appel, tampon de pile — aucun malloc hors arène). TLS optionnel CP-82 (`make NINA78_TLS=1`, OpenSSL système, handshake bloquant borné à 15 s) ; sans ce flag les builtins `tls_*` sont des stubs : `docs/grammar.md` §10.
 - **LIM-042** (REGAL CP-31 : pas de Hash, headers en Array de paires avec lookup linéaire ; valeur d'header tronquée au premier `:` après le nom) : `docs/regal_spec.md` §2/§4.
 - **LIM-043** (REGAL CP-31 : pas de `require` — le lanceur concatène `examples/regal.rb` + l'app ; l'app doit être une classe `< RegalApp` spawnée comme acteur, les objets ne passant pas entre acteurs) : `docs/regal_spec.md` §3, `docs/grammar.md` §11.
 - **LIM-044** (CP-32 : `compile` embarque la source en clair dans le binaire — pas d'obfuscation ; dépend de `cc` et de la lib statique au moment du compile ; l'exécutable reste un interpréteur embarqué, pas de code natif AOT) : `docs/grammar.md` §12, `DISCOVERY.md` §18.
@@ -215,7 +215,6 @@ utilisable dans ce document :
   traduits. Sur le bench Levenshtein, --llvm (150 ms) reste sous le
   bytecode (78 ms) à cause des appels runtime non inlinés — l'AOT C
   (CP-79, 7 ms) reste la voie perf. Voir `src/llvmaot.h`.
-
 - **LIM-071** (graphisme hébergé) : `Bytes` est un buffer mutable à
   longueur fixe dans l'arène et `SpGfxSession` est une valeur opaque
   generation/propriétaire ; les deux sont non copiables entre arènes et non

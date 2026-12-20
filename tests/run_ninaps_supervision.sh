@@ -2,6 +2,7 @@
 # tests/run_ninaps_supervision.sh — N4 supervision gate.
 # Fork-per-fetcher supervisor: a dead/unreachable upstream must NOT crash
 # the serve loop; the fetcher child exits non-zero and is dropped.
+export NIMAPS_ALLOW_INSECURE=1
 set -u
 cd "$(dirname "$0")/.."
 
@@ -18,14 +19,14 @@ fail=0
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
-cat examples/ninaps/store.nina \
-    examples/ninaps/mime_parse.nina \
-    examples/ninaps/imap_parser.nina \
-    examples/ninaps/imap_respond.nina \
-    examples/ninaps/imap_client.nina \
-    examples/ninaps/imap_session.nina \
-    examples/ninaps/fetcher.nina \
-    examples/ninaps/ninaps.nina > "$WORK/ninaps_server.nina"
+cat examples/ninaps.DS41/store.nina \
+    examples/ninaps.DS41/mime_parse.nina \
+    examples/ninaps.DS41/imap_parser.nina \
+    examples/ninaps.DS41/imap_respond.nina \
+    examples/ninaps.DS41/imap_client.nina \
+    examples/ninaps.DS41/imap_session.nina \
+    examples/ninaps.DS41/fetcher.nina \
+    examples/ninaps.DS41/ninaps.nina > "$WORK/ninaps_server.nina"
 
 export NIMAPS_SECRET_KEY=000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f
 rm -f /tmp/supervision_test.log
@@ -79,14 +80,14 @@ PORT_HUNG=${NINAPS_HUNG_TEST_PORT:-11771}
 HUNG_LOG=/tmp/supervision_hung.log
 HUNG_PID=
 
-cat examples/ninaps/store.nina \
-    examples/ninaps/mime_parse.nina \
-    examples/ninaps/imap_parser.nina \
-    examples/ninaps/imap_respond.nina \
-    examples/ninaps/imap_client.nina \
-    examples/ninaps/imap_session.nina \
-    examples/ninaps/fetcher.nina \
-    examples/ninaps/ninaps.nina > "$WORK/ninaps_server.nina"
+cat examples/ninaps.DS41/store.nina \
+    examples/ninaps.DS41/mime_parse.nina \
+    examples/ninaps.DS41/imap_parser.nina \
+    examples/ninaps.DS41/imap_respond.nina \
+    examples/ninaps.DS41/imap_client.nina \
+    examples/ninaps.DS41/imap_session.nina \
+    examples/ninaps.DS41/fetcher.nina \
+    examples/ninaps.DS41/ninaps.nina > "$WORK/ninaps_server.nina"
 
 ./build/NINA-78 tests/hung_upstream.nina "$HUNG_PORT" > /tmp/hung_upstream.log 2>&1 &
 HUNG_PID=$!

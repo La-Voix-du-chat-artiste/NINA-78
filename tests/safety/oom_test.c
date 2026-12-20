@@ -93,7 +93,7 @@ static void write_file(const char *path, const char *content, size_t len)
 static void test_read_ok(void)
 {
     SpVm vm;
-    SpVmOptions opts;
+    SpVmOptions opts = {0};
     char *path = temp_path("ok.rb");
 
     ASSERT_TRUE(path != NULL);
@@ -197,7 +197,7 @@ static void test_read_degenerate(void)
 
     /* budget d'arène trop petit pour le fichier -> OOM, diagnostic */
     {
-        SpVmOptions opts;
+        SpVmOptions opts = {0};
         size_t sz = 4096;
         char *content = malloc(sz);
 

@@ -1,0 +1,206 @@
+# transcript_client.nina — rejoue un transcript S:/C:/L: octet pour octet
+# contre le serveur IMAP. Usage: transcript_client.nina <port> <fichier>
+# L: fournit le contenu (sans CRLF) d'un litteral {n} / {n+} ; le client
+# ajoute le CRLF de fin de commande comme un client IMAP reel.
+
+class TranscriptClient
+  def initialize(port, path)
+    @port = port
+    @path = path
+    @commands = 0
+    @pending_lit = -1
+    @await_cont = false
+    @lit_non_sync = false
+  end
+
+  def find(s, needle, start)
+    n = needle.length
+    i = start
+    while i <= s.length - n
+      j = 0
+      ok = true
+      while j < n
+        if s[i + j] != needle[j]
+          ok = false
+          j = n
+        else
+          j = j + 1
+        end
+      end
+      if ok
+        return i
+      end
+      i = i + 1
+    end
+    return -1
+  end
+
+  def starts(s, p)
+    if p.length > s.length
+      return false
+    end
+    i = 0
+    while i < p.length
+      if s[i] != p[i]
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  def substr(s, start, len)
+    if start < 0
+      start = 0
+    end
+    if len < 0
+      len = 0
+    end
+    if start + len > s.length
+      len = s.length - start
+    end
+    out = ""
+    i = 0
+    while i < len
+      out = out + s[start + i]
+      i = i + 1
+    end
+    return out
+  end
+
+  def strip_eol(s)
+    out = s
+    if out.length > 0 && out[out.length - 1] == "\n"
+      out = self.substr(out, 0, out.length - 1)
+    end
+    if out.length > 0 && out[out.length - 1] == "\r"
+      out = self.substr(out, 0, out.length - 1)
+    end
+    return out
+  end
+
+  def read_line
+    out = ""
+    done = false
+    while !done
+      ch = tcp_read(@fd, 1)
+      if ch == nil || ch.length == 0
+        done = true
+      else
+        out = out + ch
+        if ch == "\n"
+          done = true
+        end
+      end
+    end
+    return self.strip_eol(out)
+  end
+
+  def literal_count(cmd)
+    last = cmd.length - 1
+    while last >= 0 && (cmd[last] == " " || cmd[last] == "\t" || cmd[last] == "\r")
+      last = last - 1
+    end
+    if last < 2 || cmd[last] != "}"
+      return -1
+    end
+    open = -1
+    i = 0
+    while i <= last
+      if cmd[i] == "{"
+        open = i
+      end
+      i = i + 1
+    end
+    if open < 0
+      return -1
+    end
+    body = self.substr(cmd, open + 1, last - open - 1)
+    @lit_non_sync = false
+    if body.length > 0 && body[body.length - 1] == "+"
+      @lit_non_sync = true
+      body = self.substr(body, 0, body.length - 1)
+    end
+    if body.length == 0
+      return -1
+    end
+    n = body.to_i
+    if to_s(n) != body
+      return -1
+    end
+    return n
+  end
+
+  def run
+    @fd = tcp_connect("127.0.0.1", @port)
+    raw = read_file(@path)
+    lines = raw.split("\n")
+    i = 0
+    while i < lines.length
+      line = self.strip_eol(lines[i])
+      if self.starts(line, "S: ")
+        want = self.substr(line, 3, line.length - 3)
+        got = self.read_line()
+        if got != want
+          puts("FAIL transcript line " + to_s(i + 1))
+          puts("  expected: " + want)
+          puts("  got:      " + got)
+          tcp_close(@fd)
+          exit(1)
+        end
+        if @await_cont && self.starts(want, "+ ")
+          @await_cont = false
+        end
+      elsif self.starts(line, "C: ")
+        if @pending_lit >= 0
+          puts("FAIL transcript line " + to_s(i + 1) + ": missing L: literal payload")
+          tcp_close(@fd)
+          exit(1)
+        end
+        cmd = self.substr(line, 3, line.length - 3)
+        tcp_write(@fd, cmd + "\r\n")
+        n = self.literal_count(cmd)
+        if n >= 0
+          @pending_lit = n
+          if !@lit_non_sync
+            @await_cont = true
+          end
+        end
+        @commands = @commands + 1
+      elsif self.starts(line, "L: ")
+        if @pending_lit < 0
+          puts("FAIL transcript line " + to_s(i + 1) + ": unexpected literal payload")
+          tcp_close(@fd)
+          exit(1)
+        end
+        if @await_cont
+          puts("FAIL transcript line " + to_s(i + 1) + ": literal payload before continuation")
+          tcp_close(@fd)
+          exit(1)
+        end
+        payload = self.substr(line, 3, line.length - 3)
+        if payload.length != @pending_lit
+          puts("FAIL transcript line " + to_s(i + 1) + ": literal length " + to_s(payload.length) + " != " + to_s(@pending_lit))
+          tcp_close(@fd)
+          exit(1)
+        end
+        tcp_write(@fd, payload + "\r\n")
+        @pending_lit = -1
+        @commands = @commands + 1
+      end
+      i = i + 1
+    end
+    if @pending_lit >= 0 || @await_cont
+      puts("FAIL transcript ended with incomplete literal")
+      tcp_close(@fd)
+      exit(1)
+    end
+    tcp_close(@fd)
+    puts("PASS " + to_s(@commands) + " commands")
+    exit(0)
+  end
+end
+
+a = args()
+tc = TranscriptClient.new(a[0].to_i, a[1])
+tc.run()

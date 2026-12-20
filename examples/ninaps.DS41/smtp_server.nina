@@ -1,0 +1,307 @@
+# smtp_server.nina — reception SMTP (RFC 5321) : greeting, EHLO/HELO,
+# MAIL/RCPT/DATA (dot-stuffing), RSET/QUIT. Un acteur par connexion.
+# `250` n'est emis qu'apres insertion persistee dans Property/Graph.
+
+class SmtpSession
+  def initialize
+    @fd = -1
+    @buf = ""
+    @eof = false
+    @line_too_long = false
+    @from = ""
+    @have_mail = false
+    @rcpts = []
+    @text = Text.new
+    @tls_ctx = -1
+    @tls_active = false
+  end
+
+  def serve_conn(fd, ngb, prp, tls_ctx, tls_active)
+    @fd = fd
+    @store = Store.new(ngb, prp)
+    @mime = MimeParser.new
+    @text = Text.new
+    @buf = ""
+    @eof = false
+    @line_too_long = false
+    @from = ""
+    @have_mail = false
+    @rcpts = []
+    @tls_ctx = tls_ctx
+    @tls_active = tls_active
+    self.run()
+  end
+
+  def handle
+    m = actor_receive()
+    ctx = -1
+    if m["tls_ctx"] != nil
+      ctx = m["tls_ctx"]
+    end
+    active = false
+    if m["tls_active"] != nil && m["tls_active"] == "1"
+      active = true
+    end
+    self.serve_conn(m["fd"], m["ngb"], m["prp"], ctx, active)
+  end
+
+  def write_line(s)
+    tcp_write(@fd, s + "\r\n")
+  end
+
+  def read_more
+    if !tcp_poll(@fd, 300000)
+      @eof = true
+      return
+    end
+    data = tcp_read(@fd, 65536)
+    if data.length == 0
+      @eof = true
+    else
+      @buf = @buf + data
+    end
+  end
+
+  # Ligne bornee a 64 Ko : au-dela on draine jusqu'au prochain LF sans
+  # stocker et @line_too_long signale l'erreur a l'appelant.
+  def read_line
+    @line_too_long = false
+    limit = 65536
+    while true
+      nl = @text.find(@buf, "\n", 0)
+      if nl >= 0
+        if nl + 1 > limit || @line_too_long
+          @buf = @text.slice_from(@buf, nl + 1)
+          @line_too_long = true
+          return ""
+        end
+        out = @text.substr(@buf, 0, nl + 1)
+        @buf = @text.slice_from(@buf, nl + 1)
+        return out
+      end
+      if @buf.length > limit
+        @buf = ""
+        @line_too_long = true
+      end
+      if @eof
+        if @line_too_long
+          @buf = ""
+          return ""
+        end
+        if @buf.length > 0
+          out = @buf
+          @buf = ""
+          return out
+        end
+        return nil
+      end
+      self.read_more()
+    end
+    return nil
+  end
+
+  # Retire uniquement CR et LF finaux (jamais les espaces/tabs du corps).
+  def strip_crlf(line)
+    out = line
+    if out != nil && out.length > 0 && out[out.length - 1] == "\n"
+      out = @text.substr(out, 0, out.length - 1)
+    end
+    if out != nil && out.length > 0 && out[out.length - 1] == "\r"
+      out = @text.substr(out, 0, out.length - 1)
+    end
+    return out
+  end
+
+  def split_first_word(line)
+    sp = @text.find(line, " ", 0)
+    if sp < 0
+      return [line, ""]
+    end
+    return [@text.substr(line, 0, sp), @text.slice_from(line, sp + 1)]
+  end
+
+  def extract_angle(rest)
+    lb = @text.find(rest, "<", 0)
+    if lb < 0
+      return @text.trim(rest)
+    end
+    rb = @text.find(rest, ">", lb + 1)
+    if rb < 0
+      return @text.trim(@text.slice_from(rest, lb + 1))
+    end
+    return @text.substr(rest, lb + 1, rb - lb - 1)
+  end
+
+  def reset_tx
+    @from = ""
+    @have_mail = false
+    @rcpts = []
+  end
+
+  def run
+    self.write_line("220 nimaps ESMTP ready")
+    quit = false
+    while !quit && !@eof
+      line = self.read_line()
+      if line == nil
+        quit = true
+      elsif @line_too_long
+        self.write_line("500 5.5.2 line too long")
+      else
+        raw = self.strip_crlf(line)
+        pair = self.split_first_word(raw)
+        verb = to_upper(pair[0])
+        rest = pair[1]
+        if verb == "EHLO"
+          self.reset_tx()
+          self.write_line("250-nimaps")
+          self.write_line("250-PIPELINING")
+          self.write_line("250-8BITMIME")
+          if @tls_ctx >= 0 && !@tls_active
+            self.write_line("250-STARTTLS")
+          end
+          self.write_line("250 SIZE 26214400")
+        elsif verb == "HELO"
+          self.reset_tx()
+          self.write_line("250 nimaps")
+        elsif verb == "STARTTLS"
+          if @tls_active
+            self.write_line("503 5.5.1 TLS already active")
+          elsif @tls_ctx < 0
+            self.write_line("454 4.7.0 TLS not available")
+          elsif @have_mail
+            self.write_line("503 5.5.1 MAIL transaction in progress")
+          else
+            self.write_line("220 2.0.0 Ready to start TLS")
+            res = tls_accept(@tls_ctx, @fd)
+            if res < 0
+              @eof = true
+            else
+              @tls_active = true
+              @buf = ""
+              @line_too_long = false
+              self.reset_tx()
+            end
+          end
+        elsif verb == "MAIL"
+          if @have_mail
+            self.write_line("503 5.5.1 nested MAIL not allowed")
+          else
+            @from = self.extract_angle(rest)
+            @have_mail = true
+            @rcpts = []
+            self.write_line("250 OK")
+          end
+        elsif verb == "RCPT"
+          if !@have_mail
+            self.write_line("503 5.5.1 MAIL first")
+          else
+            addr = self.extract_angle(rest)
+            @store.reload
+            canon = @store.find_mailbox(addr)
+            if canon == nil
+              self.write_line("550 5.1.1 no such user")
+            else
+              @rcpts.push(canon)
+              self.write_line("250 OK")
+            end
+          end
+        elsif verb == "DATA"
+          if !@have_mail || @rcpts.length == 0
+            self.write_line("503 5.5.1 RCPT first")
+          else
+            self.write_line("354 End data with <CR><LF>.<CR><LF>")
+            data = ""
+            in_data = true
+            too_big = false
+            aborted = false
+            while in_data
+              dl = self.read_line()
+              if dl == nil
+                in_data = false
+                aborted = true
+              elsif @line_too_long
+                too_big = true
+              else
+                d = self.strip_crlf(dl)
+                if d == "."
+                  in_data = false
+                else
+                  if d.length > 0 && d[0] == "."
+                    d = @text.slice_from(d, 1)
+                  end
+                  if data.length + d.length + 2 > 26214400
+                    too_big = true
+                  elsif !too_big
+                    data = data + d + "\r\n"
+                  end
+                end
+              end
+            end
+            if aborted
+              quit = true
+            elsif too_big
+              self.write_line("552 5.3.4 message too big")
+            else
+              ok = self.commit_data(data)
+              if ok
+                self.write_line("250 2.0.0 OK queued")
+              else
+                self.write_line("451 4.3.0 local error in processing")
+              end
+            end
+            self.reset_tx()
+          end
+        elsif verb == "RSET"
+          self.reset_tx()
+          self.write_line("250 OK")
+        elsif verb == "NOOP"
+          self.write_line("250 OK")
+        elsif verb == "QUIT"
+          self.write_line("221 Bye")
+          quit = true
+        else
+          self.write_line("500 5.5.1 unrecognized command")
+        end
+      end
+    end
+    tcp_close(@fd)
+  end
+
+  def commit_data(raw)
+    internal = @mime.now_imap_date()
+    its = @mime.parse_imap_date(internal)
+    ok = true
+    i = 0
+    while i < @rcpts.length
+      email = @rcpts[i]
+      self.ensure_rcpt_inbox(email)
+      parsed = @mime.parse(raw)
+      opts = {
+        "flags" => [],
+        "recent" => true,
+        "raw" => raw,
+        "size" => raw.length,
+        "internal_date" => internal,
+        "internal_ts" => its
+      }
+      uid = @store.insert_parsed(email, "INBOX", parsed, opts)
+      if uid == nil || uid <= 0
+        ok = false
+      end
+      i = i + 1
+    end
+    if ok
+      @store.persist()
+    end
+    @rcpts = []
+    return ok
+  end
+
+  def ensure_rcpt_inbox(email)
+    @store.reload
+    if @store.find_folder(email, "INBOX") == nil
+      @store.ensure_inbox(email)
+    end
+  end
+end

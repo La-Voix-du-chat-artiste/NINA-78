@@ -432,8 +432,19 @@ client minimal : `examples/webclient_demo.rb`. Smoke test manuel (hors
 `make test`, il bind un port) : `sh tests/run_network.sh`.
 
 L'échappement `\r` a été ajouté aux chaînes (CP-30) pour le CRLF HTTP.
-Pas de TLS, pas d'UDP, pas de `fork`/thread par connexion : comparaison
-real-world (puma, wrk, ab) en HTTP/1.1 clair sur loopback.
+Pas d'UDP, pas de `fork`/thread par connexion : comparaison real-world
+(puma, wrk, ab) en HTTP/1.1 clair sur loopback.
+
+TLS optionnel (CP-82, `make NINA78_TLS=1`, OpenSSL système) : les
+descripteurs acceptés par `tls_accept(ctx, conn)` ou connectés par
+`tls_connect(host, port, ca_file)` deviennent transparents pour
+`tcp_read`/`tcp_write`/`tcp_close`/`tcp_poll`. Builtins associés :
+`tls_available()`, `tls_server_new(cert, key)`, `tls_starttls(conn,
+host, ca_file)`, `tls_is_active(conn)`, `tls_last_error()` (et alias
+`tls_read`/`tls_write`/`tls_close`). Sans `NINA78_TLS=1`, ces builtins
+existent en stubs et renvoient `false`/`-1`. Handshake borné à 15 s,
+TLS 1.2 minimum, vérification du certificat serveur et du nom d'hôte
+côté client.
 
 Mesures de référence (CP-30, `ab` sur :8080, même corps 24 octets,
 `Connection: close`) : NINA-78 (`webserver_real.rb`) **8 349 req/s à

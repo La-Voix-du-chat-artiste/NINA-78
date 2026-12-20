@@ -23,6 +23,8 @@ typedef enum {
     SP_CONTRACTS_OFF
 } SpContractsMode;
 
+/* Zero-initialize before setting individual fields. Boolean options are
+ * stored as bytes and normalized by sp_vm_init. */
 typedef struct SpVmOptions {
     SpContractsMode contracts;
     size_t heap_bytes;      /* >= 1 */
@@ -38,14 +40,14 @@ typedef struct SpVmOptions {
                               * atteint N octets (ACTOR_GC_CODING_PLAN.md) */
     size_t max_call_depth;  /* >= 1 */
     size_t max_steps;       /* 0 = illimité */
-    bool dump_ast;
-    bool io_reactor;        /* CP-53 : --io=reactor, sockets non bloquantes
+    uint8_t dump_ast;       /* normalized 0/1; zero-initialize options */
+    uint8_t io_reactor;     /* CP-53 : --io=reactor, sockets non bloquantes
                              * + poll() dans le scheduler (PoC, DISCOVERY §26) */
     size_t threads;         /* CP-54 step 4 : --threads=N, pool de workers
                              * OS pour le scheduler (1 = mono-thread) */
     int prog_argc;          /* CP-75 : arguments CLI après le script */
     char **prog_argv;
-    bool infer;             /* CP-80 : --infer, inférence de types par slot
+    uint8_t infer;          /* CP-80 : --infer, inférence de types par slot
                              * + opcodes spécialisés (DISCOVERY §49) */
 } SpVmOptions;
 

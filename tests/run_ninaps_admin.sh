@@ -29,8 +29,8 @@ run() {
 rm -rf "$WORK"
 mkdir -p "$WORK"
 cat examples/regal.rb \
-    examples/ninaps/store.nina \
-    examples/ninaps/admin_server.nina > "$WORK/admin.nina"
+    examples/ninaps.DS41/store.nina \
+    examples/ninaps.DS41/admin_server.nina > "$WORK/admin.nina"
 
 echo "== refuse to start without ADMIN_TOKEN"
 if ./build/NINA-78 "$WORK/admin.nina" "$PORT" "$WORK/a.ngb" "$WORK/a.prp" > /tmp/admin_gate_notoken.log 2>&1; then

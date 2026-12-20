@@ -78,6 +78,7 @@ static int parse_args(int argc, char **argv, SpVmOptions *opts,
     opts->max_steps = SP_DEFAULT_MAX_STEPS;
     opts->dump_ast = false;
     opts->io_reactor = false;
+    opts->infer = false;
     opts->threads = 1;
     opts->prog_argc = 0; /* CP-75 */
     opts->prog_argv = NULL;
@@ -241,7 +242,7 @@ static bool emit_aot_code(const char *source, int aot_mode, char **out,
                          size_t *out_len)
 {
     SpVm vm;
-    SpVmOptions opts;
+    SpVmOptions opts = {0};
     SpAst ast;
     SpNodeId program = SP_NODE_INVALID;
     SpProgram prog;
@@ -286,7 +287,7 @@ static int cmd_compile_llvm(const char *src_path, const char *out_path)
 {
 #ifdef SP_HAVE_LLVM
     SpVm vm;
-    SpVmOptions opts;
+    SpVmOptions opts = {0};
     SpAst ast;
     SpNodeId program = SP_NODE_INVALID;
     SpProgram prog;
@@ -434,7 +435,7 @@ static int cmd_compile_llvm(const char *src_path, const char *out_path)
             "\";\n"
             "int main(int argc, char **argv)\n"
             "{\n"
-            "    SpVmOptions opts;\n"
+            "    SpVmOptions opts = {0};\n"
             "    int i;\n"
             "    memset(&opts, 0, sizeof(opts));\n"
             "    opts.contracts = SP_CONTRACTS_OFF;\n"
@@ -580,7 +581,7 @@ static int cmd_compile(const char *src_path, const char *out_path,
     if (fprintf(gen,
                 "int main(int argc, char **argv)\n"
                 "{\n"
-                "    SpVmOptions opts;\n"
+                "    SpVmOptions opts = {0};\n"
                 "    int i;\n"
                 "    /* CP-35 : contrats OFF par defaut en compile ;\n"
                 "       --contracts=all les reactive. */\n"
@@ -699,7 +700,7 @@ static int parse_compile_args(int argc, char **argv, const char **src,
 static int cmd_run_bc(const char *path)
 {
     SpVm vm;
-    SpVmOptions opts;
+    SpVmOptions opts = {0};
     SpBytecode bc;
     SpProgram prog;
     SpEvalLimits lim;
@@ -779,7 +780,7 @@ static int cmd_run_bc(const char *path)
 static int cmd_compile_bc(const char *src_path, const char *out_path)
 {
     SpVm vm;
-    SpVmOptions opts;
+    SpVmOptions opts = {0};
     SpAst ast;
     SpProgram prog;
     SpNodeId program = SP_NODE_INVALID;
@@ -841,7 +842,7 @@ static int cmd_compile_bc(const char *src_path, const char *out_path)
 
 int main(int argc, char **argv)
 {
-    SpVmOptions opts;
+    SpVmOptions opts = {0};
     const char *path = NULL;
     char *source;
     size_t len = 0;

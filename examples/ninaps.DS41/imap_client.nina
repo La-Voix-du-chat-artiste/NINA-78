@@ -1,0 +1,440 @@
+# imap_client.nina — client IMAP4rev1 reel (RFC 3501) pour le fetcher
+# upstream. Lit le wire format (greeting, LOGIN, SELECT, UID FETCH avec
+# litteraux {n}, UID STORE, LOGOUT). Boucle de lecture courte (tcp_read
+# peut retourner moins que demande) ; un litteral est isole du reste de
+# la ligne avant tokenisation.
+#
+# Limites documentees : les chaines quotees sans quotes/parentheses
+# echappees dans un ENVELOPE ne sont pas re-decoupees (on ne s'en sert
+# pas : le message brut du litteral est re-analyse par MimeParser) ;
+# premier lot de FETCH uniquement par appel.
+
+class ImapClient
+  def initialize(host, port)
+    @host = host
+    @port = port
+    @fd = -1
+    @buf = ""
+    @eof = false
+    @tag = 0
+    @protocol_error = false
+    @parser = ImapParser.new
+    @text = Text.new
+  end
+
+  def quote(s)
+    return @text.quote(s)
+  end
+
+  def read_greeting
+    line = self.read_line()
+    if line == nil
+      return false
+    end
+    up = to_upper(line)
+    return @text.contains(up, "OK")
+  end
+
+  def connect
+    @fd = tcp_connect(@host, @port)
+    @buf = ""
+    @eof = false
+    return self.read_greeting()
+  end
+
+  # TLS implicite (993/465) : handshake avant le greeting.
+  def connect_tls(ca_file)
+    @fd = tls_connect(@host, @port, ca_file)
+    @buf = ""
+    @eof = false
+    if @fd < 0
+      @protocol_error = true
+      return false
+    end
+    return self.read_greeting()
+  end
+
+  # STARTTLS sur une connexion claire deja ouverte.
+  def starttls(ca_file)
+    if @fd < 0
+      return false
+    end
+    tag = self.next_tag()
+    self.send_line(tag + " STARTTLS")
+    entries = self.read_response(tag)
+    if !self.response_ok(entries, tag)
+      return false
+    end
+    ok = tls_starttls(@fd, @host, ca_file)
+    if !ok
+      @protocol_error = true
+      return false
+    end
+    @buf = ""
+    @parser = ImapParser.new
+    return true
+  end
+
+  def close
+    if @fd >= 0
+      tcp_close(@fd)
+      @fd = -1
+    end
+    true
+  end
+
+  def read_more
+    if @fd < 0
+      @eof = true
+      return
+    end
+    if !tcp_poll(@fd, 30000)
+      @protocol_error = true
+      @eof = true
+      return
+    end
+    # Chunks bornes : Text#substr/slice_from construisent les chaines
+    # caractere par caractere (NINA-78 n'a pas de substring natif), donc
+    # un gros tampon couterait O(n^2) octets d'arene.
+    data = tcp_read(@fd, 512)
+    if data.length == 0
+      @eof = true
+    else
+      @buf = @buf + data
+    end
+  end
+
+  def read_line
+    done = false
+    out = nil
+    while !done
+      nl = @text.find(@buf, "\n", 0)
+      if nl >= 0
+        out = @text.substr(@buf, 0, nl + 1)
+        @buf = @text.slice_from(@buf, nl + 1)
+        done = true
+      elsif @eof
+        if @buf.length > 0
+          out = @buf
+          @buf = ""
+        end
+        done = true
+      else
+        self.read_more()
+      end
+    end
+    return out
+  end
+
+  def read_exact(n)
+    while @buf.length < n && !@eof
+      self.read_more()
+    end
+    if @buf.length < n
+      @buf = ""
+      @protocol_error = true
+      return nil
+    end
+    if @buf.length == n
+      out = @buf
+      @buf = ""
+      return out
+    end
+    out = @text.substr(@buf, 0, n)
+    @buf = @text.slice_from(@buf, n)
+    return out
+  end
+
+  def next_tag
+    @tag = @tag + 1
+    return "c" + to_s(@tag)
+  end
+
+  def send_line(s)
+    tcp_write(@fd, s + "\r\n")
+  end
+
+  def first_token(line)
+    toks = @parser.tokenize(line)
+    if toks.length == 0
+      return ""
+    end
+    return toks[0]
+  end
+
+  def is_ok_tagged(line, tag)
+    toks = @parser.tokenize(line)
+    if toks.length >= 2 && toks[0] == tag && to_upper(toks[1]) == "OK"
+      return true
+    end
+    return false
+  end
+
+  # Lit jusqu'a la ligne taguee `tag` ; retourne un Array d'entrees
+  # {"line"=>ligne brute, "literal"=>octets ou nil}. Chaque ligne avec
+  # litteral est lue en entier (octets exacts) avant de continuer.
+  def read_response(tag)
+    entries = []
+    done = false
+    while !done
+      line = self.read_line()
+      if line == nil
+        done = true
+      else
+        li = @parser.literal_info(line)
+        if li != nil
+          n = li["n"]
+          if n > 26214400
+            @protocol_error = true
+            self.close()
+            done = true
+          else
+            data = self.read_exact(n)
+            if data == nil
+              done = true
+            else
+              # consommer la fin de ligne apres le litteral
+              rest = self.read_line()
+              if rest == nil
+                @protocol_error = true
+                done = true
+              else
+                prefix = li["prefix"]
+                entries.push({"line" => prefix + data + rest, "prefix" => prefix, "literal" => data, "rest" => rest})
+                if self.is_ok_tagged(prefix, tag)
+                  done = true
+                end
+              end
+            end
+          end
+        else
+          entries.push({"line" => line, "prefix" => line, "literal" => nil, "rest" => ""})
+          if self.is_ok_tagged(line, tag)
+            done = true
+          end
+        end
+      end
+    end
+    return entries
+  end
+
+  def response_ok(entries, tag)
+    i = 0
+    while i < entries.length
+      toks = @parser.tokenize(entries[i]["line"])
+      if toks.length >= 2 && toks[0] == tag && to_upper(toks[1]) == "OK"
+        return true
+      end
+      i = i + 1
+    end
+    return false
+  end
+
+  def number_after(s, needle)
+    p = @text.find(s, needle, 0)
+    if p < 0
+      return -1
+    end
+    i = p + needle.length
+    out = ""
+    while i < s.length
+      c = s[i]
+      cc = @text.char_code(c)
+      if cc >= 48 && cc <= 57
+        out = out + c
+        i = i + 1
+      else
+        i = s.length + 100
+      end
+    end
+    if out.length == 0
+      return -1
+    end
+    return out.to_i
+  end
+
+  def login(user, pass)
+    tag = self.next_tag()
+    self.send_line(tag + " LOGIN " + self.quote(user) + " " + self.quote(pass))
+    entries = self.read_response(tag)
+    return self.response_ok(entries, tag)
+  end
+
+  def select(name)
+    tag = self.next_tag()
+    self.send_line(tag + " SELECT " + self.quote(name))
+    entries = self.read_response(tag)
+    uidv = -1
+    uidnext = -1
+    exists = -1
+    i = 0
+    while i < entries.length
+      line = entries[i]["line"]
+      up = to_upper(line)
+      if @text.contains(up, "UIDVALIDITY")
+        uidv = self.number_after(up, "UIDVALIDITY ")
+      elsif @text.contains(up, "UIDNEXT")
+        uidnext = self.number_after(up, "UIDNEXT ")
+      elsif @text.contains(up, " EXISTS")
+        toks = @parser.tokenize(line)
+        if toks.length >= 2 && toks[0] == "*"
+          exists = toks[1].to_i
+        end
+      end
+      i = i + 1
+    end
+    return {
+      "ok" => self.response_ok(entries, tag),
+      "uidvalidity" => uidv,
+      "uidnext" => uidnext,
+      "exists" => exists
+    }
+  end
+
+  def skip_balanced(toks, i)
+    depth = 0
+    started = false
+    j = i
+    done = false
+    while j < toks.length && !done
+      t = toks[j]
+      if t == "("
+        depth = depth + 1
+        started = true
+        j = j + 1
+      elsif t == ")"
+        depth = depth - 1
+        j = j + 1
+        if started && depth <= 0
+          done = true
+        end
+      else
+        j = j + 1
+        if !started
+          done = true
+        end
+      end
+    end
+    return j
+  end
+
+  def parse_fetch_entry(entry)
+    prefix = @text.strip_eol(entry["prefix"])
+    toks = @parser.tokenize(prefix)
+    msg = {"uid" => -1, "flags" => [], "internal_date" => "", "size" => 0, "raw" => nil}
+    i = 0
+    while i < toks.length && to_upper(toks[i]) != "FETCH"
+      i = i + 1
+    end
+    if i >= toks.length
+      return nil
+    end
+    i = i + 1
+    if i < toks.length && toks[i] == "("
+      i = i + 1
+    end
+    while i < toks.length
+      key = to_upper(toks[i])
+      i = i + 1
+      if key == "UID" && i < toks.length
+        msg["uid"] = toks[i].to_i
+        i = i + 1
+      elsif key == "FLAGS"
+        fl = []
+        if i < toks.length && toks[i] == "("
+          i = i + 1
+          while i < toks.length && toks[i] != ")"
+            fl.push(toks[i])
+            i = i + 1
+          end
+          if i < toks.length
+            i = i + 1
+          end
+        end
+        msg["flags"] = fl
+      elsif key == "INTERNALDATE" && i < toks.length
+        msg["internal_date"] = toks[i]
+        i = i + 1
+      elsif key == "RFC822.SIZE" && i < toks.length
+        msg["size"] = toks[i].to_i
+        i = i + 1
+      elsif key == "ENVELOPE"
+        i = self.skip_balanced(toks, i)
+      elsif key == "BODYSTRUCTURE" || key == "BODY"
+        i = self.skip_balanced(toks, i)
+      elsif @text.starts_with(key, "BODY[") || key == "BODY[]" || key == "BODY.PEEK[]"
+        # la valeur est le litteral (hors tokens) ; rien de plus a sauter
+      else
+        # attribut inconnu : ignorer sa valeur simple si parenthesee
+        if i < toks.length && toks[i] == "("
+          i = self.skip_balanced(toks, i)
+        elsif i < toks.length
+          i = i + 1
+        end
+      end
+    end
+    if entry["literal"] != nil
+      msg["raw"] = entry["literal"]
+    end
+    return msg
+  end
+
+  def uid_fetch_range(start, stop)
+    if @protocol_error
+      return nil
+    end
+    tag = self.next_tag()
+    cmd = tag + " UID FETCH " + to_s(start) + ":" + to_s(stop) + " (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODY.PEEK[])"
+    self.send_line(cmd)
+    entries = self.read_response(tag)
+    if @protocol_error || !self.response_ok(entries, tag)
+      return nil
+    end
+    out = []
+    i = 0
+    while i < entries.length
+      line = entries[i]["line"]
+      up = to_upper(line)
+      if @text.contains(up, " FETCH ")
+        m = self.parse_fetch_entry(entries[i])
+        if m != nil && m["uid"] > 0
+          out.push(m)
+        end
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  def uid_fetch(start)
+    return self.uid_fetch_range(start, start)
+  end
+
+  def uid_store(uid, flags)
+    tag = self.next_tag()
+    list = ""
+    i = 0
+    while i < flags.length
+      if i > 0
+        list = list + " "
+      end
+      list = list + flags[i]
+      i = i + 1
+    end
+    self.send_line(tag + " UID STORE " + to_s(uid) + " FLAGS.SILENT (" + list + ")")
+    entries = self.read_response(tag)
+    return self.response_ok(entries, tag)
+  end
+
+  def logout
+    if @fd < 0
+      return true
+    end
+    tag = self.next_tag()
+    self.send_line(tag + " LOGOUT")
+    entries = self.read_response(tag)
+    ok = self.response_ok(entries, tag)
+    self.close()
+    return ok
+  end
+end

@@ -1,0 +1,326 @@
+# imap_respond.nina — rendu des reponses IMAP (ENVELOPE, FLAGS,
+# INTERNALDATE, BODY/BODYSTRUCTURE, listes d'adresses).
+
+class ImapRespond
+  def initialize
+    @text = Text.new
+  end
+
+  def capability
+    return "IMAP4rev1 SASL-IR UIDPLUS IDLE"
+  end
+
+  def q(s)
+    return @text.quote(s)
+  end
+
+  def nstring(s)
+    if s == nil
+      return "NIL"
+    end
+    return @text.quote(s)
+  end
+
+  def addr_tuple(a)
+    return "(" + self.nstring(a["name"]) + " " + self.nstring(a["adl"]) + " " + self.nstring(a["mailbox"]) + " " + self.nstring(a["host"]) + ")"
+  end
+
+  # Une seule adresse garde la forme epinglee du transcript ; plusieurs
+  # adresses sont rendues comme une liste (tuple1 tuple2 ...).
+  def addr_list(arr)
+    if arr == nil || arr.length == 0
+      return "(NIL NIL NIL NIL)"
+    end
+    if arr.length == 1
+      return self.addr_tuple(arr[0])
+    end
+    out = "("
+    i = 0
+    while i < arr.length
+      if i > 0
+        out = out + " "
+      end
+      out = out + self.addr_tuple(arr[i])
+      i = i + 1
+    end
+    return out + ")"
+  end
+
+  def envelope(msg)
+    date = msg["date_header"]
+    if date == nil || date.length == 0
+      date_r = "NIL"
+    else
+      date_r = @text.quote(date)
+    end
+    subj = msg["subject"]
+    if subj == nil
+      subj = ""
+    end
+    from = msg["from"]
+    if from == nil || from.length == 0
+      from = []
+    end
+    sender = msg["sender"]
+    if sender == nil || sender.length == 0
+      sender = from
+    end
+    reply = msg["reply_to"]
+    to = msg["to"]
+    cc = msg["cc"]
+    bcc = msg["bcc"]
+    body = @text.quote(subj)
+    return "ENVELOPE (" + date_r + " " + body + " " + self.addr_list(from) + " " + self.addr_list(sender) + " " + self.addr_list(reply) + " " + self.addr_list(to) + " " + self.addr_list(cc) + " " + self.addr_list(bcc) + " " + self.nstring(msg["in_reply_to"]) + " " + self.nstring(msg["message_id"]) + ")"
+
+  end
+
+  def flags_list(flags)
+    out = []
+    i = 0
+    if flags != nil
+      while i < flags.length
+        f = flags[i]
+        if to_upper(f) != "\\RECENT"
+          out.push(f)
+        end
+        i = i + 1
+      end
+    end
+    return self.flag_array(out)
+  end
+
+  def flag_array(flags)
+    out = "("
+    i = 0
+    while i < flags.length
+      if i > 0
+        out = out + " "
+      end
+      out = out + flags[i]
+      i = i + 1
+    end
+    return out + ")"
+  end
+
+  def internaldate(msg)
+    d = msg["internal_date"]
+    if d == nil || d.length == 0
+      d = "01-Jan-1970 00:00:00 +0000"
+    end
+    return @text.quote(d)
+  end
+
+  def has_flag(flags, name)
+    if flags == nil
+      return false
+    end
+    want = to_upper(name)
+    i = 0
+    while i < flags.length
+      if to_upper(flags[i]) == want
+        return true
+      end
+      i = i + 1
+    end
+    return false
+  end
+
+  def filter_header_fields(raw, section, negate)
+    names = []
+    lp = @text.find(section, "(", 0)
+    rp = @text.find(section, ")", lp + 1)
+    if lp >= 0 && rp > lp
+      inner = @text.trim(@text.substr(section, lp + 1, rp - lp - 1))
+      parts = inner.split(" ")
+      i = 0
+      while i < parts.length
+        if parts[i].length > 0
+          names.push(to_upper(parts[i]))
+        end
+        i = i + 1
+      end
+    end
+    out = ""
+    lines = raw.split("\r\n")
+    keeping = false
+    i = 0
+    while i < lines.length
+      line = lines[i]
+      if line.length == 0
+        i = lines.length
+      elsif line[0] == " " || line[0] == "\t"
+        if keeping
+          out = out + line + "\r\n"
+        end
+      else
+        cp = @text.find(line, ":", 0)
+        hname = ""
+        if cp > 0
+          hname = to_upper(@text.trim(@text.substr(line, 0, cp)))
+        end
+        listed = false
+        j = 0
+        while j < names.length
+          if names[j] == hname
+            listed = true
+          end
+          j = j + 1
+        end
+        if negate
+          keeping = !listed
+        else
+          keeping = listed
+        end
+        if keeping
+          out = out + line + "\r\n"
+        end
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  def entity_body_raw(entity)
+    b = entity["body_encoded"]
+    if b == nil
+      b = entity["body_raw"]
+    end
+    if b == nil
+      b = ""
+    end
+    return b
+  end
+
+  def entity_mime_raw(entity)
+    h = entity["mime_headers_raw"]
+    if h != nil
+      return h
+    end
+    h2 = entity["headers_raw"]
+    if h2 == nil
+      h2 = ""
+    end
+    return h2
+  end
+
+  def body_part_text(entity, sec)
+    dot = @text.find(sec, ".", 0)
+    first = sec
+    rest = ""
+    if dot >= 0
+      first = @text.substr(sec, 0, dot)
+      rest = @text.slice_from(sec, dot + 1)
+    end
+    parts = entity["parts"]
+    if parts == nil || parts.length == 0
+      if first == "1"
+        return self.entity_body_raw(entity)
+      end
+      return ""
+    end
+    idx = first.to_i
+    if idx < 1 || idx > parts.length
+      return ""
+    end
+    child = parts[idx - 1]
+    if rest.length == 0
+      return self.entity_body_raw(child)
+    end
+    ur = to_upper(rest)
+    if ur == "MIME"
+      return self.entity_mime_raw(child)
+    end
+    if ur == "HEADER"
+      h = child["headers_raw"]
+      if h == nil
+        h = ""
+      end
+      return h
+    end
+    if ur == "TEXT"
+      return self.entity_body_raw(child)
+    end
+    if @text.starts_with(ur, "HEADER.FIELDS.NOT")
+      h = child["headers_raw"]
+      if h == nil
+        h = ""
+      end
+      return self.filter_header_fields(h, rest, true)
+    end
+    if @text.starts_with(ur, "HEADER.FIELDS")
+      h = child["headers_raw"]
+      if h == nil
+        h = ""
+      end
+      return self.filter_header_fields(h, rest, false)
+    end
+    return self.body_part_text(child, rest)
+  end
+
+  def body_section_text(msg, section)
+    sec = to_upper(section)
+    if sec == ""
+      r = msg["raw"]
+      if r == nil
+        r = ""
+      end
+      return r
+    end
+    if sec == "HEADER"
+      h = msg["headers_raw"]
+      if h == nil
+        h = ""
+      end
+      return h
+    end
+    if sec == "TEXT"
+      b = msg["body_encoded"]
+      if b == nil
+        b = msg["body_raw"]
+      end
+      if b == nil
+        b = ""
+      end
+      return b
+    end
+    if @text.starts_with(sec, "HEADER.FIELDS.NOT")
+      h = msg["headers_raw"]
+      if h == nil
+        h = ""
+      end
+      return self.filter_header_fields(h, section, true)
+    end
+    if @text.starts_with(sec, "HEADER.FIELDS")
+      h = msg["headers_raw"]
+      if h == nil
+        h = ""
+      end
+      return self.filter_header_fields(h, section, false)
+    end
+    if sec == "MIME"
+      return ""
+    end
+    if sec.length > 0
+      c0 = @text.char_code(sec[0])
+      if c0 >= 48 && c0 <= 57
+        return self.body_part_text(msg, section)
+      end
+    end
+    r = msg["raw"]
+    if r == nil
+      r = ""
+    end
+    return r
+  end
+
+  def bodystructure(msg)
+    b = msg["body_structure"]
+    if b == nil || b.length == 0
+      return "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 0 0)"
+    end
+    if b[0] != "("
+      return "(" + b + ")"
+    end
+    return b
+  end
+end

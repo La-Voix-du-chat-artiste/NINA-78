@@ -2553,3 +2553,324 @@ natif arm64 (CP-68).
 ### 50.6 Plan
 
 Voir `plans/LLVM_CODING_PLAN.md`.
+
+## 51 — TLS pour NINA-78 : vendor mbedtls ou proxy frontal ? (CP-82)
+
+### 51.1 Constat
+
+NINAPS a besoin de **STARTTLS** (IMAP :143 upgradé, SMTP :587) et de **TLS
+implicite** (IMAP :993, POP :995, admin HTTPS). `docs/limitations.md` LIM-041
+et `docs/grammar.md` §10 disent « pas de TLS ».
+
+L'affirmation « le runtime n'a pas de surface TLS C » est à nuancer : la
+surface **crypto existe** (CP-76 : AES-256-GCM, PBKDF2, CSPRNG,
+`token_compare`, base64), mais **aucune implémentation du protocole TLS**
+(handshake, X.509, record layer, key schedule). TLS n'est pas un builtin de
+plus : c'est une **bibliothèque à vendor**, pas une feature de langage.
+
+### 51.2 Les 4 vrais blockers
+
+1. **Bibliothèque absente** -> vendor **mbedtls** (léger, embeddable,
+   Apache-2.0) de préférence à OpenSSL (lourd, dépendances système).
+2. **Règle arène** : `make check-alloc` interdit malloc hors `arena.c` ;
+   mbedtls alloue via calloc/free -> hooks plateforme
+   (`mbedtls_platform_set_calloc_free`) branchés sur l'arène, ou build
+   mbedtls avec allocateurs custom.
+3. **I/O bloquants + thread unique** (LIM-049) : un handshake ou read TLS
+   bloquerait toute la boucle -> phase bloquante d'abord (cohérent avec
+   `tcp_*`), intégration réacteur en phase 3.
+4. **Arène monotone + connexions longues** : les allocations TLS ne sont
+   jamais libérées -> croissance mémoire sur un serveur 24/7. C'est **le
+   point dur** : mitigation = arène par connexion (reset au close) ou dette
+   assumée jusqu'à la phase-3 GC.
+
+S'y ajoute la gestion des **certificats** : vérification X.509, hostname,
+fichiers de clés.
+
+### 51.3 Options
+
+| Option | Effort | Verdict |
+|---|---|---|
+| A. Proxy frontal (stunnel/nginx/haproxy) | Aucun changement runtime | Posture documentée, acceptable pour l'admin localhost |
+| B. Vendor mbedtls + builtins `tls_*` | Moyen (pattern CP-76) | **Recommandé** : voie « Nina-native » |
+| C. Sous-ensemble TLS 1.3 maison | Énorme, critique sécurité | Rejeté |
+
+### 51.4 API visée (Option B)
+
+Client :
+
+- `tls_connect(host, port, ca_file) -> int` — TLS implicite (encapsule
+  `tcp_connect`) ;
+- `tls_starttls(conn, ca_file) -> bool` — upgrade d'un TCP déjà connecté
+  (IMAP/SMTP) ;
+- `tls_read(conn, max) -> String`, `tls_write(conn, data) -> int`,
+  `tls_close(conn)`.
+
+Serveur :
+
+- `tls_server_new(cert_file, key_file) -> int` — contexte ;
+- `tls_accept(ctx, tcp_conn) -> int` — TLS serveur sur une socket acceptée ;
+- mêmes `tls_read`/`tls_write`/`tls_close`.
+
+Erreurs : `SP_ERR_TLS` + message mbedtls ; contrats C (types, fichiers
+lisibles, parse cert OK).
+
+### 51.5 Choix de conception
+
+- Build **optionnel** `make NINA78_TLS=1` (même pattern que `NINA78_LLVM`
+  CP-81) : sans la variable, binaire identique et LIM-041 inchangé.
+- Vérification certificats **ON par défaut** (`ca_file` requis) ; mode
+  `--tls-insecure` explicite pour les tests auto-signés, jamais silencieux.
+- Phase bloquante d'abord ; non-bloquant en phase 3 via bio callbacks
+  mbedtls + `tcp_poll`.
+
+### 51.6 Risques
+
+- Croissance arène (51.2.4) — dette GC phase 3 à documenter honnêtement.
+- DoS par handshake bloquant -> deadlines + caps.
+- Maintenance mbedtls (CVE) -> version pinnée + note DEVLOG.
+
+### 51.7 Plan
+
+Voir `plans/TLS_CODING_PLAN.md` (CP-82). **Phase 0 = gate
+`PRIVACYREQUIRED` en pure Nina**, utile immédiatement même sans TLS.
+
+## 52 — NiNa/OS : route bare-metal Tab5 / ESP32-P4 en NINA-78
+
+### 52.0 Source, statut et hypothèse de langage
+
+Source : note de conception fournie avec la demande (route bare-metal Tab5,
+étapes 0–6 et estimation flash/RAM). Le présent texte est une **proposition de
+découverte**, pas une implémentation et pas un port validé sur la carte.
+
+La note d'origine suppose Rust, `no_std` et l'écosystème esp-rs. Ici, le
+langage applicatif cible est **NINA-78** (sources `.nina`, ou `.rb` selon le
+lanceur) : sous-ensemble de Ruby, contrats Eiffel, acteurs et bytecode. Il ne
+s'agit donc pas de remplacer `rustc` par un autre compilateur : il faut définir
+un **profil embarqué freestanding** pour NINA-78 et une couche matérielle
+propre.
+
+### 52.1 Idée directrice : compiler sur l'hôte, exécuter peu sur la carte
+
+La frontière la plus réaliste n'est pas d'embarquer tout l'interpréteur
+hébergé NINA-78 sur le Tab5. Elle consiste à séparer :
+
+- **sur l'hôte** : le compilateur NINA-78 transforme les programmes en
+  bytecode `.nbc` ;
+- **sur la carte** : un petit noyau C, son chargeur de bytecode et une mini-VM
+  exécutent les programmes NINA-78 ;
+- **au plus bas niveau** : assembleur/C pour le reset, les vecteurs,
+  l'horloge, la flash, l'UART, le timer et le MIPI-DSI.
+
+```text
+NINA-78 (hôte) --compile--> shell.app.nbc
+                                  |
+Tab5 : bootloader -> NiNa/OS -> mini-VM -> shell.app.nbc
+                                      |
+                                      +--> UART / timer / DSI / PMP
+```
+
+Le shell de bootstrap peut être écrit en C pour amorcer la VM sans dépendre
+d'un programme NINA-78 déjà chargé. Les commandes peuvent ensuite être
+déplacées en NINA-78, compilées en `.nbc`.
+Cette séparation conserve l'idée « you are the OS » tout en réutilisant le
+front-end et la sémantique du langage au lieu de les réinventer.
+
+### 52.2 Ce que NINA-78 apporte — et ce qu'il faut adapter
+
+| Brique NINA-78 | Apport pour NiNa/OS | Adaptation obligatoire |
+|---|---|---|
+| Bytecode `.nbc` et VM pile | Compilateur sur l'hôte, artefact compact à charger sur la carte | Extraire une mini-VM freestanding ; retirer les builtins hôtes (fichiers, sockets, processus) du profil embarqué |
+| Acteurs et mailboxes | Inspiration pour l'ordonnancement coopératif et l'isolation des tâches | Le scheduler hébergé suppose un thread OS, des arènes et des copies de messages : ne pas le présenter comme un scheduler bare-metal prêt à l'emploi |
+| Contrats `require`/`ensure`/`invariant` | Vérifications exécutables aux frontières des API noyau | Profil embarqué optionnel ; un contrat DbC n'est pas une frontière de sécurité PMP |
+| Arène, allocation centralisée et arithmétique vérifiée | Propriété unique de la mémoire et refus des débordements | Fournir un allocateur de carte, des budgets et une politique de région/reset ou de GC adaptée à un shell longévif |
+| Runtime C17 portable | Base de code lisible pour la VM et les pilotes | Le runtime courant dépend de la plateforme hôte ; isoler les appels libc/OS derrière une couche `nina_port_*` |
+| AOT, LLVM et backend natif arm64 | Backends de développement sur l'hôte | Ne pas supposer qu'ils ciblent le RISC-V/Xtensa de la carte ; un backend embarqué est une étape distincte |
+
+Point de vigilance particulier : les sections existantes sur le natif raisonnent
+en `rv64gc`, avec des valeurs `SpValue` et des types `int64`/`double`. Si la
+cible exacte du Tab5 est en 32 bits, les opérations 64 bits et les flottants
+nécessitent des helpers logiciels et augmentent le code et le temps d'exécution.
+Il faut vérifier l'ISA et l'ABI avant de réutiliser ces estimations.
+
+### 52.3 Deux routes de démarrage, à ne pas confondre
+
+| Route | Intérêt | Limite |
+|---|---|---|
+| Bootloader ESP-IDF + HAL Espressif | LED/UART rapidement, référence de bring-up | Le bootloader et une partie du bring-up restent Espressif ; ce n'est pas encore une prise de contrôle complète du boot |
+| Second-stage bootloader propre | Propriété de la frontière boot, partitions A/B et drapeaux maison | Il faut implémenter soi-même clocks, caches/QSPI, PSRAM, flash et interruptions |
+
+L'affirmation « le CPU est déjà chaud au reset » décrit la route assistée par
+ESP-IDF, pas un bootloader entièrement maison. Avec une route propre, le reset,
+les clocks, la RAM/PSRAM et les caches doivent être initialisés par le projet.
+Les capacités exactes de flash/PSRAM et le panel du Tab5 doivent être confirmés
+sur la variante physique avant de figer les adresses ou les tailles.
+
+### 52.4 Feuille de route proposée
+
+#### Étape 0 — prouver que la carte est seule
+
+- Construire une image freestanding sans bibliothèque standard ni tâches OS.
+- Piloter la LED ou le backlight avec les broches exactes de la carte.
+- Émettre `hello` sur l'UART/USB-série avec un pilote minimal.
+- Produire le `map` et la taille du binaire : c'est la première mesure utile pour
+  NiNa/OS, pas une estimation Rust.
+
+**Critère de sortie :** LED/backlight et UART observés sur le matériel, avec une
+image que l'on sait cross-compiler et flasher.
+
+#### Étape 1 — squelette de noyau
+
+- Table de vecteurs et handler d'interruption périodique.
+- Scheduler coopératif minimal : table de contextes/fonctions, round-robin,
+  points de `yield` explicites.
+- Ce scheduler de noyau est distinct du scheduler d'acteurs hébergé de NINA-78.
+
+**Critère de sortie :** deux tâches tournent en round-robin et une interruption
+périodique est observable.
+
+#### Étape 2 — fondation matérielle
+
+- SYSTICK/alarm -> `sleep_ms()` et `uptime_ms()`.
+- UART RX en interruption -> file bornée -> entrée console série.
+- Définir les limites de file et le comportement en cas de débordement.
+
+**Critère de sortie :** uptime et saisie série fonctionnent sans pilote hôte.
+Une entrée UART n'est pas un clavier USB/HID ; celui-ci reste une brique
+ultérieure.
+
+#### Étape 3 — prompt NINA-78
+
+- Shell minimal : `help`, `ps`, `peek <addr>`, `poke`, `reboot`.
+- Bootstrap du shell en C, puis commandes en NINA-78 compilé en `.nbc`.
+- `ps` liste les contextes du scheduler ; `mount` reste un stub jusqu'à un
+  système de fichiers en RAM.
+- `peek`/`poke` sont des opérations privilégiées au départ, pas des primitives
+  disponibles au shell non privilégié.
+
+**Critère de sortie :** un programme NINA-78 `.nbc` s'exécute sur la mini-VM et
+le prompt répond via UART.
+
+#### Étape 4 — prendre en charge l'affichage
+
+- Initialiser le MIPI-DSI et le panel exact ; transcrire seulement la séquence
+  d'initialisation nécessaire, en conservant la référence Espressif.
+- Framebuffer dans la PSRAM, avec maintenance cache/DMA explicite.
+- Renderer de texte d'abord, puis prompt sur l'écran.
+
+**Critère de sortie :** texte et prompt visibles, en commençant par un mode
+texte avec glyph cache plutôt que par l'allocation d'un framebuffer complet.
+
+#### Étape 5 — durcissement et deux anneaux
+
+- Configurer les régions PMP disponibles : code noyau en lecture seule, données
+  et pages non exécutables selon les capacités du matériel.
+- Définir un gate `ecall` + table de dispatch pour le shell « non privilégié ».
+- Spécifier l'ABI, les traps et la propriété des buffers partagés.
+
+**Critère de sortie :** un appel non privilégié ne peut pas modifier le code ou
+les métadonnées du noyau. PMP ne protège pas à lui seul les maîtres DMA/bus :
+leurs limites doivent être traitées séparément.
+
+#### Étape 6 — partitions A/B et NanoBSD
+
+- Définir dans son propre bootloader les deux slots, le drapeau de boot, le CRC
+  et la politique de rollback.
+- Ne dimensionner les slots qu'après la mesure de l'image NINA-78 embarquée.
+- Laisser le reste de la flash à un futur filesystem ; ne pas promettre deux
+  slots de 256 Ko avant cette mesure.
+
+**Critère de sortie :** un boot A puis un boot B sont testés, avec restauration
+après une image invalide.
+
+### 52.5 Flash, RAM et framebuffer : reprendre les ordres de grandeur avec prudence
+
+Les estimations de la source — environ **60–150 Ko** de kernel, ou **80–130 Ko**
+dans le détail — sont des estimations pour une base Rust/esp-hal. Elles ne sont
+**pas transposables telles quelles à NINA-78**. La VM, les valeurs taguées, les
+acteurs et les builtins hébergés peuvent changer sensiblement le total. Le bon
+résultat est une mesure par `map` après cross-compilation du profil freestanding,
+et non un chiffre hérité de Rust.
+
+| Poste | Traitement pour NiNa/OS |
+|---|---|
+| Second-stage bootloader | Estimation matérielle de la source à conserver comme référence seulement (~25–30 Ko) ; mesurer la route choisie |
+| Mini-VM NINA-78 + valeurs/arène | Poste dominant et encore à mesurer ; ne pas utiliser les ~20–40 Ko d'`esp-hal` comme substitut |
+| Vecteurs, scheduler et couche `nina_port_*` | Petite en lignes, mais à mesurer avec les helpers 64 bits/float de la cible |
+| UART + shell de bootstrap | Petit ; bénéfice du shell NINA-78 `.nbc` à évaluer séparément |
+| MIPI-DSI + renderer texte | Poste à forte variance ; les blobs de registres sont des données, pas du code |
+| PMP/`ecall` et A/B | Petit en code, mais dépendant de l'ISA et du bootloader propre |
+
+La source suppose 32 Mo de PSRAM et 16 Mo de flash : ce sont des hypothèses de
+variante à valider, pas des caractéristiques garanties pour tout Tab5.
+
+Le framebuffer est un consommateur mémoire distinct du kernel. Pour un panel
+720×1280 supposé par la source :
+
+| Format | Calcul | Taille |
+|---|---:|---:|
+| RGB565 | 720 × 1280 × 2 octets | 1 843 200 octets (~1,8 Mo décimaux) |
+| RGB888 | 720 × 1280 × 3 octets | 2 764 800 octets (~2,8 Mo décimaux) |
+| 32 bpp | 720 × 1280 × 4 octets | 3 686 400 octets (~3,7 Mo décimaux) |
+
+Ces buffers peuvent vivre dans la PSRAM si la variante en dispose et si son
+capacité est confirmée ; ils ne consomment pas la flash du kernel. Un mode texte
+avec petit glyph cache et scroll buffer réduit encore cette empreinte. Il faut
+aussi décider si le framebuffer est une région PSRAM statique hors arène NINA-78,
+puis documenter les opérations cache/DMA nécessaires.
+
+### 52.6 Risques et questions ouvertes
+
+1. **Carte et toolchain** : variante Tab5, ISA, broches, panel, capacités
+   flash/PSRAM et cross-compilateur doivent être validés ; les backends natifs de
+   l'hôte ne constituent pas une toolchain embarquée.
+2. **Mémoire longue durée** : une arène monotone ou un GC d'acteur hébergé ne
+   suffit pas à définir la politique mémoire d'un OS ; prévoir des régions
+   bornées et un reset/GC explicite.
+3. **Performance** : une VM interprétée sur bare-metal peut rendre le prompt
+   lent ; commencer par un sous-ensemble bytecode petit et ne pas supposer les
+   gains AOT/LLVM sans backend cible.
+4. **Sécurité** : DbC, PMP, `ecall` et secure boot sont quatre mécanismes
+   différents ; ne pas les confondre.
+5. **Références matériel** : vérifier la version et les conditions de réutilisation
+   des register dumps Espressif avant de les transcrire.
+
+### 52.7 Prochaine porte de décision
+
+Avant d'écrire le kernel complet, réaliser l'étape 0 et l'extraction d'une
+mini-VM `.nbc` : cross-build freestanding, mesure flash/RAM, UART et LED sur la
+carte. Si cette porte est validée, les étapes 1–3 peuvent suivre ; le DSI et le
+deux-anneaux ne doivent pas être commencés sur la base des seules estimations de
+la note Rust.
+
+### 52.8 Mise à jour — sources vendor Tab5 (recherche web)
+
+Les sources M5Stack et Espressif ci-dessous ont été consultées. Elles fournissent
+des références vendor utiles, mais **ne valent pas validation de la carte physique**
+et ne ferment pas Gate 0 à elles seules.
+
+| Élément | Fait documenté | Conséquence pour Gate 0 / les plans |
+|---|---|---|
+| Variante et révision | M5Stack distingue Tab5 de Tab5X : révision ESP32-P4 `<3.0` = Tab5, `>=3.0` = Tab5X. Le guide indique Tab5 360 MHz/PSRAM 200 MHz et Tab5X 400 MHz/PSRAM 250 MHz. | Identifier la révision physique et le sticker avant de figer clocks, PMP ou mémoire. |
+| CPU / ISA | HP : RV32IMAFC avec extensions Zc/personnalisées dans la datasheet ; TRM v1.0 : RV32IMAFCX. LP : RV32IMAC. | Produire un rapport ABI complet ; ne pas réutiliser `rv64gc` ni déduire les flags du seul nom ISA. |
+| Toolchain | ESP-IDF utilise le préfixe `riscv32-esp-elf-` ; le demo recommande ESP-IDF 5.5.7. | Choisir et versionner le cross-compiler, linker et flags `-march`/`-mabi` ; le préfixe seul ne suffit pas. |
+| Mémoire | Page produit : 16 MB flash et 32 MB PSRAM. TRM : fenêtres external flash `0x4000_0000–0x43FF_FFFF`, external RAM `0x4800_0000–0x4BFF_FFFF`, alias directs `0x8000_0000` et `0x8800_0000`. | Ces fenêtres SoC ne fixent pas le layout Tab5 ; documenter le mapping réel, PMA/cache et le linker. |
+| Pins | PinMap : UART0 RXD0=GPIO38, TXD0=GPIO37 ; PC_RX=GPIO7, PC_TX=GPIO6 ; I²C SCL=GPIO32/SDA=GPIO31 ; backlight=GPIO22 ; touch INT=GPIO23 ; DSI clock + deux data lanes. | Choisir la console UART, son horloge, baud et polarité ; ne pas supposer qu'une LED séparée existe. |
+| Display | Page produit : 5 pouce 1280×720 MIPI-DSI, ST7123/ST7121. ESP-BSP : H=720, V=1280, rotation activée, RGB565 16 bpp, DPI 70 MHz, timings et blob d'init. | Valider la révision du panel, l'orientation et la séquence d'init ; le manuel ST7123 ne couvre pas ST7121/ILI9881C. |
+| Boot | SPI Boot par défaut (GPIO35=1, GPIO36=`x1`) : ROM charge le second stage depuis flash vers L2MEM. Joint Download via USB/UART/SPI ; Direct Boot demande `0xaedb041d` comme deux premiers mots. | Documenter la route assistée ou propriétaire et les responsabilités de reset/clocks/cache avant Stage 6. |
+| PMP / DMA | TRM v1.0 : jusqu'à 32 entrées PMP, granularité 128 octets, modes OFF/TOR/NAPOT ; APM/DMA séparés. La datasheet plus ancienne mentionne 16 régions. | Obtenir les capacités exactes de la révision et tester séparément CPU, DMA et alias cache. |
+| Flash / build | Demo : ESP-IDF 5.5.7, QIO 80 MHz, 16 MB ; partition factory de 10 Mo, pas de slots A/B. | Ne pas prendre la table factory pour une disposition A/B ; dimensionner A/B après mesure de l'image. |
+
+Sources :
+
+- [Page produit M5Stack Tab5](https://shop.m5stack.com/products/m5stack-tab5-iot-development-kit-esp32-p4)
+- [Documentation Tab5 C145/K145](https://docs.m5stack.com/en/products/sku/K145)
+- [Schéma Tab5](https://m5stack-doc.oss-cn-shenzhen.aliyuncs.com/1132/Tab5_Schematics_PDF.pdf)
+- [Datasheet ESP32-P4](https://m5stack-doc.oss-cn-shenzhen.aliyuncs.com/1132/esp32-p4_datasheet_en.pdf)
+- [TRM ESP32-P4](https://www.espressif.com/sites/default/files/documentation/esp32-p4_technical_reference_manual_en.pdf)
+- [Configuration ESP-BSP Tab5](https://github.com/espressif/esp-bsp/blob/master/bsp/m5stack_tab5/m5stack_tab5.json)
+- [Guide de build M5Tab5](https://github.com/m5stack/M5Tab5-UserDemo/blob/main/README.md)
+
+**Conséquence :** Gate 0 reste ouvert pour la révision physique, le rapport ABI,
+le mapping mémoire réel, la révision du panel et les tests matériels. Les plans
+sont mis à jour pour rendre ces prérequis explicites.

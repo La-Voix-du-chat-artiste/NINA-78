@@ -57,7 +57,7 @@ class Request
     i = 0
     while i < @headers.length
       pair = @headers[i]
-      if pair[0] == name
+      if to_upper(pair[0]) == to_upper(name)
         return pair[1]
       end
       i = i + 1

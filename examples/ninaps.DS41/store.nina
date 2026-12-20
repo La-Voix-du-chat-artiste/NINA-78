@@ -1,0 +1,1493 @@
+# store.nina — couche de stockage NINA-78 (Property cle-valeur + Graph
+# persistant). Toutes les classes sont declarees avant le code executable
+# (contrainte NINA-78 : les fichiers sont concatenes).
+
+class Text
+  # Table ASCII 0..127 construite une seule fois : char_code etait une
+  # boucle de 256 comparaisons par caractere, ce qui epuisait le budget de
+  # pas des acteurs IMAP (SP_ACTOR_STEP_BUDGET).
+  def initialize
+    @codes = {}
+    i = 0
+    while i < 128
+      @codes[char_by_code(i)] = i
+      i = i + 1
+    end
+  end
+
+  # find via String#split (C) : le budget de pas des acteurs IMAP est
+  # serre (SP_ACTOR_STEP_BUDGET) et une recherche caractere par caractere
+  # en NINA coutait trop cher sur les en-tetes MIME.
+  def find(s, needle, start)
+    if needle.length == 0
+      return start
+    end
+    if start < 0
+      start = 0
+    end
+    if start >= s.length
+      return -1
+    end
+    sub = s
+    if start > 0
+      sub = self.slice_from(s, start)
+    end
+    parts = sub.split(needle)
+    if parts.length <= 1
+      return -1
+    end
+    return start + parts[0].length
+  end
+
+  def contains(s, needle)
+    return self.find(s, needle, 0) >= 0
+  end
+
+  def starts_with(s, prefix)
+    if prefix.length > s.length
+      return false
+    end
+    i = 0
+    while i < prefix.length
+      if s[i] != prefix[i]
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  def ends_with(s, suffix)
+    if suffix.length > s.length
+      return false
+    end
+    off = s.length - suffix.length
+    i = 0
+    while i < suffix.length
+      if s[off + i] != suffix[i]
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  def to_lower(s)
+    out = ""
+    i = 0
+    while i < s.length
+      c = s[i]
+      code = self.char_code(c)
+      if code >= 65 && code <= 90
+        out = out + char_by_code(code + 32)
+      else
+        out = out + c
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  def char_code(c)
+    if @codes == nil
+      self.initialize()
+    end
+    v = @codes[c]
+    if v == nil
+      return 0
+    end
+    return v
+  end
+
+  def substr(s, start, len)
+    if start < 0
+      start = 0
+    end
+    if len < 0
+      len = 0
+    end
+    if start + len > s.length
+      len = s.length - start
+    end
+    out = ""
+    i = 0
+    while i < len
+      out = out + s[start + i]
+      i = i + 1
+    end
+    return out
+  end
+
+  def slice_from(s, start)
+    return self.substr(s, start, s.length - start)
+  end
+
+  def slice_to(s, stop)
+    return self.substr(s, 0, stop)
+  end
+
+  def match_at(s, pos, needle)
+    if pos + needle.length > s.length
+      return false
+    end
+    j = 0
+    while j < needle.length
+      if s[pos + j] != needle[j]
+        return false
+      end
+      j = j + 1
+    end
+    return true
+  end
+
+  def trim_left(s)
+    i = 0
+    while i < s.length
+      c = s[i]
+      if c != " " && c != "\t" && c != "\r" && c != "\n"
+        return self.slice_from(s, i)
+      end
+      i = i + 1
+    end
+    return ""
+  end
+
+  def trim_right(s)
+    i = s.length
+    while i > 0
+      c = s[i - 1]
+      if c != " " && c != "\t" && c != "\r" && c != "\n"
+        return self.slice_to(s, i)
+      end
+      i = i - 1
+    end
+    return ""
+  end
+
+  def strip_eol(s)
+    out = s
+    if out.length > 0 && out[out.length - 1] == "\n"
+      out = self.substr(out, 0, out.length - 1)
+    end
+    if out.length > 0 && out[out.length - 1] == "\r"
+      out = self.substr(out, 0, out.length - 1)
+    end
+    return out
+  end
+
+  def trim(s)
+    return self.trim_left(self.trim_right(s))
+  end
+
+  def replace_all(s, pat, rep)
+    if pat.length == 0
+      return s
+    end
+    parts = s.split(pat)
+    if parts.length <= 1
+      return s
+    end
+    out = parts[0]
+    i = 1
+    while i < parts.length
+      out = out + rep + parts[i]
+      i = i + 1
+    end
+    return out
+  end
+
+  def split_once(s, sep)
+    p = self.find(s, sep, 0)
+    if p < 0
+      return [s, ""]
+    end
+    return [self.slice_to(s, p), self.slice_from(s, p + sep.length)]
+  end
+
+  def hex_to_int(s)
+    n = 0
+    i = 0
+    while i < s.length
+      code = self.char_code(s[i])
+      v = -1
+      if code >= 48 && code <= 57
+        v = code - 48
+      elsif code >= 65 && code <= 70
+        v = code - 55
+      elsif code >= 97 && code <= 102
+        v = code - 87
+      end
+      if v >= 0
+        n = n * 16 + v
+      end
+      i = i + 1
+    end
+    return n
+  end
+
+  def quote(s)
+    if s == nil
+      return "NIL"
+    end
+    clean = s
+    if self.find(clean, "\r", 0) >= 0 || self.find(clean, "\n", 0) >= 0
+      clean = self.replace_all(self.replace_all(clean, "\r", " "), "\n", " ")
+    end
+    if self.find(clean, "\"", 0) < 0 && self.find(clean, "\\", 0) < 0
+      return "\"" + clean + "\""
+    end
+    out = "\""
+    i = 0
+    while i < clean.length
+      c = clean[i]
+      if c == "\"" || c == "\\"
+        out = out + "\\" + c
+      else
+        out = out + c
+      end
+      i = i + 1
+    end
+    return out + "\""
+  end
+end
+
+class Store
+  invariant paths_set: @ngb_path.length > 0 && @prp_path.length > 0
+
+  def initialize(ngb_path, prp_path)
+    @ngb_path = ngb_path
+    @prp_path = prp_path
+    @graph = Graph.open(ngb_path)
+    @prop = Property.new(prp_path)
+    @text = Text.new
+    @lock_fd = -1
+    @lock_depth = 0
+  end
+
+  # Verrou consultatif partage par tous les processus qui ecrivent le
+  # meme .prp (serveur, fetchers forkes, CLI, admin). Reentrant dans un
+  # meme Store (compteur de profondeur).
+  def lock_begin
+    if @lock_depth == nil
+      @lock_depth = 0
+      @lock_fd = -1
+    end
+    if @lock_depth == 0
+      @lock_fd = file_lock(@prp_path + ".lock")
+    end
+    @lock_depth = @lock_depth + 1
+    true
+  end
+
+  def lock_end
+    if @lock_depth != nil && @lock_depth > 0
+      @lock_depth = @lock_depth - 1
+      if @lock_depth == 0 && @lock_fd != nil && @lock_fd >= 0
+        file_unlock(@lock_fd)
+        @lock_fd = -1
+      end
+    end
+    true
+  end
+
+  def secret_key
+    k = env("NINAPS_SECRET_KEY")
+    if k.length != 64
+      k = env("NIMAPS_SECRET_KEY")
+    end
+    return k
+  end
+
+  def graph
+    @graph
+  end
+
+  # Relit le graphe persistant (snapshot + WAL) avant toute mutation ou
+  # checkpoint. Les sessions et fetchers sont des processus forkes : sans ce
+  # refresh, un @graph en cache peut ecraser des noeuds ajoutes par un autre
+  # processus au checkpoint suivant.
+  def refresh_graph
+    @graph = Graph.open(@ngb_path)
+    true
+  end
+
+  def prop
+    @prop
+  end
+
+  # Relit le fichier Property (les autres processus — CLI sync, admin —
+  # peuvent avoir modifie le store pendant que le serveur tourne).
+  def reload
+    @prop = Property.new(@prp_path)
+    true
+  end
+
+  def persist
+    self.lock_begin()
+    @prop.save
+    self.refresh_graph()
+    @graph.checkpoint
+    self.lock_end()
+    true
+  end
+
+  def now_ms
+    clock_ms()
+  end
+
+  def gen_uidvalidity
+    r = @text.hex_to_int(random_bytes_hex(4))
+    v = (r % 1999998000) + 1000
+    return v
+  end
+
+  # ---------------- mailboxes ----------------
+
+  def mailbox_list
+    @prop = Property.new(@prp_path)
+    v = @prop["mailboxes"]
+    if v == nil
+      return []
+    end
+    return v
+  end
+
+  def find_mailbox(email)
+    @prop = Property.new(@prp_path)
+    arr = @prop["mailboxes"]
+    if arr == nil
+      return nil
+    end
+    if @prop["mailbox:" + email] != nil
+      return email
+    end
+    i = 0
+    up = to_upper(email)
+    while i < arr.length
+      e = arr[i]
+      if to_upper(e) == up
+        return e
+      end
+      i = i + 1
+    end
+    return nil
+  end
+
+  def mailbox_get(email)
+    canon = self.find_mailbox(email)
+    if canon == nil
+      return nil
+    end
+    return @prop["mailbox:" + canon]
+  end
+
+  def mailbox_exists(email)
+    return self.find_mailbox(email) != nil
+  end
+
+  def mailbox_add(email, client_password, upstream_password, writeback)
+    require email_non_empty: email.length > 0
+    require password_non_empty: client_password.length > 0
+    enc_up = nil
+    if upstream_password != nil && upstream_password.length > 0
+      key = self.secret_key()
+      if key.length != 64
+        return "error: NINAPS_SECRET_KEY required to store an upstream password"
+      end
+      enc_up = aes256gcm_encrypt(key, upstream_password)
+    end
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    self.refresh_graph()
+    canon = self.find_mailbox(email)
+    updated = false
+    if canon == nil
+      arr = @prop["mailboxes"]
+      if arr == nil
+        arr = []
+      end
+      arr.push(email)
+      @prop["mailboxes"] = arr
+      canon = email
+    else
+      updated = true
+    end
+    mb = @prop["mailbox:" + canon]
+    if mb == nil
+      mb = {"email" => canon}
+    end
+    mb["email"] = canon
+    if @text.starts_with(client_password, "pbkdf2$")
+      mb["password"] = client_password
+    else
+      mb["password"] = hash_password(client_password)
+    end
+    if enc_up != nil
+      mb["upstream_password"] = enc_up
+      mb["fetch_enabled"] = "1"
+    else
+      if mb["upstream_password"] == nil
+        mb["upstream_password"] = ""
+      end
+      # Sans mot de passe upstream, le mailbox est SMTP-only : le fetcher
+      # ne doit jamais le poller.
+      mb["fetch_enabled"] = "0"
+    end
+    if writeback
+      mb["upstream_writeback"] = "1"
+    else
+      if mb["upstream_writeback"] == nil
+        mb["upstream_writeback"] = "0"
+      end
+    end
+    if mb["created"] == nil
+      mb["created"] = to_s(clock_ms())
+    end
+    old_node = @prop["mbox_node:" + canon]
+    @prop["mailbox:" + canon] = mb
+    if old_node == nil
+      nid = @graph.add_node("Mailbox", {"email" => canon})
+      @prop["mbox_node:" + canon] = nid
+    end
+    self.ensure_inbox(canon)
+    self.persist
+    self.lock_end()
+    if updated
+      return "mailbox updated: " + canon
+    end
+    return "mailbox added: " + canon
+  end
+
+  def mailbox_remove(email)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    self.refresh_graph()
+    canon = self.find_mailbox(email)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    arr = @prop["mailboxes"]
+    out = []
+    i = 0
+    while i < arr.length
+      if arr[i] != canon
+        out.push(arr[i])
+      end
+      i = i + 1
+    end
+    @prop["mailboxes"] = out
+    folders = []
+    farr = @prop["folders:" + canon]
+    if farr != nil
+      k = 0
+      while k < farr.length
+        folders.push(farr[k])
+        k = k + 1
+      end
+    end
+    j = 0
+    while j < folders.length
+      self.delete_folder(canon, folders[j])
+      j = j + 1
+    end
+    @prop.delete("mailbox:" + canon)
+    if @prop.has_key("folders:" + canon)
+      @prop.delete("folders:" + canon)
+    end
+    if @prop.has_key("mbox_node:" + canon)
+      nid = @prop["mbox_node:" + canon]
+      if nid != nil
+        @graph.drop(nid)
+      end
+      @prop.delete("mbox_node:" + canon)
+    end
+    self.persist
+    self.lock_end()
+    return true
+  end
+
+  def mailbox_set(email, key, val)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    canon = self.find_mailbox(email)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    mb = @prop["mailbox:" + canon]
+    mb[key] = val
+    @prop["mailbox:" + canon] = mb
+    self.persist
+    self.lock_end()
+    true
+  end
+
+  def verify_client_password(email, password)
+    canon = self.find_mailbox(email)
+    if canon == nil
+      return false
+    end
+    mb = @prop["mailbox:" + canon]
+    stored = mb["password"]
+    if stored == nil
+      return false
+    end
+    if !@text.starts_with(stored, "pbkdf2$")
+      return false
+    end
+    return verify_password(password, stored)
+  end
+
+  def decrypt_upstream_password(email)
+    canon = self.find_mailbox(email)
+    if canon == nil
+      return nil
+    end
+    mb = @prop["mailbox:" + canon]
+    blob = mb["upstream_password"]
+    if blob == nil || blob.length == 0
+      return nil
+    end
+    if !@text.starts_with(blob, "v1:")
+      return nil
+    end
+    key = self.secret_key()
+    if key.length != 64
+      return nil
+    end
+    return aes256gcm_decrypt(key, blob)
+  end
+
+  def rekey(old_key, new_key)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    arr = @prop["mailboxes"]
+    if arr == nil
+      self.lock_end()
+      return 0
+    end
+    n = 0
+    i = 0
+    while i < arr.length
+      e = arr[i]
+      mb = @prop["mailbox:" + e]
+      blob = mb["upstream_password"]
+      if blob != nil && @text.starts_with(blob, "v1:")
+        pt = aes256gcm_decrypt(old_key, blob)
+        if pt != nil
+          mb["upstream_password"] = aes256gcm_encrypt(new_key, pt)
+          @prop["mailbox:" + e] = mb
+          n = n + 1
+        end
+      end
+      i = i + 1
+    end
+    self.persist
+    self.lock_end()
+    return n
+  end
+
+  # ---------------- folders ----------------
+
+  def folder_names_all(email)
+    @prop = Property.new(@prp_path)
+    arr = @prop["folders:" + email]
+    if arr == nil
+      return []
+    end
+    return arr
+  end
+
+  def find_folder(email, name)
+    arr = self.folder_names_all(email)
+    if arr == nil
+      return nil
+    end
+    if @prop["folder:" + email + ":" + name] != nil
+      return name
+    end
+    up = to_upper(name)
+    i = 0
+    while i < arr.length
+      if to_upper(arr[i]) == up
+        return arr[i]
+      end
+      i = i + 1
+    end
+    return nil
+  end
+
+  def folder_get(email, name)
+    canon = self.find_folder(email, name)
+    if canon == nil
+      return nil
+    end
+    return @prop["folder:" + email + ":" + canon]
+  end
+
+  def folder_exists(email, name)
+    return self.find_folder(email, name) != nil
+  end
+
+  def create_folder(email, name, subscribed, upstream_mapped)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    self.refresh_graph()
+    canon = self.find_folder(email, name)
+    if canon != nil
+      self.lock_end()
+      return canon
+    end
+    if @text.to_lower(name) == "inbox"
+      name = "INBOX"
+    end
+    arr = self.folder_names_all(email)
+    arr.push(name)
+    @prop["folders:" + email] = arr
+    uv = self.gen_uidvalidity
+    if name == "INBOX" && self.prop["fixture_uidvalidity"] != nil
+      uv = self.prop["fixture_uidvalidity"]
+    end
+    sub_s = "0"
+    if subscribed
+      sub_s = "1"
+    end
+    up_s = "0"
+    if upstream_mapped
+      up_s = "1"
+    end
+    f = {
+      "name" => name,
+      "uidvalidity" => uv,
+      "uidnext" => 1,
+      "last_upstream_uid" => 0,
+      "active" => "1",
+      "subscribed" => sub_s,
+      "upstream_mapped" => up_s
+    }
+    @prop["folder:" + email + ":" + name] = f
+    @prop["folder_msgs:" + email + ":" + name] = []
+    nid = @graph.add_node("Folder", {"email" => email, "name" => name})
+    @prop["folder_node:" + email + ":" + name] = nid
+    self.persist
+    self.lock_end()
+    return name
+  end
+
+  def ensure_inbox(email)
+    canon = self.find_folder(email, "INBOX")
+    if canon == nil
+      canon = self.create_folder(email, "INBOX", true, false)
+    end
+    return canon
+  end
+
+  def folder_set(email, name, key, val)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, name)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    f = @prop["folder:" + email + ":" + canon]
+    f[key] = val
+    @prop["folder:" + email + ":" + canon] = f
+    self.persist
+    self.lock_end()
+    true
+  end
+
+  def folder_set_nosave(email, name, key, val)
+    canon = self.find_folder(email, name)
+    if canon == nil
+      return false
+    end
+    f = @prop["folder:" + email + ":" + canon]
+    f[key] = val
+    @prop["folder:" + email + ":" + canon] = f
+    true
+  end
+
+  def folder_active(email, name)
+    f = self.folder_get(email, name)
+    if f == nil
+      return false
+    end
+    return f["active"] == "1"
+  end
+
+  def folder_subscribed(email, name)
+    f = self.folder_get(email, name)
+    if f == nil
+      return false
+    end
+    return f["subscribed"] == "1"
+  end
+
+  def folder_upstream_mapped(email, name)
+    f = self.folder_get(email, name)
+    if f == nil
+      return false
+    end
+    return f["upstream_mapped"] == "1"
+  end
+
+  def list_folders(email, only_subscribed)
+    arr = self.folder_names_all(email)
+    out = []
+    i = 0
+    while i < arr.length
+      n = arr[i]
+      f = @prop["folder:" + email + ":" + n]
+      if f != nil && f["active"] == "1"
+        if !only_subscribed || f["subscribed"] == "1"
+          out.push(n)
+        end
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  def delete_folder(email, name)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    self.refresh_graph()
+    canon = self.find_folder(email, name)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    uids = self.folder_uids_noreload(email, canon)
+    i = 0
+    while i < uids.length
+      k = "msg:" + email + ":" + canon + ":" + to_s(uids[i])
+      if @prop.has_key(k)
+        m = @prop[k]
+        if m != nil && m["node_id"] != nil
+          @graph.drop(m["node_id"])
+        end
+        @prop.delete(k)
+      end
+      i = i + 1
+    end
+    if @prop.has_key("folder_msgs:" + email + ":" + canon)
+      @prop.delete("folder_msgs:" + email + ":" + canon)
+    end
+    if @prop.has_key("folder:" + email + ":" + canon)
+      @prop.delete("folder:" + email + ":" + canon)
+    end
+    if @prop.has_key("folder_node:" + email + ":" + canon)
+      fnid = @prop["folder_node:" + email + ":" + canon]
+      if fnid != nil
+        @graph.drop(fnid)
+      end
+      @prop.delete("folder_node:" + email + ":" + canon)
+    end
+    arr = self.folder_names_all(email)
+    out = []
+    j = 0
+    while j < arr.length
+      if arr[j] != canon
+        out.push(arr[j])
+      end
+      j = j + 1
+    end
+    @prop["folders:" + email] = out
+    self.persist
+    self.lock_end()
+    true
+  end
+
+  def rename_folder(email, old_name, new_name)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    self.refresh_graph()
+    canon = self.find_folder(email, old_name)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    if self.find_folder(email, new_name) != nil
+      self.lock_end()
+      return false
+    end
+    f = @prop["folder:" + email + ":" + canon]
+    old_msgs_key = "folder_msgs:" + email + ":" + canon
+    uids = self.folder_uids_noreload(email, canon)
+    i = 0
+    while i < uids.length
+      uid = uids[i]
+      m = @prop["msg:" + email + ":" + canon + ":" + to_s(uid)]
+      if m != nil && m["node_id"] != nil
+        @graph.set(m["node_id"], "folder", new_name)
+      end
+      @prop["msg:" + email + ":" + new_name + ":" + to_s(uid)] = m
+      @prop.delete("msg:" + email + ":" + canon + ":" + to_s(uid))
+      i = i + 1
+    end
+    @prop[old_msgs_key] = []
+    f["name"] = new_name
+    @prop["folder:" + email + ":" + new_name] = f
+    @prop.delete("folder:" + email + ":" + canon)
+    old_fnode_key = "folder_node:" + email + ":" + canon
+    if @prop.has_key(old_fnode_key)
+      fnid = @prop[old_fnode_key]
+      @prop.delete(old_fnode_key)
+      @prop["folder_node:" + email + ":" + new_name] = fnid
+      if fnid != nil
+        @graph.set(fnid, "name", new_name)
+      end
+    end
+    arr = self.folder_names_all(email)
+    j = 0
+    while j < arr.length
+      if arr[j] == canon
+        arr[j] = new_name
+      end
+      j = j + 1
+    end
+    @prop["folders:" + email] = arr
+    @prop["folder_msgs:" + email + ":" + new_name] = uids
+    self.persist
+    self.lock_end()
+    true
+  end
+
+  # ---------------- messages ----------------
+
+  def folder_uids(email, folder)
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      return []
+    end
+    arr = @prop["folder_msgs:" + email + ":" + canon]
+    if arr == nil
+      return []
+    end
+    return arr
+  end
+
+  def folder_uids_noreload(email, folder)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      return []
+    end
+    arr = @prop["folder_msgs:" + email + ":" + canon]
+    if arr == nil
+      return []
+    end
+    return arr
+  end
+
+  def allocate_uid(email, folder)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      self.lock_end()
+      return -1
+    end
+    f = @prop["folder:" + email + ":" + canon]
+    uid = f["uidnext"]
+    if uid == nil
+      uid = 1
+    end
+    f["uidnext"] = uid + 1
+    @prop["folder:" + email + ":" + canon] = f
+    @prop.save
+    self.lock_end()
+    return uid
+  end
+
+  def messages(email, folder)
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      return []
+    end
+    uids = @prop["folder_msgs:" + email + ":" + canon]
+    if uids == nil
+      return []
+    end
+    out = []
+    i = 0
+    while i < uids.length
+      m = @prop["msg:" + email + ":" + canon + ":" + to_s(uids[i])]
+      if m != nil
+        m["uid"] = uids[i]
+        out.push(m)
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  def idle_snapshot(email, folder)
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      return []
+    end
+    uids = @prop["folder_msgs:" + email + ":" + canon]
+    if uids == nil
+      return []
+    end
+    out = []
+    i = 0
+    while i < uids.length
+      m = @prop["msg:" + email + ":" + canon + ":" + to_s(uids[i])]
+      fl = []
+      if m != nil && m["flags"] != nil
+        fl = m["flags"]
+      end
+      out.push({"uid" => uids[i], "flags" => fl})
+      i = i + 1
+    end
+    return out
+  end
+
+  def message(email, folder, uid)
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      return nil
+    end
+    key = "msg:" + email + ":" + canon + ":" + to_s(uid)
+    m = @prop[key]
+    if m == nil
+      return nil
+    end
+    m["uid"] = uid
+    return m
+  end
+
+  def get_message_noreload(email, folder, uid)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      return nil
+    end
+    m = @prop["msg:" + email + ":" + canon + ":" + to_s(uid)]
+    if m == nil
+      return nil
+    end
+    m["uid"] = uid
+    return m
+  end
+
+  # Insere un message deja analyse (hash produit par MimeParser).
+  # opts : flags (Array), recent (bool), internal_date (String),
+  # internal_ts (int), raw (String), uid_optionnel (int, -1 = allouer).
+  def insert_parsed(email, folder, parsed, opts)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    self.refresh_graph()
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      self.lock_end()
+      return -1
+    end
+    f = @prop["folder:" + email + ":" + canon]
+    uid = opts["uid"]
+    if uid == nil || uid <= 0
+      uid = f["uidnext"]
+      if uid == nil || uid <= 0
+        uid = 1
+      end
+    end
+    if uid >= f["uidnext"]
+      f["uidnext"] = uid + 1
+    end
+    last_up = f["last_upstream_uid"]
+    if last_up == nil
+      last_up = 0
+    end
+    if opts["upstream"] == true && uid > last_up
+      f["last_upstream_uid"] = uid
+    end
+    m = parsed
+    m["uid"] = uid
+    m["mailbox"] = email
+    m["folder"] = canon
+    m["flags"] = opts["flags"]
+    if m["flags"] == nil
+      m["flags"] = []
+    end
+    if opts["recent"] == true
+      m["recent"] = "1"
+    else
+      if m["recent"] == nil
+        m["recent"] = "0"
+      end
+    end
+    if opts["internal_date"] != nil
+      m["internal_date"] = opts["internal_date"]
+    end
+    if opts["internal_ts"] != nil
+      m["internal_ts"] = opts["internal_ts"]
+    end
+    if opts["raw"] != nil
+      m["raw"] = opts["raw"]
+    end
+    if opts["size"] != nil
+      m["size"] = opts["size"]
+    end
+    if m["size"] == nil && m["raw"] != nil
+      m["size"] = m["raw"].length
+    end
+    props = {"email" => email, "folder" => canon, "uid" => uid}
+    if m["subject"] != nil
+      props["subject"] = m["subject"]
+    end
+    nid = @graph.add_node("Message", props)
+    m["node_id"] = nid
+    # Transaction unique : un seul save du fichier Property au lieu d'un
+    # par affectation (sinon la synchro de N messages allouait N x champs
+    # dans l'arene et pouvait l'epuiser).
+    @tx_email = email
+    @tx_folder = canon
+    @tx_uid = uid
+    @tx_folder_obj = f
+    @tx_msg_obj = m
+    @prop.transaction { |t|
+      t["folder:" + @tx_email + ":" + @tx_folder] = @tx_folder_obj
+      t["msg:" + @tx_email + ":" + @tx_folder + ":" + to_s(@tx_uid)] = @tx_msg_obj
+      uids = t["folder_msgs:" + @tx_email + ":" + @tx_folder]
+      if uids == nil
+        uids = []
+      end
+      uids.push(@tx_uid)
+      t["folder_msgs:" + @tx_email + ":" + @tx_folder] = uids
+    }
+    @graph.checkpoint
+    self.lock_end()
+    return uid
+  end
+
+  def save_message(email, folder, uid, m)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    m["uid"] = uid
+    @prop["msg:" + email + ":" + canon + ":" + to_s(uid)] = m
+    @prop.save
+    self.lock_end()
+    true
+  end
+
+  def set_flags(email, folder, uid, flags)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    m = self.get_message_noreload(email, folder, uid)
+    if m == nil
+      self.lock_end()
+      return false
+    end
+    m["flags"] = flags
+    r = self.save_message(email, folder, uid, m)
+    self.lock_end()
+    return r
+  end
+
+  def set_recent(email, folder, uid, recent)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    m = self.get_message_noreload(email, folder, uid)
+    if m == nil
+      self.lock_end()
+      return false
+    end
+    if recent
+      m["recent"] = "1"
+    else
+      m["recent"] = "0"
+    end
+    r = self.save_message(email, folder, uid, m)
+    self.lock_end()
+    return r
+  end
+
+  def remove_message(email, folder, uid)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    self.refresh_graph()
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    key = "msg:" + email + ":" + canon + ":" + to_s(uid)
+    if @prop.has_key(key)
+      m = @prop[key]
+      if m != nil && m["node_id"] != nil
+        @graph.drop(m["node_id"])
+      end
+      @prop.delete(key)
+    end
+    uids = @prop["folder_msgs:" + email + ":" + canon]
+    if uids != nil
+      out = []
+      i = 0
+      while i < uids.length
+        if uids[i] != uid
+          out.push(uids[i])
+        end
+        i = i + 1
+      end
+      @prop["folder_msgs:" + email + ":" + canon] = out
+    end
+    @prop.save
+    self.lock_end()
+    true
+  end
+
+  def wipe_folder_messages(email, folder)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    self.refresh_graph()
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      self.lock_end()
+      return 0
+    end
+    uids = self.folder_uids_noreload(email, canon)
+    n = 0
+    i = 0
+    while i < uids.length
+      key = "msg:" + email + ":" + canon + ":" + to_s(uids[i])
+      if @prop.has_key(key)
+        m = @prop[key]
+        if m != nil && m["node_id"] != nil
+          @graph.drop(m["node_id"])
+        end
+        @prop.delete(key)
+      end
+      n = n + 1
+      i = i + 1
+    end
+    @prop["folder_msgs:" + email + ":" + canon] = []
+    @prop.save
+    self.lock_end()
+    return n
+  end
+
+  def counts(email, folder)
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      return {"total" => 0, "recent" => 0, "unseen" => 0, "first_unseen" => 0}
+    end
+    uids = @prop["folder_msgs:" + email + ":" + canon]
+    if uids == nil
+      return {"total" => 0, "recent" => 0, "unseen" => 0, "first_unseen" => 0}
+    end
+    total = uids.length
+    recent = 0
+    unseen = 0
+    first_unseen = 0
+    i = 0
+    while i < total
+      m = @prop["msg:" + email + ":" + canon + ":" + to_s(uids[i])]
+      seen = false
+      is_recent = false
+      if m != nil
+        fl = m["flags"]
+        if fl != nil
+          j = 0
+          while j < fl.length
+            if to_upper(fl[j]) == "\\SEEN"
+              seen = true
+            end
+            j = j + 1
+          end
+        end
+        if m["recent"] == "1"
+          is_recent = true
+        end
+      end
+      if !seen
+        unseen = unseen + 1
+        if first_unseen == 0
+          first_unseen = i + 1
+        end
+      end
+      if is_recent
+        recent = recent + 1
+      end
+      i = i + 1
+    end
+    return {"total" => total, "recent" => recent, "unseen" => unseen, "first_unseen" => first_unseen}
+  end
+
+  def first_unseen_msn(email, folder)
+    c = self.counts(email, folder)
+    return c["first_unseen"]
+  end
+
+  # ---------------- writeback FIFO ----------------
+
+  def enqueue_flag_write(email, folder, uid, flags)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    rows = self.flag_writes_noreload(email, canon)
+    ids = @prop["flag_write_ids:" + email + ":" + canon]
+    if ids == nil
+      ids = []
+    end
+    found = false
+    i = 0
+    while i < ids.length
+      if ids[i] == uid
+        found = true
+      end
+      i = i + 1
+    end
+    if !found
+      ids.push(uid)
+    end
+    @prop["flag_write_ids:" + email + ":" + canon] = ids
+    row = {
+      "uid" => uid,
+      "flags" => flags,
+      "op" => "flags",
+      "attempts" => 0
+    }
+    @prop["flag_write:" + email + ":" + canon + ":" + to_s(uid)] = row
+    @prop.save
+    self.lock_end()
+    true
+  end
+
+  def flag_writes_noreload(email, folder)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      return []
+    end
+    ids = @prop["flag_write_ids:" + email + ":" + canon]
+    if ids == nil
+      return []
+    end
+    out = []
+    i = 0
+    while i < ids.length
+      row = @prop["flag_write:" + email + ":" + canon + ":" + to_s(ids[i])]
+      if row != nil
+        out.push(row)
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  def flag_writes(email, folder)
+    @prop = Property.new(@prp_path)
+    return self.flag_writes_noreload(email, folder)
+  end
+
+  def drain_flag_write(email, folder, uid)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    key = "flag_write:" + email + ":" + canon + ":" + to_s(uid)
+    if @prop.has_key(key)
+      @prop.delete(key)
+    end
+    ids = @prop["flag_write_ids:" + email + ":" + canon]
+    if ids != nil
+      out = []
+      i = 0
+      while i < ids.length
+        if ids[i] != uid
+          out.push(ids[i])
+        end
+        i = i + 1
+      end
+      @prop["flag_write_ids:" + email + ":" + canon] = out
+    end
+    @prop.save
+    self.lock_end()
+    true
+  end
+
+  def bump_flag_write_attempts(email, folder, uid)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    row = @prop["flag_write:" + email + ":" + folder + ":" + to_s(uid)]
+    if row != nil
+      a = row["attempts"]
+      if a == nil
+        a = 0
+      end
+      row["attempts"] = a + 1
+      @prop["flag_write:" + email + ":" + folder + ":" + to_s(uid)] = row
+      @prop.save
+    end
+    self.lock_end()
+    true
+  end
+
+  def clear_flag_writes(email, folder)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    ids = @prop["flag_write_ids:" + email + ":" + canon]
+    if ids != nil
+      i = 0
+      while i < ids.length
+        k = "flag_write:" + email + ":" + canon + ":" + to_s(ids[i])
+        if @prop.has_key(k)
+          @prop.delete(k)
+        end
+        i = i + 1
+      end
+    end
+    if @prop.has_key("flag_write_ids:" + email + ":" + canon)
+      @prop.delete("flag_write_ids:" + email + ":" + canon)
+    end
+    @prop.save
+    self.lock_end()
+    true
+  end
+
+  # ---------------- rate limiting (par IP source) ----------------
+
+  def rate_is_limited(ip)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    arr = @prop["rl:" + ip]
+    if arr == nil
+      self.lock_end()
+      return false
+    end
+    now = clock_ms()
+    kept = []
+    i = 0
+    while i < arr.length
+      if now - arr[i] < 60000
+        kept.push(arr[i])
+      end
+      i = i + 1
+    end
+    if kept.length != arr.length
+      if kept.length == 0
+        @prop.delete("rl:" + ip)
+      else
+        @prop["rl:" + ip] = kept
+      end
+      @prop.save
+    end
+    r = kept.length >= 5
+    self.lock_end()
+    return r
+  end
+
+  def rate_failure(ip)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    arr = @prop["rl:" + ip]
+    if arr == nil
+      arr = []
+    end
+    now = clock_ms()
+    kept = []
+    i = 0
+    while i < arr.length
+      if now - arr[i] < 60000
+        kept.push(arr[i])
+      end
+      i = i + 1
+    end
+    kept.push(now)
+    @prop["rl:" + ip] = kept
+    @prop.save
+    self.lock_end()
+    true
+  end
+
+  def rate_clear(ip)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    if @prop.has_key("rl:" + ip)
+      @prop.delete("rl:" + ip)
+      @prop.save
+    end
+    self.lock_end()
+    true
+  end
+
+  # ---------------- evenements IDLE (fixture) ----------------
+
+  def set_idle_pending(email, folder, parsed, raw)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      self.lock_end()
+      return false
+    end
+    @prop["idle_pending:" + email + ":" + canon] = parsed
+    @prop["idle_pending_raw:" + email + ":" + canon] = raw
+    @prop.save
+    self.lock_end()
+    true
+  end
+
+  def take_idle_pending(email, folder)
+    self.lock_begin()
+    @prop = Property.new(@prp_path)
+    canon = self.find_folder(email, folder)
+    if canon == nil
+      self.lock_end()
+      return nil
+    end
+    key = "idle_pending:" + email + ":" + canon
+    p = @prop[key]
+    if p == nil
+      self.lock_end()
+      return nil
+    end
+    raw = @prop["idle_pending_raw:" + email + ":" + canon]
+    @prop.delete(key)
+    if @prop.has_key("idle_pending_raw:" + email + ":" + canon)
+      @prop.delete("idle_pending_raw:" + email + ":" + canon)
+    end
+    @prop.save
+    self.lock_end()
+    return {"parsed" => p, "raw" => raw}
+  end
+
+  def health
+    @prop = Property.new(@prp_path)
+    @graph = Graph.open(@ngb_path)
+    mbs = @prop["mailboxes"]
+    count = 0
+    if mbs != nil
+      count = mbs.length
+    end
+    nodes = @graph.size[0]
+    keys = @prop.size
+    ok = path_kind(@ngb_path) == "file" && path_kind(@prp_path) == "file" && nodes >= 0 && keys >= 0
+    h = {"ok" => ok, "mailboxes" => count, "graph_nodes" => nodes, "property_keys" => keys}
+    return h
+  end
+end

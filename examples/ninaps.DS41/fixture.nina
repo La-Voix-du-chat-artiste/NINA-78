@@ -1,0 +1,78 @@
+# fixture.nina — graine deterministe N0/N3 : 1 mailbox ada@example.net
+# (mot de passe PBKDF2), INBOX UIDVALIDITY 1727702401, 12 messages,
+# 2 recents, 1 seul vu (le 12), 11 non-vus. Le message 12 porte le
+# sujet "Weekly status" et l'enveloppe du transcript N0.
+class Fixture
+  def initialize(ngb, prp)
+    @ngb = ngb
+    @prp = prp
+    @mime = MimeParser.new
+  end
+
+  def make_raw(i, subject, reply_team)
+    date = "Tue, 29 Sep 2026 22:03:10 -0400"
+    raw = ""
+    raw = raw + "Date: " + date + "\r\n"
+    raw = raw + "From: Ada Lovelace <ada@example.net>\r\n"
+    raw = raw + "To: Ada Lovelace <ada@example.net>\r\n"
+    if reply_team
+      raw = raw + "Cc: Team <team@example.net>\r\n"
+    end
+    raw = raw + "Subject: " + subject + "\r\n"
+    raw = raw + "Message-ID: <m" + to_s(i) + "@example.net>\r\n"
+    raw = raw + "MIME-Version: 1.0\r\n"
+    raw = raw + "Content-Type: text/plain; charset=UTF-8\r\n"
+    raw = raw + "\r\n"
+    raw = raw + "Body of message " + to_s(i) + ".\r\n"
+    return raw
+  end
+
+  def seed
+    store = Store.new(@ngb, @prp)
+    puts(store.mailbox_add("ada@example.net", "s3cret", nil, false))
+    store.reload
+    canon = store.ensure_inbox("ada@example.net")
+    store.folder_set("ada@example.net", canon, "uidvalidity", 1727702401)
+    store.folder_set("ada@example.net", canon, "uidnext", 13)
+    store.folder_set("ada@example.net", canon, "last_upstream_uid", 12)
+    i = 1
+    while i <= 12
+      subj = "Weekly status " + to_s(i)
+      reply_team = false
+      if i == 12
+        subj = "Weekly status"
+        reply_team = true
+      end
+      raw = self.make_raw(i, subj, reply_team)
+      parsed = @mime.parse(raw)
+      flags = []
+      recent = false
+      if i == 12
+        flags.push("\\Seen")
+      end
+      if i >= 11
+        recent = true
+      end
+      idate = "30-Sep-2026 12:03:11 +0000"
+      opts = {
+        "uid" => i,
+        "flags" => flags,
+        "recent" => recent,
+        "raw" => raw,
+        "size" => raw.length,
+        "internal_date" => idate,
+        "internal_ts" => @mime.parse_imap_date(idate)
+      }
+      store.insert_parsed("ada@example.net", canon, parsed, opts)
+      i = i + 1
+    end
+    store.folder_set("ada@example.net", canon, "uidnext", 13)
+    store.folder_set("ada@example.net", canon, "last_upstream_uid", 12)
+    store.persist()
+    puts("fixture seeded: 12 messages")
+    true
+  end
+end
+
+fx = Fixture.new(args()[0], args()[1])
+fx.seed()

@@ -1,6 +1,7 @@
 #!/bin/bash
 # N1 — Fetcher : sync initial / incrémental / reset UIDVALIDITY.
 # fake_upstream = scripted deterministic upstream (test-only).
+export NIMAPS_ALLOW_INSECURE=1
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -14,16 +15,16 @@ WORK=tmp/ninaps_n1
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
-cat examples/ninaps/store.nina \
-    examples/ninaps/mime_parse.nina \
-    examples/ninaps/imap_parser.nina \
-    examples/ninaps/imap_respond.nina \
-    examples/ninaps/imap_client.nina \
-    examples/ninaps/imap_session.nina \
-    examples/ninaps/fetcher.nina \
-    examples/ninaps/ninaps.nina > "$WORK/ninaps_server.nina"
+cat examples/ninaps.DS41/store.nina \
+    examples/ninaps.DS41/mime_parse.nina \
+    examples/ninaps.DS41/imap_parser.nina \
+    examples/ninaps.DS41/imap_respond.nina \
+    examples/ninaps.DS41/imap_client.nina \
+    examples/ninaps.DS41/imap_session.nina \
+    examples/ninaps.DS41/fetcher.nina \
+    examples/ninaps.DS41/ninaps.nina > "$WORK/ninaps_server.nina"
 
-cat examples/ninaps/imap_parser.nina examples/ninaps/fake_upstream.nina > "$WORK/fake_upstream.nina"
+cat examples/ninaps.DS41/imap_parser.nina examples/ninaps.DS41/fake_upstream.nina > "$WORK/fake_upstream.nina"
 
 FAIL=0
 cleanup() {
@@ -62,7 +63,7 @@ echo "$OUT" | grep -q "0 messages fetched" || { echo "FAIL: incremental sync sho
 nohup ./build/NINA-78 "$WORK/ninaps_server.nina" serve "$SRV_PORT" "$WORK/a.ngb" "$WORK/a.prp" > /tmp/ninaps_n1_serve.log 2>&1 &
 SRV_PID=$!
 sleep 1.0
-OUT=$(./build/NINA-78 examples/ninaps/checker.nina "$SRV_PORT" 12 0 13 1 8 3 "Weekly status 3")
+OUT=$(./build/NINA-78 examples/ninaps.DS41/checker.nina "$SRV_PORT" 12 0 13 1 8 3 "Weekly status 3")
 echo "$OUT"
 echo "$OUT" | grep -q "^PASS" || FAIL=1
 
@@ -89,7 +90,7 @@ SRV_PID=""
 nohup ./build/NINA-78 "$WORK/ninaps_server.nina" serve "$SRV_PORT" "$WORK/a.ngb" "$WORK/a.prp" > /tmp/ninaps_n1_serve2.log 2>&1 &
 SRV_PID=$!
 sleep 1.0
-OUT=$(./build/NINA-78 examples/ninaps/checker.nina "$SRV_PORT" 12 "$NEW_UVID" 13 1 8 3 "Weekly status 3")
+OUT=$(./build/NINA-78 examples/ninaps.DS41/checker.nina "$SRV_PORT" 12 "$NEW_UVID" 13 1 8 3 "Weekly status 3")
 echo "$OUT"
 echo "$OUT" | grep -q "^PASS" || FAIL=1
 

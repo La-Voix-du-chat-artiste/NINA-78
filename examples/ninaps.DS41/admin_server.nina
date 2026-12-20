@@ -1,0 +1,139 @@
+# admin_server.nina — serveur admin HTTP REGAL (token ADMIN_TOKEN,
+# CRUD des mailboxes sur le meme store Property/Graph que nimaps).
+# Concatene apres examples/regal.rb et store.nina.
+
+class AdminApp < RegalApp
+  def ensure_conf
+    if @ngb == nil
+      a = args()
+      @ngb = a[1]
+      @prp = a[2]
+      @text = Text.new
+    end
+  end
+
+  def token_ok(env)
+    expected = env("ADMIN_TOKEN")
+    if expected.length == 0
+      return false
+    end
+    got = env.header("X-Admin-Token")
+    if got == nil
+      return false
+    end
+    got = @text.trim(got)
+    return token_compare(got, expected)
+  end
+
+  def percent_decode(s)
+    out = ""
+    i = 0
+    while i < s.length
+      c = s[i]
+      if c == "+"
+        out = out + " "
+        i = i + 1
+      elsif c == "%" && i + 2 < s.length
+        h = @text.substr(s, i + 1, 2)
+        v = @text.hex_to_int(h)
+        out = out + char_by_code(v)
+        i = i + 3
+      else
+        out = out + c
+        i = i + 1
+      end
+    end
+    return out
+  end
+
+  def query_param(query, name)
+    if query.length == 0
+      return ""
+    end
+    pairs = query.split("&")
+    i = 0
+    while i < pairs.length
+      pair = pairs[i]
+      eq = @text.find(pair, "=", 0)
+      if eq >= 0
+        key = @text.substr(pair, 0, eq)
+        val = @text.slice_from(pair, eq + 1)
+        if @text.to_lower(self.percent_decode(key)) == name
+          return self.percent_decode(val)
+        end
+      end
+      i = i + 1
+    end
+    return ""
+  end
+
+  def request_body(env)
+    raw = env.raw
+    parts = raw.split("\r\n\r\n")
+    if parts.length > 1
+      return @text.strip_eol(parts[1])
+    end
+    return ""
+  end
+
+  def call(env)
+    self.ensure_conf
+    store = Store.new(@ngb, @prp)
+    ip = tcp_peer_addr(env.input)
+    if store.rate_is_limited(ip)
+      return [429, [["Content-Type", "text/plain"]], ["rate limited\n"]]
+    end
+    if !self.token_ok(env)
+      store.rate_failure(ip)
+      return [401, [["Content-Type", "text/plain"]], ["unauthorized\n"]]
+    end
+    store.rate_clear(ip)
+    method = env.method
+    path = env.path
+    if method == "GET" && path == "/health"
+      return [200, [["Content-Type", "text/plain"]], ["ok\n"]]
+    end
+    if method == "GET" && path == "/mailboxes"
+      arr = store.mailbox_list()
+      out = ""
+      i = 0
+      while i < arr.length
+        out = out + arr[i] + "\n"
+        i = i + 1
+      end
+      if out.length == 0
+        return [200, [["Content-Type", "text/plain"]], []]
+      end
+      return [200, [["Content-Type", "text/plain"]], [out]]
+    end
+    if method == "POST" && path == "/mailboxes"
+      email = self.query_param(env.query, "email")
+      pw = self.request_body(env)
+      if email.length == 0 || pw.length == 0
+        return [400, [["Content-Type", "text/plain"]], ["email and password required\n"]]
+      end
+      res = store.mailbox_add(email, pw, "", false)
+      if @text.starts_with(res, "error:")
+        return [500, [["Content-Type", "text/plain"]], [res + "\n"]]
+      end
+      return [201, [["Content-Type", "text/plain"]], ["created\n"]]
+    end
+    if method == "DELETE" && path == "/mailboxes"
+      email = self.query_param(env.query, "email")
+      if email.length == 0
+        return [400, [["Content-Type", "text/plain"]], ["email required\n"]]
+      end
+      store.mailbox_remove(email)
+      return [204, [], []]
+    end
+    return [404, [["Content-Type", "text/plain"]], ["not found\n"]]
+  end
+end
+
+admin_a = args()
+if env("ADMIN_TOKEN").length == 0
+  puts("admin: ADMIN_TOKEN is required")
+  exit(1)
+end
+admin_srv = RegalServer.new("AdminApp", admin_a[0].to_i)
+admin_srv.serve()

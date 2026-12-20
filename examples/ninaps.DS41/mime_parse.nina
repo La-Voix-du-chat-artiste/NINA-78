@@ -1,0 +1,811 @@
+# mime_parse.nina — analyse RFC 5322 / MIME (en-tetes replies, adresses,
+# RFC 2047 Q/B, Content-Type, corps). Utilise Text (declare dans store).
+
+class MimeParser
+  def initialize
+    @text = Text.new
+    @codes = {}
+    i = 0
+    while i < 128
+      @codes[char_by_code(i)] = i
+      i = i + 1
+    end
+    @months = {"JAN" => 1, "FEB" => 2, "MAR" => 3, "APR" => 4, "MAY" => 5, "JUN" => 6, "JUL" => 7, "AUG" => 8, "SEP" => 9, "OCT" => 10, "NOV" => 11, "DEC" => 12}
+  end
+
+  def parse(raw)
+    return self.parse_depth(raw, 0)
+  end
+
+  def split_multipart(body, boundary)
+    delim = "--" + boundary
+    chunks = body.split(delim)
+    out = []
+    i = 1
+    while i < chunks.length
+      ch = chunks[i]
+      if @text.starts_with(ch, "--")
+        i = chunks.length
+      else
+        # Le CRLF qui suit la ligne de delimitation et celui qui la precede
+        # appartiennent au delimiteur MIME : on les retire sans toucher aux
+        # fins de ligne internes du corps de la partie.
+        if @text.starts_with(ch, "\r\n")
+          ch = @text.slice_from(ch, 2)
+        elsif @text.starts_with(ch, "\n")
+          ch = @text.slice_from(ch, 1)
+        end
+        if @text.ends_with(ch, "\r\n")
+          ch = @text.substr(ch, 0, ch.length - 2)
+        elsif ch.length > 0 && @text.ends_with(ch, "\n")
+          ch = @text.substr(ch, 0, ch.length - 1)
+        end
+        out.push(ch)
+        i = i + 1
+      end
+    end
+    return out
+  end
+
+  # Separe en-tetes et corps sans normaliser les octets (CRLF conserves).
+  # Retourne headers (sans la ligne vide), sep (la ligne vide) et body.
+  def split_raw(raw)
+    if raw == nil
+      raw = ""
+    end
+    rlen = raw.length
+    pos = 0
+    while pos <= rlen
+      nl = @text.find(raw, "\n", pos)
+      if nl < 0
+        return {"headers" => raw, "sep" => "", "body" => ""}
+      end
+      line = @text.substr(raw, pos, nl - pos)
+      if line == "" || line == "\r"
+        return {
+          "headers" => @text.substr(raw, 0, pos),
+          "sep" => @text.substr(raw, pos, nl - pos + 1),
+          "body" => @text.slice_from(raw, nl + 1)
+        }
+      end
+      pos = nl + 1
+    end
+    return {"headers" => raw, "sep" => "", "body" => ""}
+  end
+
+  def parse_depth(raw, depth)
+    r = raw
+    if r == nil
+      r = ""
+    end
+    raw_split = self.split_raw(r)
+    raw_headers = raw_split["headers"]
+    raw_sep = raw_split["sep"]
+    raw_body = raw_split["body"]
+    mime_headers_raw = raw_headers + raw_sep
+    # normaliser CRLF -> LF pour l'analyse
+    norm = @text.replace_all(r, "\r\n", "\n")
+    parts0 = norm.split("\n\n")
+    header_part = parts0[0]
+    body_flat = ""
+    if parts0.length > 1
+      body_flat = parts0[1]
+      j0 = 2
+      while j0 < parts0.length
+        body_flat = body_flat + "\n\n" + parts0[j0]
+        j0 = j0 + 1
+      end
+    end
+    lines = header_part.split("\n")
+    names = []
+    vals = []
+    hmap = {}
+    i = 0
+    while i < lines.length
+      line = lines[i]
+      if line.length > 0
+        if line[0] == " " || line[0] == "\t"
+          if vals.length > 0
+            v0 = @text.trim(vals[vals.length - 1] + " " + @text.trim(line))
+            vals[vals.length - 1] = v0
+            if names.length > 0
+              hmap[@text.to_lower(names[names.length - 1])] = v0
+            end
+          end
+        else
+          ps = line.split(":")
+          if ps.length > 1
+            v0 = ps[1]
+            j0 = 2
+            while j0 < ps.length
+              v0 = v0 + ":" + ps[j0]
+              j0 = j0 + 1
+            end
+            n0 = @text.trim(ps[0])
+            v0 = @text.trim(v0)
+            names.push(n0)
+            vals.push(v0)
+            k0 = @text.to_lower(n0)
+            if hmap[k0] == nil
+              hmap[k0] = v0
+            end
+          end
+        end
+      end
+      i = i + 1
+    end
+    date_h = hmap["date"]
+    subject_h = hmap["subject"]
+    from_h = hmap["from"]
+    sender_h = hmap["sender"]
+    reply_h = hmap["reply-to"]
+    to_h = hmap["to"]
+    cc_h = hmap["cc"]
+    bcc_h = hmap["bcc"]
+    mid_h = hmap["message-id"]
+    irt_h = hmap["in-reply-to"]
+    ctype_h = hmap["content-type"]
+    cte_h = hmap["content-transfer-encoding"]
+    subject = self.decode_2047(subject_h)
+    from = self.parse_addresses(from_h)
+    sender = self.parse_addresses(sender_h)
+    if sender.length == 0
+      sender = from
+    end
+    reply = self.parse_addresses(reply_h)
+    to = self.parse_addresses(to_h)
+    cc = self.parse_addresses(cc_h)
+    bcc = self.parse_addresses(bcc_h)
+    ctype = "text/plain"
+    charset = "UTF-8"
+    boundary = nil
+    if ctype_h != nil && ctype_h.length > 0
+      parts = ctype_h.split(";")
+      ctype = @text.trim(@text.to_lower(parts[0]))
+      j = 1
+      while j < parts.length
+        kv = @text.split_once(parts[j], "=")
+        k = @text.trim(@text.to_lower(kv[0]))
+        v = @text.trim(@text.replace_all(kv[1], "\"", ""))
+        if k == "charset"
+          charset = v
+        end
+        if k == "boundary"
+          boundary = v
+        end
+        j = j + 1
+      end
+    end
+    body_text = body_flat
+    if cte_h == nil
+      cte_h = ""
+    end
+    cte = @text.trim(@text.to_lower(cte_h))
+    if cte == "base64"
+      body_text = base64_decode(body_flat)
+    elsif cte == "quoted-printable"
+      body_text = self.decode_qp(body_flat)
+    end
+    parts = []
+    is_multi = false
+    if @text.starts_with(ctype, "multipart/")
+      is_multi = true
+    end
+    if is_multi && boundary != nil && boundary.length > 0 && depth < 8
+      chunks = self.split_multipart(raw_body, boundary)
+      k = 0
+      while k < chunks.length
+        parts.push(self.parse_depth(chunks[k], depth + 1))
+        k = k + 1
+      end
+      if parts.length > 0
+        chosen = nil
+        k = 0
+        while k < parts.length
+          if chosen == nil && parts[k]["content_type"] == "text/plain"
+            chosen = parts[k]
+          end
+          k = k + 1
+        end
+        if chosen == nil
+          k = 0
+          while k < parts.length
+            if chosen == nil && parts[k]["content_type"] == "text/html"
+              chosen = parts[k]
+            end
+            k = k + 1
+          end
+        end
+        if chosen == nil
+          chosen = parts[0]
+        end
+        bt = chosen["body_raw"]
+        if bt != nil
+          body_text = bt
+        end
+      end
+    end
+    if date_h == nil
+      date_h = ""
+    end
+    date_ts = self.parse_rfc_date(date_h)
+    if mid_h == nil || mid_h.length == 0
+      mid_h = "<msg@nimaps.local>"
+    end
+    irt_val = nil
+    if irt_h != nil && irt_h.length > 0
+      irt_val = irt_h
+    end
+    subtype = "PLAIN"
+    if ctype == "text/html"
+      subtype = "HTML"
+    elsif ctype == "multipart/mixed"
+      subtype = "MIXED"
+    elsif ctype == "multipart/alternative"
+      subtype = "ALTERNATIVE"
+    elsif ctype == "multipart/related"
+      subtype = "RELATED"
+    elsif ctype == "message/rfc822"
+      subtype = "RFC822"
+    elsif ctype == "application/octet-stream"
+      subtype = "OCTET-STREAM"
+    end
+    maintype = "TEXT"
+    if is_multi
+      maintype = "MULTIPART"
+    elsif ctype == "message/rfc822"
+      maintype = "MESSAGE"
+    elsif ctype != "text/plain" && ctype != "text/html"
+      maintype = "APPLICATION"
+    end
+    size = r.length
+    lines_n = body_flat.split("\n").length
+    if lines_n < 1
+      lines_n = 1
+    end
+    cte_out = "7BIT"
+    if cte == "base64"
+      cte_out = "BASE64"
+    elsif cte == "quoted-printable"
+      cte_out = "QUOTED-PRINTABLE"
+    elsif cte == "8bit"
+      cte_out = "8BIT"
+    end
+    bstruct = "(\"" + maintype + "\" \"" + subtype + "\" (\"CHARSET\" \"" + charset + "\") NIL NIL \"" + cte_out + "\" " + to_s(body_flat.length) + " " + to_s(lines_n) + ")"
+    if is_multi && parts.length > 0
+      bstruct = "("
+      k = 0
+      while k < parts.length
+        bstruct = bstruct + parts[k]["body_structure"]
+        k = k + 1
+      end
+      bstruct = bstruct + " \"" + subtype + "\")"
+    end
+    headers_raw = self.build_headers_raw(names, vals)
+    hf = ""
+    if from_h != nil
+      hf = from_h
+    end
+    ht = ""
+    if to_h != nil
+      ht = to_h
+    end
+    hc = ""
+    if cc_h != nil
+      hc = cc_h
+    end
+    hb = ""
+    if bcc_h != nil
+      hb = bcc_h
+    end
+    return {
+      "subject" => subject,
+      "subject_raw" => subject_h,
+      "date_header" => date_h,
+      "date_ts" => date_ts,
+      "from" => from,
+      "sender" => sender,
+      "reply_to" => reply,
+      "to" => to,
+      "cc" => cc,
+      "bcc" => bcc,
+      "message_id" => @text.trim(mid_h),
+      "in_reply_to" => irt_val,
+      "headers_raw" => headers_raw,
+      "mime_headers_raw" => mime_headers_raw,
+      "body_raw" => body_text,
+      "body_encoded" => raw_body,
+      "body_structure" => bstruct,
+      "content_type" => ctype,
+      "charset" => charset,
+      "boundary" => boundary,
+      "parts" => parts,
+      "cte" => cte,
+      "draft" => "0",
+      "hdr_from" => hf,
+      "hdr_to" => ht,
+      "hdr_cc" => hc,
+      "hdr_bcc" => hb,
+      "raw" => r,
+      "size" => size
+    }
+  end
+
+  def build_headers_raw(names, vals)
+    out = ""
+    i = 0
+    while i < names.length
+      out = out + names[i] + ": " + vals[i] + "\r\n"
+      i = i + 1
+    end
+    return out
+  end
+
+  def header(names, vals, name)
+    want = @text.to_lower(name)
+    i = 0
+    while i < names.length
+      if @text.to_lower(names[i]) == want
+        return vals[i]
+      end
+      i = i + 1
+    end
+    return nil
+  end
+
+  def decode_qp(s)
+    out = ""
+    i = 0
+    while i < s.length
+      c = s[i]
+      if c == "="
+        if i + 2 < s.length
+          nxt = @text.substr(s, i + 1, 2)
+          if nxt == "\r\n" || nxt == "\n\r"
+            i = i + 3
+          elsif @text.match_at(s, i + 1, "\n")
+            i = i + 2
+          else
+            h1 = self.hex_val(s[i + 1])
+            h2 = self.hex_val(s[i + 2])
+            if h1 >= 0 && h2 >= 0
+              out = out + char_by_code(h1 * 16 + h2)
+              i = i + 3
+            else
+              out = out + c
+              i = i + 1
+            end
+          end
+        else
+          out = out + c
+          i = i + 1
+        end
+      else
+        out = out + c
+        i = i + 1
+      end
+    end
+    return out
+  end
+
+  def hex_val(c)
+    if c == nil
+      return -1
+    end
+    code = self.char_code(c)
+    if code >= 48 && code <= 57
+      return code - 48
+    end
+    if code >= 65 && code <= 70
+      return code - 55
+    end
+    if code >= 97 && code <= 102
+      return code - 87
+    end
+    return -1
+  end
+
+  def char_code(c)
+    if @codes == nil
+      self.initialize()
+    end
+    v = @codes[c]
+    if v == nil
+      return 0
+    end
+    return v
+  end
+
+  def decode_2047(s)
+    if s == nil
+      return ""
+    end
+    if @text.find(s, "=?", 0) < 0
+      return s
+    end
+    out = ""
+    i = 0
+    while i < s.length
+      if i + 1 < s.length && s[i] == "=" && s[i + 1] == "?"
+        p1 = @text.find(s, "?", i + 2)
+        if p1 > 0
+          p2 = @text.find(s, "?", p1 + 1)
+          if p2 > 0
+            p3 = @text.find(s, "?=", p2 + 1)
+            if p3 > 0
+              enc = @text.to_lower(@text.substr(s, p1 + 1, p2 - p1 - 1))
+              data = @text.substr(s, p2 + 1, p3 - p2 - 1)
+              if enc == "b"
+                out = out + base64_decode(data)
+              elsif enc == "q"
+                out = out + self.decode_q(data)
+              else
+                out = out + data
+              end
+              i = p3 + 2
+            else
+              out = out + s[i]
+              i = i + 1
+            end
+          else
+            out = out + s[i]
+            i = i + 1
+          end
+        else
+          out = out + s[i]
+          i = i + 1
+        end
+      else
+        out = out + s[i]
+        i = i + 1
+      end
+    end
+    return out
+  end
+
+  def decode_q(data)
+    out = ""
+    i = 0
+    while i < data.length
+      c = data[i]
+      if c == "_"
+        out = out + " "
+        i = i + 1
+      elsif c == "=" && i + 2 < data.length
+        h1 = self.hex_val(data[i + 1])
+        h2 = self.hex_val(data[i + 2])
+        if h1 >= 0 && h2 >= 0
+          out = out + char_by_code(h1 * 16 + h2)
+          i = i + 3
+        else
+          out = out + c
+          i = i + 1
+        end
+      else
+        out = out + c
+        i = i + 1
+      end
+    end
+    return out
+  end
+
+  def parse_addresses(s)
+    if s == nil
+      return []
+    end
+    t = @text.trim(s)
+    if t.length == 0
+      return []
+    end
+    parts = self.split_commas(t)
+    out = []
+    i = 0
+    while i < parts.length
+      a = self.parse_address(parts[i])
+      if a != nil
+        out.push(a)
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  def split_commas(s)
+    parts = []
+    cur = ""
+    quote = false
+    angle = 0
+    i = 0
+    while i < s.length
+      c = s[i]
+      if c == "\\" && quote && i + 1 < s.length
+        cur = cur + c + s[i + 1]
+        i = i + 2
+      elsif c == "\""
+        quote = !quote
+        cur = cur + c
+        i = i + 1
+      elsif !quote && c == "<"
+        angle = angle + 1
+        cur = cur + c
+        i = i + 1
+      elsif !quote && c == ">"
+        if angle > 0
+          angle = angle - 1
+        end
+        cur = cur + c
+        i = i + 1
+      elsif !quote && angle == 0 && c == ","
+        parts.push(cur)
+        cur = ""
+        i = i + 1
+      else
+        cur = cur + c
+        i = i + 1
+      end
+    end
+    if @text.trim(cur).length > 0 || parts.length > 0
+      parts.push(cur)
+    end
+    return parts
+  end
+
+  def parse_address(a)
+    t = @text.trim(a)
+    if t.length == 0
+      return nil
+    end
+    name = nil
+    addr = t
+    if @text.contains(t, "<")
+      lp = t.split("<")
+      rp = lp[1].split(">")
+      addr = @text.trim(rp[0])
+      d = @text.trim(lp[0])
+      if d.length > 0
+        if d.length >= 2 && d[0] == "\"" && d[d.length - 1] == "\""
+          d = @text.substr(d, 1, d.length - 2)
+        end
+        name = self.decode_2047(d)
+      end
+    else
+      if @text.contains(t, "(")
+        lp = t.split("(")
+        rp = lp[1].split(")")
+        name = @text.trim(rp[0])
+        addr = @text.trim(lp[0])
+      end
+    end
+    if addr.length >= 2 && addr[0] == "<" && addr[addr.length - 1] == ">"
+      addr = @text.substr(addr, 1, addr.length - 2)
+    end
+    mailbox = addr
+    host = nil
+    if @text.contains(addr, "@")
+      ap = addr.split("@")
+      mailbox = ap[0]
+      host = ap[1]
+    end
+    if mailbox.length == 0 && name == nil && host == nil
+      return nil
+    end
+    return {"name" => name, "adl" => nil, "mailbox" => mailbox, "host" => host}
+  end
+
+  # ---- dates ----
+
+  def month_num(m)
+    v = @months[to_upper(m)]
+    if v == nil
+      return 0
+    end
+    return v
+  end
+
+  def days_from_civil(y, m, d)
+    yy = y
+    if m <= 2
+      yy = yy - 1
+    end
+    era = 0
+    if yy >= 0
+      era = yy / 400
+    else
+      era = (yy - 399) / 400
+    end
+    yoe = yy - era * 400
+    mp = m - 3
+    if m <= 2
+      mp = m + 9
+    end
+    doy = (153 * mp + 2) / 5 + d - 1
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+  end
+
+  def parse_tz(tz)
+    if tz == nil || tz.length < 5
+      return 0
+    end
+    sign = 1
+    if tz[0] == "-"
+      sign = -1
+    end
+    hh = @text.substr(tz, 1, 2).to_i
+    mm = @text.substr(tz, 3, 2).to_i
+    return sign * (hh * 3600 + mm * 60)
+  end
+
+  def parse_hms(t)
+    parts = t.split(":")
+    h = parts[0].to_i
+    mi = 0
+    se = 0
+    if parts.length > 1
+      mi = parts[1].to_i
+    end
+    if parts.length > 2
+      se = parts[2].to_i
+    end
+    return h * 3600 + mi * 60 + se
+  end
+
+  def parse_rfc_date(s)
+    if s == nil || @text.trim(s).length == 0
+      return 0
+    end
+    toks = @text.trim(s).split(" ")
+    day = 0
+    mon = 0
+    year = 0
+    secs = 0
+    tz = 0
+    i = 0
+    while i < toks.length
+      t = toks[i]
+      if t.length > 0
+        if @text.contains(t, ":")
+          secs = self.parse_hms(t)
+        elsif t.length >= 5 && (t[0] == "+" || t[0] == "-")
+          tz = self.parse_tz(t)
+        elsif t.length >= 4 && t.length <= 5 && self.all_digits(t)
+          v = t.to_i
+          if v > 31
+            year = v
+          elsif day == 0
+            day = v
+          end
+        else
+          mn = self.month_num(t)
+          if mn > 0
+            mon = mn
+          else
+            alld = t
+            if alld.length > 0 && alld[alld.length - 1] == ","
+              alld = @text.substr(alld, 0, alld.length - 1)
+            end
+            if self.all_digits(alld)
+              day = alld.to_i
+            end
+          end
+        end
+      end
+      i = i + 1
+    end
+    if day == 0 || mon == 0 || year == 0
+      return 0
+    end
+    days = self.days_from_civil(year, mon, day)
+    return days * 86400 + secs - tz
+  end
+
+  def all_digits(t)
+    if t.length == 0
+      return false
+    end
+    i = 0
+    while i < t.length
+      c = t[i]
+      cc = self.char_code(c)
+      if cc < 48 || cc > 57
+        return false
+      end
+      i = i + 1
+    end
+    return true
+  end
+
+  # "30-Sep-2026 12:03:11 +0000" -> unix ts
+  def parse_imap_date(s)
+    if s == nil
+      return 0
+    end
+    t = @text.trim(s)
+    if t.length > 0 && t[0] == "\""
+      t = @text.substr(t, 1, t.length - 2)
+    end
+    parts = t.split(" ")
+    if parts.length < 1
+      return 0
+    end
+    dmy = parts[0].split("-")
+    if dmy.length != 3
+      return 0
+    end
+    day = dmy[0].to_i
+    mon = self.month_num(dmy[1])
+    year = dmy[2].to_i
+    if mon == 0
+      return 0
+    end
+    secs = 0
+    tz = 0
+    if parts.length > 1
+      secs = self.parse_hms(parts[1])
+    end
+    if parts.length > 2
+      tz = self.parse_tz(parts[2])
+    end
+    return self.days_from_civil(year, mon, day) * 86400 + secs - tz
+  end
+
+  # "30-Sep-2026" -> minuit UTC
+  def parse_day_date(s)
+    return self.parse_imap_date(s)
+  end
+
+  def pad2(n)
+    if n < 10
+      return "0" + to_s(n)
+    end
+    return to_s(n)
+  end
+
+  # ts unix secondes -> "17-Dec-2026 21:45:03 +0000" (INTERNALDATE IMAP)
+  def format_imap_date(ts)
+    t = ts
+    if t < 0
+      t = 0
+    end
+    days = t / 86400
+    rem = t - days * 86400
+    hh = rem / 3600
+    rem = rem - hh * 3600
+    mi = rem / 60
+    se = rem - mi * 60
+    z = days + 719468
+    era = 0
+    if z >= 0
+      era = z / 146097
+    else
+      era = (z - 146096) / 146097
+    end
+    doe = z - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    d = doy - (153 * mp + 2) / 5 + 1
+    mo = mp + 3
+    if mp >= 10
+      mo = mp - 9
+    end
+    if mo <= 2
+      y = y + 1
+    end
+    names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    mon = "Jan"
+    if mo >= 1 && mo <= 12
+      mon = names[mo - 1]
+    end
+    return self.pad2(d) + "-" + mon + "-" + to_s(y) + " " + self.pad2(hh) + ":" + self.pad2(mi) + ":" + self.pad2(se) + " +0000"
+  end
+
+  def now_imap_date
+    return self.format_imap_date(time_now())
+  end
+
+  def now_ts
+    return time_now()
+  end
+end

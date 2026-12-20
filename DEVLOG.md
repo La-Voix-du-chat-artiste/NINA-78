@@ -1345,3 +1345,65 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
 - Limite explicite : les checks automatisés ne remplacent pas l’observation
   manuelle du rendu, des touches physiques, du resize et de la fermeture.
   Aucun claim Tab5, bare-metal ou target bytecode n’est ajouté.
+
+## Stage 7 — Revue du Pong Tab5 en C pur ESP-IDF
+
+- Source fournie : exemple `main.c` en C pur ESP-IDF/ESP-BSP, comparé aux
+  sources officielles ESP-BSP au commit
+  `850ee485e9b03c32bc2a2bbc433dbfe98c132a6d` ; la page du composant reportait
+  `1.3.4`. Aucune compilation, flash ou exécution de l’exemple n’a été faite.
+- Corrections nécessaires : include explicite de `bsp/touch.h`, configuration
+  DSI non nulle et validée, appel `esp_lcd_panel_disp_on_off`, vérification des
+  erreurs backlight/touch/draw, configuration no-LVGL si nécessaire, et choix
+  explicite entre géométrie logique 1280×720 et constantes BSP 720×1280.
+- Tactile : le BSP peut sélectionner ILI9881C+GT911, ST7123 ou ST7121. Le
+  retour booléen d’`esp_lcd_touch_get_coordinates` est correct pour « touch
+  present », mais cette API est dépréciée ; le vrai défaut est l’ignorance du
+  retour `esp_err_t` d’`esp_lcd_touch_read_data` et l’absence de conversion
+  d’orientation/pression-relâchement.
+- Jeu et ressources : pas de score, start/pause/quit ou mode borné complet ;
+  collisions et scoring à tester, `vTaskDelay(16)` ne définit pas un pas fixe
+  monotone à 60 Hz. Framebuffer RGB565 1280×720 = 1 843 200 octets, avec
+  alignment/cache/DMA à valider.
+- Documentation mise à jour : `NiNa_OS/docs/PONG_DISCOVERY.md`,
+  `PONG_CONTRACTS.md`, `plans/NINAOS_STAGE7_CODING_PLAN.md`, le manifeste Tab5,
+  `docs/pong.md` et les liens de statut. La route C pure ESP-IDF reste séparée
+  du target freestanding NiNa_OS et de l’exécution de `pong_native.nina`.
+- Gate 0 reste ouverte : révision physique, contrôleur/panneau, orientation,
+  ABI, mémoire, cache/DMA, toolchain et workflow de flash restent à confirmer.
+
+## Stage 7 — Implémentation du cœur C17 et référence Tab5 source-only
+
+- `NiNa_OS/include/ninaos/pong.h` et `NiNa_OS/src/pong.c` : cœur Pong C17 sans
+  allocation, transitions d’état/entrées, collisions directionnelles et balayées,
+  scoring/reset déterministe, rendu RGB565/RGBA borné et helpers de pacing
+  monotone. `pong_move_human_to` fournit le chemin de cible tactile.
+- `NiNa_OS/tests/test_pong.c` et Makefile : tests d’initialisation, contrôles,
+  collisions, scoring, formats/bornes de rendu, pacing et overflow. `make -C
+  ./NiNa_OS test` passe pour les tests Pong et la suite NiNa_OS existante.
+- `NiNa_OS/target/tab5/espidf_reference/` : référence ESP-IDF source-only avec
+  headers bas niveau, configuration DSI explicite, panel-on/backlight, lecture
+  tactile bornée et erreurs, rotation logique 1280×720 -> native 720×1280,
+  input borné déterministe, pacing et cleanup ordonné.
+- `docs/TARGET_PONG_MANIFEST.md` et `board/tab5/pong_acceptance.md` : état
+  d’implémentation et checklist physique **NOT RUN**.
+- Vérifications : tests hôte PASS, diagnostics Clang stricts PASS
+  (`-Wconversion -Wshadow -Werror`), ASan/UBSan PASS pour les deux suites.
+- Limite explicite : `idf.py` et le toolchain RISC-V ESP sont absents ; la
+  référence n’a pas été compilée, flashée ou exécutée. Gate 0, la version ESP-IDF
+  exacte, la configuration no-LVGL, cache/DMA et l’acceptation physique restent
+  ouverts. Aucun target freestanding ou exécution NINA n’est claimé.
+
+## Toolchain reconciliation — ESP-IDF v5.4.2
+
+- La page officielle M5Stack recommande ESP-IDF `v5.4.2`; la référence
+  `main/idf_component.yml` sélectionne maintenant `idf: "5.4.2"` avec BSP
+  `1.3.4`. Ce choix satisfait la déclaration BSP `>=5.4`; la route `v5.5.7`
+  du README séparé n’est pas sélectionnée pour cette référence.
+- La sélection de version est documentée, mais l’installation, les flags ABI et
+  la compilation ne sont pas validés : `idf.py` et le toolchain RISC-V restent
+  absents, et le clone externe a été bloqué par la politique d’approbation.
+- L image HEIC jointe n’a pas pu être inspectée : lecture binaire non supportée,
+  conversion/OCR bloqués. L’identification physique du board reste donc ouverte.
+- Les manifestes Gate 0, Stage 7 et la documentation de référence ont été mis à
+  jour. Aucun build, flash ou acceptation matériel n’est claimé.

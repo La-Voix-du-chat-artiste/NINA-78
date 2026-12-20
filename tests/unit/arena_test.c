@@ -149,7 +149,7 @@ static void test_fail_hook(void)
 static void test_vm_lifecycle(void)
 {
     SpVm vm;
-    SpVmOptions opts;
+    SpVmOptions opts = {0};
 
     opts.contracts = SP_CONTRACTS_ALL;
     opts.heap_bytes = 1024;

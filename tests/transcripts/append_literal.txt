@@ -1,0 +1,10 @@
+S: * OK [CAPABILITY IMAP4rev1 SASL-IR UIDPLUS IDLE] nimaps 0.3 ready
+C: a1 LOGIN "ada@example.net" "s3cret"
+S: a1 OK [CAPABILITY IMAP4rev1 SASL-IR UIDPLUS IDLE] logged in
+C: a2 APPEND INBOX (\Seen) "17-Dec-2026 10:00:00 +0000" {5}
+S: + Ready for literal data
+L: hello
+S: a2 OK [APPENDUID 1727702401 13] APPEND completed
+C: a3 LOGOUT
+S: * BYE nimaps signing off
+S: a3 OK logout complete

@@ -1,0 +1,576 @@
+# ninaps.nina — point d'entree CLI : serve, mailbox add/list/remove/
+# rekey/provision, sync, doctor, health, backup. Supervision forkee des
+# fetchers (backoff, deadline, hot restart SIGHUP, arret gracieux).
+
+class NinapsCli
+  def initialize
+    @text = Text.new
+    @ngb = ""
+    @prp = ""
+    @host = "127.0.0.1"
+    @up_port = 11550
+    @poll_ms = 2000
+    @smtp_port = 0
+    @imap_tls_port = 0
+    @smtp_tls_port = 0
+    @sess_pids = []
+    @fetcher_count = 0
+    @tls_ctx = -1
+  end
+
+  def init_tls
+    cert = env("TLS_CERT_FILE")
+    key = env("TLS_KEY_FILE")
+    if cert.length == 0 && key.length == 0
+      if @imap_tls_port > 0 || @smtp_tls_port > 0
+        puts("tls: implicit TLS listeners require TLS_CERT_FILE and TLS_KEY_FILE")
+        exit(1)
+      end
+      return
+    end
+    if cert.length == 0 || key.length == 0
+      puts("tls: TLS_CERT_FILE and TLS_KEY_FILE must both be set")
+      exit(1)
+    end
+    if path_kind(cert) != "file" || path_kind(key) != "file"
+      puts("tls: cert/key missing, TLS listeners disabled")
+      if @imap_tls_port > 0 || @smtp_tls_port > 0
+        exit(1)
+      end
+      return
+    end
+    if !tls_available()
+      puts("tls: TLS files configured but binary built without TLS (use make NINA78_TLS=1)")
+      exit(1)
+    end
+    ctx = tls_server_new(cert, key)
+    if ctx < 0
+      puts("tls: " + tls_last_error())
+      exit(1)
+    end
+    @tls_ctx = ctx
+    puts("tls: enabled")
+  end
+
+  def configure(imap_port, ngb, prp, host, up_port, poll_ms, smtp_port)
+    @imap_port = imap_port
+    @ngb = ngb
+    @prp = prp
+    @host = host
+    @up_port = up_port
+    @poll_ms = poll_ms
+    @smtp_port = smtp_port
+  end
+
+  def configure_tls(imap_tls_port, smtp_tls_port)
+    @imap_tls_port = imap_tls_port
+    @smtp_tls_port = smtp_tls_port
+  end
+
+  def backoff_ms(n)
+    base = 500
+    bstr = env("NINAPS_BACKOFF_BASE_MS")
+    if bstr.length > 0
+      base = bstr.to_i
+    end
+    if base <= 0
+      base = 1
+    end
+    b = base
+    i = 1
+    while i < n && b < 1800000
+      b = b * 2
+      i = i + 1
+    end
+    if b > 1800000
+      b = 1800000
+    end
+    return b
+  end
+
+  def deadline_ms
+    dstr = env("NINAPS_DEADLINE_MS")
+    if dstr.length > 0
+      v = dstr.to_i
+      if v > 0
+        return v
+      end
+    end
+    return 30000
+  end
+
+  def reap_sessions()
+    kept = []
+    i = 0
+    while i < @sess_pids.length
+      p = @sess_pids[i]
+      if actor_fork_check(p) == -1
+        kept.push(p)
+      end
+      i = i + 1
+    end
+    @sess_pids = kept
+  end
+
+  def kill_sessions()
+    i = 0
+    while i < @sess_pids.length
+      p = @sess_pids[i]
+      if p != nil && p > 0
+        st = actor_fork_check(p)
+        if st == -1
+          actor_fork_kill(p)
+          actor_fork_wait(p)
+        end
+      end
+      i = i + 1
+    end
+    @sess_pids = []
+  end
+
+  def close_listeners(listeners)
+    i = 0
+    while i < listeners.length
+      lf = listeners[i]
+      if lf != nil && lf >= 0
+        tcp_close(lf)
+      end
+      i = i + 1
+    end
+    true
+  end
+
+  # Une session = un processus forke (comme les fetchers) : les clients
+  # IMAP/SMTP sont vraiment concurrents et un IDLE ne bloque pas l'accept.
+  # L'enfant ferme les sockets d'ecoute heritees ; le parent garde la sienne.
+  # implicit_tls : le handshake TLS est fait dans l'enfant (jamais dans la
+  # boucle accept du parent) avant la session IMAP/SMTP.
+  def spawn_imap(c, listeners, implicit_tls)
+    self.reap_sessions()
+    if @sess_pids.length >= 48 || @sess_pids.length + @fetcher_count >= 64
+      tcp_close(c)
+      return
+    end
+    pid = actor_fork()
+    if pid == 0
+      self.close_listeners(listeners)
+      if implicit_tls
+        res = tls_accept(@tls_ctx, c)
+        if res < 0
+          tcp_close(c)
+          actor_fork_exit(1)
+        end
+      end
+      store = Store.new(@ngb, @prp)
+      sess = ImapSession.new(c, store, @tls_ctx)
+      if implicit_tls
+        sess.activate_tls()
+      end
+      sess.run()
+      actor_fork_exit(0)
+    else
+      tcp_close(c)
+      @sess_pids.push(pid)
+    end
+  end
+
+  def spawn_smtp(c, listeners, implicit_tls)
+    self.reap_sessions()
+    if @sess_pids.length >= 48 || @sess_pids.length + @fetcher_count >= 64
+      tcp_close(c)
+      return
+    end
+    pid = actor_fork()
+    if pid == 0
+      self.close_listeners(listeners)
+      if implicit_tls
+        res = tls_accept(@tls_ctx, c)
+        if res < 0
+          tcp_close(c)
+          actor_fork_exit(1)
+        end
+      end
+      h = actor_spawn("SmtpSession", "handle")
+      active = "0"
+      if implicit_tls
+        active = "1"
+      end
+      msg = {"fd" => c, "ngb" => @ngb, "prp" => @prp, "tls_ctx" => @tls_ctx, "tls_active" => active}
+      actor_send(h, msg)
+      actor_drain()
+      actor_fork_exit(0)
+    else
+      tcp_close(c)
+      @sess_pids.push(pid)
+    end
+  end
+
+  def kill_children(pids)
+    ks = pids.keys
+    i = 0
+    while i < ks.length
+      e = ks[i]
+      p = pids[e]
+      if p != nil && p > 0
+        st = actor_fork_check(p)
+        if st == -1
+          actor_fork_kill(p)
+          actor_fork_wait(p)
+        end
+      end
+      pids[e] = nil
+      i = i + 1
+    end
+  end
+
+  def active_fork_count(pids)
+    ks = pids.keys
+    n = 0
+    i = 0
+    while i < ks.length
+      p = pids[ks[i]]
+      if p != nil && p > 0
+        n = n + 1
+      end
+      i = i + 1
+    end
+    return n
+  end
+
+  def serve
+    self.init_tls()
+    store = Store.new(@ngb, @prp)
+    l = tcp_listen(@imap_port)
+    smtp_l = -1
+    if @smtp_port > 0
+      smtp_l = tcp_listen(@smtp_port)
+    end
+    imap_tls_l = -1
+    if @imap_tls_port > 0
+      imap_tls_l = tcp_listen(@imap_tls_port)
+    end
+    smtp_tls_l = -1
+    if @smtp_tls_port > 0
+      smtp_tls_l = tcp_listen(@smtp_tls_port)
+    end
+    listeners = [l]
+    if smtp_l >= 0
+      listeners.push(smtp_l)
+    end
+    if imap_tls_l >= 0
+      listeners.push(imap_tls_l)
+    end
+    if smtp_tls_l >= 0
+      listeners.push(smtp_tls_l)
+    end
+    puts("nimaps serve: imap=" + to_s(@imap_port) + " imap_tls=" + to_s(@imap_tls_port) + " smtp=" + to_s(@smtp_port) + " smtp_tls=" + to_s(@smtp_tls_port) + " poll=" + to_s(@poll_ms))
+    pids = {}
+    starts = {}
+    fails = {}
+    next_try = {}
+    scan_ms = @poll_ms
+    if scan_ms < 100
+      scan_ms = 100
+    end
+    last_scan = 0 - scan_ms
+    stop = false
+    while !stop
+      now = clock_ms()
+      if shutdown()
+        puts("shutting down")
+        self.kill_children(pids)
+        self.kill_sessions()
+        stop = true
+      else
+        if now - last_scan >= scan_ms
+          last_scan = now
+          if hot_restart()
+            puts("fetcher restarted: SIGHUP")
+            mbs0 = store.mailbox_list()
+            self.kill_children(pids)
+            self.kill_sessions()
+            i0 = 0
+            while i0 < mbs0.length
+              e0 = mbs0[i0]
+              fails[e0] = 0
+              next_try[e0] = 0
+              i0 = i0 + 1
+            end
+          end
+          mbs = store.mailbox_list()
+          # 1. reap / deadline / log
+          i = 0
+          while i < mbs.length
+            e = mbs[i]
+            p = pids[e]
+            if p != nil && p > 0
+              st = actor_fork_check(p)
+              if st == -1
+                if now - starts[e] > self.deadline_ms()
+                  puts("fetcher hung: " + e)
+                  actor_fork_kill(p)
+                  actor_fork_wait(p)
+                  pids[e] = nil
+                  fc = fails[e]
+                  if fc == nil
+                    fc = 0
+                  end
+                  fc = fc + 1
+                  fails[e] = fc
+                  next_try[e] = clock_ms() + self.backoff_ms(fc)
+                end
+              else
+                if st == 0
+                  puts("fetcher exited: " + e + " code=0")
+                  fails[e] = 0
+                  next_try[e] = clock_ms() + @poll_ms
+                else
+                  puts("fetcher exited: " + e + " code=" + to_s(st))
+                  fc = fails[e]
+                  if fc == nil
+                    fc = 0
+                  end
+                  fc = fc + 1
+                  fails[e] = fc
+                  next_try[e] = clock_ms() + self.backoff_ms(fc)
+                end
+                pids[e] = nil
+              end
+            end
+            i = i + 1
+          end
+          # 2. spawn due fetchers (fork-per-mailbox)
+          i = 0
+          while i < mbs.length
+            e = mbs[i]
+            mb = store.mailbox_get(e)
+            if mb != nil && mb["fetch_enabled"] == "1"
+              p = pids[e]
+              if p == nil || p <= 0
+                due = next_try[e]
+                if due == nil
+                  due = 0
+                end
+                if now >= due
+                  if self.active_fork_count(pids) + @sess_pids.length >= 64
+                    puts("fork cap reached, deferring " + e)
+                  else
+                    pid = actor_fork()
+                    if pid == 0
+                      cs = Store.new(@ngb, @prp)
+                      fetcher = Fetcher.new
+                      ok = fetcher.sync_once(cs, e, @host, @up_port)
+                      if ok
+                        actor_fork_exit(0)
+                      else
+                        actor_fork_exit(1)
+                      end
+                    end
+                    pids[e] = pid
+                    starts[e] = clock_ms()
+                  end
+                else
+                  puts("skipped this tick: " + e)
+                end
+              end
+            end
+            i = i + 1
+          end
+        end
+        # 3. accepter IMAP / SMTP (clair + TLS implicite)
+        self.reap_sessions()
+        @fetcher_count = self.active_fork_count(pids)
+        if tcp_poll(l, 5)
+          c = tcp_accept(l)
+          self.spawn_imap(c, listeners, false)
+        end
+        if imap_tls_l >= 0
+          if tcp_poll(imap_tls_l, 5)
+            c3 = tcp_accept(imap_tls_l)
+            self.spawn_imap(c3, listeners, true)
+          end
+        end
+        if smtp_l >= 0
+          if tcp_poll(smtp_l, 5)
+            c2 = tcp_accept(smtp_l)
+            self.spawn_smtp(c2, listeners, false)
+          end
+        end
+        if smtp_tls_l >= 0
+          if tcp_poll(smtp_tls_l, 5)
+            c4 = tcp_accept(smtp_tls_l)
+            self.spawn_smtp(c4, listeners, true)
+          end
+        end
+        actor_drain()
+      end
+    end
+    exit(0)
+  end
+end
+
+cmds = args()
+cmd = ""
+if cmds.length > 0
+  cmd = cmds[0]
+end
+if cmd == "serve"
+  cli = NinapsCli.new()
+  host0 = "127.0.0.1"
+  up0 = 11550
+  poll0 = 2000
+  smtp0 = 0
+  if cmds.length > 4 && cmds[4].length > 0
+    host0 = cmds[4]
+  end
+  if cmds.length > 5 && cmds[5].length > 0
+    up0 = cmds[5].to_i
+  end
+  if cmds.length > 6 && cmds[6].length > 0
+    poll0 = cmds[6].to_i
+  end
+  if cmds.length > 7 && cmds[7].length > 0
+    smtp0 = cmds[7].to_i
+  end
+  imap_tls0 = 0
+  smtp_tls0 = 0
+  if cmds.length > 8 && cmds[8].length > 0
+    imap_tls0 = cmds[8].to_i
+  else
+    ev_imap_tls = env("NINAPS_IMAP_TLS_PORT")
+    if ev_imap_tls.length > 0
+      imap_tls0 = ev_imap_tls.to_i
+    end
+  end
+  if cmds.length > 9 && cmds[9].length > 0
+    smtp_tls0 = cmds[9].to_i
+  else
+    ev_smtp_tls = env("NINAPS_SMTP_TLS_PORT")
+    if ev_smtp_tls.length > 0
+      smtp_tls0 = ev_smtp_tls.to_i
+    end
+  end
+  cli.configure(cmds[1].to_i, cmds[2], cmds[3], host0, up0, poll0, smtp0)
+  cli.configure_tls(imap_tls0, smtp_tls0)
+  cli.serve()
+elsif cmd == "mailbox"
+  sub = ""
+  if cmds.length > 1
+    sub = cmds[1]
+  end
+  if sub == "add"
+    email = cmds[2]
+    cpass = cmds[3]
+    ngb = cmds[4]
+    prp = cmds[5]
+    up = nil
+    if cmds.length > 6 && cmds[6].length > 0
+      up = cmds[6]
+    end
+    wb = false
+    if cmds.length > 7 && cmds[7] == "1"
+      wb = true
+    end
+    store = Store.new(ngb, prp)
+    res = store.mailbox_add(email, cpass, up, wb)
+    puts(res)
+    tx = Text.new()
+    if tx.starts_with(res, "error:")
+      exit(1)
+    end
+  elsif sub == "list"
+    store = Store.new(cmds[2], cmds[3])
+    list = store.mailbox_list()
+    i = 0
+    while i < list.length
+      puts(list[i])
+      i = i + 1
+    end
+  elsif sub == "remove"
+    store = Store.new(cmds[3], cmds[4])
+    if store.mailbox_remove(cmds[2])
+      puts("mailbox removed: " + cmds[2])
+    else
+      puts("mailbox not found: " + cmds[2])
+      exit(1)
+    end
+  elsif sub == "provision"
+    store = Store.new(cmds[3], cmds[4])
+    if store.mailbox_get(cmds[2]) == nil
+      puts("error: unknown mailbox")
+      exit(1)
+    end
+    store.ensure_inbox(cmds[2])
+    store.persist()
+    puts("mailbox provisioned: " + cmds[2])
+  elsif sub == "rekey"
+    oldk = cmds[2]
+    newk = cmds[3]
+    store = Store.new(cmds[4], cmds[5])
+    n = store.rekey(oldk, newk)
+    puts("rekeyed " + to_s(n) + " mailboxes")
+  else
+    puts("usage: ninaps mailbox add|list|remove|provision|rekey")
+    exit(1)
+  end
+elsif cmd == "sync"
+  email = cmds[1]
+  ngb = cmds[2]
+  prp = cmds[3]
+  host = "127.0.0.1"
+  port = 11550
+  if cmds.length > 4
+    host = cmds[4]
+  end
+  if cmds.length > 5
+    port = cmds[5].to_i
+  end
+  store = Store.new(ngb, prp)
+  fetcher = Fetcher.new
+  if fetcher.sync_once(store, email, host, port)
+    exit(0)
+  else
+    exit(1)
+  end
+elsif cmd == "health"
+  ngb = cmds[1]
+  prp = cmds[2]
+  store = Store.new(ngb, prp)
+  h = store.health()
+  puts("ok=" + to_s(h["ok"]) + " mailboxes=" + to_s(h["mailboxes"]) + " graph_nodes=" + to_s(h["graph_nodes"]) + " property_keys=" + to_s(h["property_keys"]))
+  exit(0)
+elsif cmd == "doctor"
+  ngb = cmds[1]
+  prp = cmds[2]
+  store = Store.new(ngb, prp)
+  h = store.health()
+  list = store.mailbox_list()
+  puts("doctor: graph_nodes=" + to_s(h["graph_nodes"]) + " property_keys=" + to_s(h["property_keys"]))
+  i = 0
+  while i < list.length
+    e = list[i]
+    mb = store.mailbox_get(e)
+    pws = "plaintext"
+    if mb != nil && mb["password"] != nil && mb["password"].split("$")[0] == "pbkdf2"
+      pws = "hashed"
+    end
+    puts("mailbox " + e + " password=" + pws + " fetch_enabled=" + to_s(mb["fetch_enabled"]))
+    i = i + 1
+  end
+  exit(0)
+elsif cmd == "backup"
+  ngb = cmds[1]
+  prp = cmds[2]
+  dest = cmds[3]
+  store = Store.new(ngb, prp)
+  store.persist()
+  gdata = read_file(ngb)
+  pdata = read_file(prp)
+  write_file(dest + ".ngb", gdata)
+  write_file(dest + ".prp", pdata)
+  puts("backup written: " + dest)
+  exit(0)
+else
+  puts("usage: ninaps serve|mailbox|sync|doctor|health|backup")
+  exit(1)
+end
