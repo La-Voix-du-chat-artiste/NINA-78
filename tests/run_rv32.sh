@@ -45,7 +45,7 @@ if [ "$fixture_size" -ne 82 ]; then
     echo "FAIL: fixture.bin size $fixture_size != 82"
     failures=$((failures + 1))
 fi
-for ex in rv32_sum rv32_objects nexs31_transport; do
+for ex in rv32_sum rv32_objects nexs31_transport rv32_gfx; do
     if ! "$B" compile --bytecode "examples/$ex.nina" -o "$W/$ex.nbc" \
             >"$W/${ex}_compile.out" 2>"$W/${ex}_compile.err"; then
         echo "FAIL: NINA compile --bytecode examples/$ex.nina"
@@ -78,6 +78,7 @@ python3 tools/bin2blob.py "$W/nexs31_transport.nbc" "$O/transport_blob.c" \
     nexs31_transport_nbc
 python3 tools/bin2blob.py "$W/nexs31_desktop.nbc" "$O/desktop_blob.c" \
     nexs31_desktop_nbc
+python3 tools/bin2blob.py "$W/rv32_gfx.nbc" "$O/gfx_blob.c" rv32_gfx_nbc
 # Embedded asset files for the target VM read_file(path).
 python3 tools/files2blob.py "$O/assets_blob.c" assets/nxv/manifest.txt \
     assets/nxv/*.nxv
@@ -88,7 +89,8 @@ if ! cc -O2 -std=c17 -DRV32_HOST_TEST -I src -I target/rv32 -I "$O" \
         target/rv32/rv32_main.c target/rv32/host_io.c target/rv32/rv32_ref.c \
         target/rv32/rv32_int64.c target/rv32/rv32_nbc.c src/mach.c \
         "$O/fixture_blob.c" "$O/nbc_blob.c" "$O/objs_blob.c" \
-        "$O/transport_blob.c" "$O/desktop_blob.c" "$O/assets_blob.c" \
+        "$O/transport_blob.c" "$O/desktop_blob.c" "$O/gfx_blob.c" \
+        "$O/assets_blob.c" \
         -o "$O/rv32_host_ref" \
         >"$W/host_build.out" 2>"$W/host_build.err"; then
     echo "FAIL: host reference build"
@@ -115,7 +117,8 @@ if ! ZIG_LOCAL_CACHE_DIR="$O/zig-local-cache" \
         target/rv32/rv32_int64.c target/rv32/rv32_nbc.c \
         target/rv32/rv32_main.c src/mach.c \
         "$O/fixture_blob.c" "$O/nbc_blob.c" "$O/objs_blob.c" \
-        "$O/transport_blob.c" "$O/desktop_blob.c" "$O/assets_blob.c" \
+        "$O/transport_blob.c" "$O/desktop_blob.c" "$O/gfx_blob.c" \
+        "$O/assets_blob.c" \
         -o "$O/nexs31_rv32.elf" >"$W/rv32_build.out" 2>"$W/rv32_build.err"; then
     echo "FAIL: RV32 target build"
     cat "$W/rv32_build.err"
@@ -147,7 +150,8 @@ if ! ZIG_LOCAL_CACHE_DIR="$O/zig-local-cache" \
         target/rv32/rv32_int64.c target/rv32/rv32_nbc.c \
         target/rv32/rv32_main.c src/mach.c \
         "$O/fixture_blob.c" "$O/nbc_blob.c" "$O/objs_blob.c" \
-        "$O/transport_blob.c" "$O/desktop_blob.c" "$O/assets_blob.c" \
+        "$O/transport_blob.c" "$O/desktop_blob.c" "$O/gfx_blob.c" \
+        "$O/assets_blob.c" \
         -o "$O/nexs31_rv32_f.elf" >"$W/rv32_f_build.out" 2>"$W/rv32_f_build.err"; then
     echo "FAIL: RV32 hard-float (ilp32f) build"
     cat "$W/rv32_f_build.err"
@@ -178,11 +182,12 @@ fi
 
 # 7. The .nbc output printed by the RV32 VM must equal host `NINA-78 run`
 #    for all target-profile programs (including the full NeXS31 transport probe).
-for section in sum objects transport; do
+for section in sum objects transport gfx; do
     case "$section" in
         sum) ex=rv32_sum ;;
         objects) ex=rv32_objects ;;
         transport) ex=nexs31_transport ;;
+        gfx) ex=rv32_gfx ;;
     esac
     awk -v tag="$section" \
         '$0 == ("nbc " tag " begin"){f=1;next} $0 ~ ("^nbc " tag " status="){f=0} f' \

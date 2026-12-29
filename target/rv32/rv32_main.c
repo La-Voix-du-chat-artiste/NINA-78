@@ -410,6 +410,25 @@ static void run_nbc_section(const char *name, const uint8_t *blob,
     }
 }
 
+static void print_gfx_frames(const char *prefix)
+{
+    uint32_t fi;
+
+    rv32_puts(prefix);
+    rv32_puts(" frames=");
+    rv32_put_u32(rv32_gfx_frame_count);
+    rv32_putc('\n');
+    for (fi = 0; fi < rv32_gfx_frame_count &&
+                   fi < RV32_GFX_MAX_FRAMES; fi++) {
+        rv32_puts(prefix);
+        rv32_puts(" frame=");
+        rv32_put_u32(fi);
+        rv32_puts(" hash=");
+        rv32_put_hex32(rv32_gfx_frame_hashes[fi]);
+        rv32_putc('\n');
+    }
+}
+
 int rv32_main(void)
 {
     rv32_puts("== nexs31 rv32 target ==\n");
@@ -469,27 +488,15 @@ int rv32_main(void)
     run_nbc_section("objects", rv32_objects_nbc, rv32_objects_nbc_len);
     run_nbc_section("transport", nexs31_transport_nbc,
                     nexs31_transport_nbc_len);
+    run_nbc_section("gfx", rv32_gfx_nbc, rv32_gfx_nbc_len);
+    print_gfx_frames("gfx");
     {
         static const char *const desktop_args[2] = { "--bounded", "14" };
 
         rv32_nbc_set_args(desktop_args, 2u);
         run_nbc_section("desktop", nexs31_desktop_nbc,
                         nexs31_desktop_nbc_len);
-        rv32_puts("desktop frames=");
-        rv32_put_u32(rv32_gfx_frame_count);
-        rv32_putc('\n');
-        {
-            uint32_t fi;
-
-            for (fi = 0; fi < rv32_gfx_frame_count &&
-                           fi < RV32_GFX_MAX_FRAMES; fi++) {
-                rv32_puts("desktop frame=");
-                rv32_put_u32(fi);
-                rv32_puts(" hash=");
-                rv32_put_hex32(rv32_gfx_frame_hashes[fi]);
-                rv32_putc('\n');
-            }
-        }
+        print_gfx_frames("desktop");
     }
 
     rv32_puts("failures=");

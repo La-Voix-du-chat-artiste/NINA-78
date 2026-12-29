@@ -1,0 +1,48 @@
+# RV32 target-profile GFX present sample (v0.8): 4x4 RGBA8888 frame with
+# transparent, partial-alpha and opaque pixels presented over a translucent
+# background. The RV32 present path clears the output with rv32_fill_rect and
+# uploads the frame with rv32_blit_rgba (rv32_ref_* on the host reference);
+# the frame hash covers the resulting output surface.
+frame = Bytes.new(64)
+i = 0
+while i < 64
+  frame[i] = 0
+  i += 1
+end
+# (0,0): opaque
+frame[0] = 200
+frame[1] = 40
+frame[2] = 10
+frame[3] = 255
+# (1,0): half-alpha green
+frame[4] = 20
+frame[5] = 180
+frame[6] = 60
+frame[7] = 128
+# (2,0): transparent (background shows through)
+# (3,0): opaque blue
+frame[12] = 5
+frame[13] = 10
+frame[14] = 240
+frame[15] = 255
+# (1,1): quarter-alpha white
+frame[20] = 240
+frame[21] = 240
+frame[22] = 240
+frame[23] = 64
+# (3,2): opaque gray
+frame[44] = 120
+frame[45] = 130
+frame[46] = 140
+frame[47] = 255
+
+opened = gfx_open(4, 4, 2, 2, "gfx")
+session = opened[0]
+info = opened[1]
+puts(info[0])
+puts(info[1])
+puts(info[2])
+puts(info[3])
+puts(info[4])
+puts(gfx_present(session, frame, 16, 0, 0, 4, 4, 8, 16, 24, 200))
+puts(gfx_close(session))

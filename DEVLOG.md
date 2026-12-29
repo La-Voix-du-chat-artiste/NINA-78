@@ -1571,3 +1571,34 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   headless (pas de fenêtre/entrée native, horloge virtuelle), `gfx_present`
   hache le `Bytes` NINA sans passer par les noyaux assembleur, QEMU `virt`
   seulement, pas de matériel S31/`esp-emu`/HAL LCD/PPA/2D-DMA.
+
+## NeXS31 — présent RGBA8888 cible via les noyaux assembleur (v0.8, 2026-12-29)
+
+- VM `.nbc` RV32 (`target/rv32/rv32_nbc.c`) : `gfx_open` limite les sessions
+  à 640×480 pixels et initialise une `Rv32Surface` de sortie sur le buffer
+  statique `nbc_gfx_out` (aligné 4 octets, ~1.17 Mio de BSS) ; `gfx_present`
+  n'accepte plus que les présentations pleine frame (géométrie de sortie =
+  géométrie de session, pas de redimensionnement natif sur cible). Pour une
+  session RGBA8888 (pitch serré `width*4`) il efface le fond avec
+  `rv32_fill_rect`, charge la frame avec `rv32_blit_rgba` (source-over), puis
+  hache les octets RGB de la surface de sortie ; les sessions RGB565 restent
+  expansées/hachées directement (pas encore de noyau RGB565→source).
+- `examples/rv32_gfx.nina` : cas de composition 4×4 (pixels transparents
+  ignorés, alpha partiel mélangé en conservant l'alpha destination, copie
+  opaque, fond translucide `(8,16,24,200)`) ; sortie 7 lignes identique à
+  l'hôte `NINA-78 run`, 1213 pas VM, hachage `22c8a912` (vérifié aussi par un
+  composite Python indépendant). Le build hôte de référence aliasant les
+  noyaux vers `rv32_ref_*`, le diff de transcript hôte↔cible prouve parité
+  des noyaux `fill`/`blit_rgba` sur ce cas et sur les 8 frames du desktop.
+- `target/rv32/rv32_main.c` : section `nbc gfx` + helper `print_gfx_frames`
+  partagé avec `desktop` (`gfx frames=1`, `gfx frame=0 hash=22c8a912`).
+- `tests/run_rv32.sh` : compile/exécute/embarque `rv32_gfx` (comparaison de
+  sortie avec `NINA-78 run`), transcript hôte/cible 119 lignes identique sur
+  `rv32ima/ilp32` et `rv32imafc/ilp32f` ; les 8 hachages desktop restent
+  inchangés. ELF test ≈ 462 Kio texte / ≈ 2.66 Mio BSS (tas VM 1 Mio +
+  buffer de sortie GFX 1.17 Mio + pile 256 Kio + buffers).
+- Non-claims maintenus : présentation pleine frame uniquement, RGBA8888 via
+  noyaux (RGB565 haché directement), boucles de dessin NINA
+  (`fill_rect`/`draw_bitmap`/rastérisation d'assets) toujours en bytecode
+  (56.2M pas pour le desktop), pas de fenêtre/entrée native, QEMU `virt`
+  seulement, pas de matériel S31/`esp-emu`/HAL LCD/PPA/2D-DMA.

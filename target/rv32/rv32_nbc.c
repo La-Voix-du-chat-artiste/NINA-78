@@ -1,4 +1,4 @@
-/* rv32_nbc.c — NINA-78 bytecode (.nbc) target-profile VM for RV32 (v0.7).
+/* rv32_nbc.c — NINA-78 bytecode (.nbc) target-profile VM for RV32 (v0.8).
  *
  * Loads the same NBC1 container written by the host `NINA-78 compile
  * --bytecode`, validates all tables against the blob length and executes an
@@ -21,13 +21,17 @@
  *              length/size/split(sep)/to_i/to_s, array length/size/push/pop,
  *              bytes length/size, int to_s, `args()` (from
  *              rv32_nbc_set_args) and the seven headless GFX builtins:
- *              `gfx_open` (one in-memory RGBA8888/RGB565 session),
- *              `gfx_present` (validates the surface like fn_gfx_present and
- *              records the FNV-1a hash of the presented logical RGB frame
- *              in rv32_gfx_frame_hashes), `gfx_poll` (always nil: no native
- *              input on the target profile), `gfx_now_ns`/`gfx_sleep_ns`
- *              (virtual monotonic clock advanced by sleeps), `gfx_close`,
- *              `gfx_error` (nil); `exit(code)` returns code -27.
+ *              `gfx_open` (one in-memory RGBA8888/RGB565 session, at most
+ *              640x480 pixels), `gfx_present` (validates like
+ *              fn_gfx_present, full-frame presents only; RGBA8888 frames go
+ *              through an Rv32Surface over the static nbc_gfx_out buffer:
+ *              rv32_fill_rect clears the background and rv32_blit_rgba
+ *              uploads the frame, then the output's RGB bytes are hashed
+ *              into rv32_gfx_frame_hashes; RGB565 sessions are expanded and
+ *              hashed directly), `gfx_poll` (always nil: no native input on
+ *              the target profile), `gfx_now_ns`/`gfx_sleep_ns` (virtual
+ *              monotonic clock advanced by sleeps), `gfx_close`, `gfx_error`
+ *              (nil); `exit(code)` returns code -27.
  *   rejected : contracts/old/result opcodes, floats, decimals, hashes,
  *              blocks/SEND_BLOCK, actors, other builtins; heap/stack/
  *              call-depth/locals limits return negative codes.
@@ -177,15 +181,21 @@ typedef struct NbcVm {
     uint32_t depth;
 } NbcVm;
 
-static uint8_t nbc_heap[NBC_HEAP_SIZE];
+static uint8_t nbc_heap[NBC_HEAP_SIZE] __attribute__((aligned(4)));
 static uint32_t nbc_heap_used;
 static NbcObj nbc_objs[NBC_OBJ_MAX];
 static NbcVm nbc_vm_state;
 
-/* Target headless GFX session state (v0.7): one in-memory session, virtual
- * monotonic clock, present frames hashed into rv32_gfx_frame_hashes. */
+/* Target headless GFX session state (v0.8): one in-memory session, virtual
+ * monotonic clock, an output Rv32Surface over nbc_gfx_out (RGBA8888,
+ * presented through rv32_fill_rect + rv32_blit_rgba), and presented frames
+ * hashed into rv32_gfx_frame_hashes. */
 uint32_t rv32_gfx_frame_count;
 uint32_t rv32_gfx_frame_hashes[RV32_GFX_MAX_FRAMES];
+#define NBC_GFX_MAX_PIXELS (640u * 480u)
+static uint8_t nbc_gfx_out[NBC_GFX_MAX_PIXELS * 4u]
+    __attribute__((aligned(4)));
+static Rv32Surface nbc_gfx_out_surface;
 static uint32_t nbc_gfx_open;
 static uint32_t nbc_gfx_w;
 static uint32_t nbc_gfx_h;
@@ -723,13 +733,66 @@ static uint32_t fnv_bytes(uint32_t h, const uint8_t *p, uint32_t n)
     return h;
 }
 
+static uint32_t gfx_hash_rgba(const uint8_t *data, uint32_t pitch,
+                              uint32_t w, uint32_t h)
+{
+    uint32_t hash = 2166136261u;
+    uint32_t y, x;
+
+    for (y = 0; y < h; y++) {
+        const uint8_t *row = data + (size_t)y * (size_t)pitch;
+
+        for (x = 0; x < w; x++) {
+            hash = fnv_bytes(hash, row + x * 4u, 3u);
+        }
+    }
+    return hash;
+}
+
+static uint32_t gfx_hash_rgb565(const uint8_t *data, uint32_t pitch,
+                                uint32_t w, uint32_t h)
+{
+    uint32_t hash = 2166136261u;
+    uint32_t y, x;
+
+    for (y = 0; y < h; y++) {
+        const uint8_t *row = data + (size_t)y * (size_t)pitch;
+
+        for (x = 0; x < w; x++) {
+            uint32_t value = (uint32_t)row[x * 2u] |
+                             ((uint32_t)row[x * 2u + 1u] << 8);
+            uint32_t r5 = (value / 2048u) & 0x1fu;
+            uint32_t g6 = (value / 32u) & 0x3fu;
+            uint32_t b5 = value & 0x1fu;
+            uint8_t rgb[3];
+
+            rgb[0] = (uint8_t)((r5 * 255u) / 31u);
+            rgb[1] = (uint8_t)((g6 * 255u) / 63u);
+            rgb[2] = (uint8_t)((b5 * 255u) / 31u);
+            hash = fnv_bytes(hash, rgb, 3u);
+        }
+    }
+    return hash;
+}
+
+static void gfx_out_surface_init(uint32_t w, uint32_t h)
+{
+    nbc_gfx_out_surface.pixels = nbc_gfx_out;
+    nbc_gfx_out_surface.pitch = (int32_t)(w * 4u);
+    nbc_gfx_out_surface.width = (int32_t)w;
+    nbc_gfx_out_surface.height = (int32_t)h;
+    nbc_gfx_out_surface.clip_x = 0;
+    nbc_gfx_out_surface.clip_y = 0;
+    nbc_gfx_out_surface.clip_w = (int32_t)w;
+    nbc_gfx_out_surface.clip_h = (int32_t)h;
+}
+
 static int gfx_present_target(const NbcVal *args, uint32_t argc, NbcVal *out)
 {
     NbcBytes *b;
     int64_t pitch, px, py, w, h;
-    uint32_t y, x;
-    uint32_t hash;
     uint32_t bpp;
+    uint32_t hash;
     const uint8_t *data;
 
     if (argc != 11u) {
@@ -752,9 +815,9 @@ static int gfx_present_target(const NbcVal *args, uint32_t argc, NbcVal *out)
     py = args[4].i;
     w = args[5].i;
     h = args[6].i;
-    /* Same argument checks as fn_gfx_present: positive non-empty
-     * destination inside the session's frozen geometry, pitch/bytes large
-     * enough for the whole source surface, RGBA background bytes in range. */
+    /* Same argument checks as fn_gfx_present: positive non-empty destination
+     * inside the session's frozen geometry, pitch/bytes large enough for
+     * the whole source surface, RGBA background bytes in range. */
     if (px < 0 || py < 0 || w <= 0 || h <= 0 ||
         px + w > (int64_t)nbc_gfx_w || py + h > (int64_t)nbc_gfx_h ||
         args[7].i < 0 || args[7].i > 255 ||
@@ -770,32 +833,38 @@ static int gfx_present_target(const NbcVal *args, uint32_t argc, NbcVal *out)
         return -26;
     }
     data = b->data;
-    /* FNV-1a over the presented logical frame's RGB bytes (same bytes as
-     * the host SDL PPM dump of frame->pixels: rows py..py+h, columns
-     * px..px+w, RGB565 expanded like GFX_sdl_maybe_dump). */
-    hash = 2166136261u;
-    for (y = 0; y < (uint32_t)h; y++) {
-        const uint8_t *row = data + (size_t)(py + (int64_t)y) * (size_t)pitch;
+    /* Target profile: no native resize path, so the output geometry equals
+     * the session geometry and only full-frame presents are accepted. */
+    if (px != 0 || py != 0 || w != (int64_t)nbc_gfx_w ||
+        h != (int64_t)nbc_gfx_h) {
+        return -26;
+    }
+    if (nbc_gfx_format == 2u) {
+        Rv32Bitmap bmp;
 
-        for (x = 0; x < (uint32_t)w; x++) {
-            uint32_t sx = (uint32_t)px + x;
-
-            if (nbc_gfx_format == 1u) {
-                uint32_t value = (uint32_t)row[sx * 2u] |
-                                 ((uint32_t)row[sx * 2u + 1u] << 8);
-                uint32_t r5 = (value / 2048u) & 0x1fu;
-                uint32_t g6 = (value / 32u) & 0x3fu;
-                uint32_t b5 = value & 0x1fu;
-                uint8_t rgb[3];
-
-                rgb[0] = (uint8_t)((r5 * 255u) / 31u);
-                rgb[1] = (uint8_t)((g6 * 255u) / 63u);
-                rgb[2] = (uint8_t)((b5 * 255u) / 31u);
-                hash = fnv_bytes(hash, rgb, 3u);
-            } else {
-                hash = fnv_bytes(hash, row + sx * 4u, 3u);
-            }
+        /* RGBA8888 frame -> Rv32Surface path: clear the output with the
+         * background via rv32_fill_rect, upload the frame via
+         * rv32_blit_rgba (source-over; tight source pitch is required because
+         * Rv32Bitmap has no stride field), then hash the output RGB bytes. */
+        if (pitch != (int64_t)nbc_gfx_w * 4) {
+            return -26;
         }
+        bmp.pixels = data;
+        bmp.width = (int32_t)nbc_gfx_w;
+        bmp.height = (int32_t)nbc_gfx_h;
+        gfx_out_surface_init(nbc_gfx_w, nbc_gfx_h);
+        rv32_fill_rect(&nbc_gfx_out_surface, 0, 0, (int32_t)nbc_gfx_w,
+                       (int32_t)nbc_gfx_h,
+                       RV32_RGBA((uint32_t)args[7].i, (uint32_t)args[8].i,
+                                 (uint32_t)args[9].i, (uint32_t)args[10].i));
+        rv32_blit_rgba(&nbc_gfx_out_surface, &bmp, 0, 0, 1);
+        hash = gfx_hash_rgba(nbc_gfx_out, nbc_gfx_w * 4u, nbc_gfx_w,
+                             nbc_gfx_h);
+    } else {
+        /* RGB565 session: the NINA Bytes already hold packed RGB565 pixels;
+         * there is no assembly kernel for RGB565-source upload yet, so the
+         * logical frame is expanded and hashed directly (v0.7 behaviour). */
+        hash = gfx_hash_rgb565(data, (uint32_t)pitch, nbc_gfx_w, nbc_gfx_h);
     }
     if (rv32_gfx_frame_count < RV32_GFX_MAX_FRAMES) {
         rv32_gfx_frame_hashes[rv32_gfx_frame_count] = hash;
@@ -1000,7 +1069,8 @@ static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
         }
         if (name_is(vm, sym, "gfx_open", 8) && argc == 5u &&
             args[0].tag == NT_INT && args[1].tag == NT_INT &&
-            args[2].tag == NT_INT && args[3].tag == NT_INT) {
+            args[2].tag == NT_INT && args[3].tag == NT_INT &&
+            (args[4].tag == NT_STR || args[4].tag == NT_NIL)) {
             uint32_t gw = (uint32_t)args[0].i;
             uint32_t gh = (uint32_t)args[1].i;
             uint32_t fmt = (uint32_t)args[2].i;
@@ -1009,7 +1079,8 @@ static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
             NbcArr *res;
 
             if (gw == 0u || gh == 0u || gw > 4096u || gh > 4096u ||
-                (fmt != 1u && fmt != 2u) || (flags & ~7u) != 0u) {
+                (fmt != 1u && fmt != 2u) || (flags & ~7u) != 0u ||
+                (uint64_t)gw * (uint64_t)gh > (uint64_t)NBC_GFX_MAX_PIXELS) {
                 return -26;
             }
             nbc_gfx_open = 1u;
@@ -1018,6 +1089,7 @@ static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
             nbc_gfx_format = fmt;
             nbc_gfx_clock_ns = 0u;
             rv32_gfx_frame_count = 0u;
+            gfx_out_surface_init(gw, gh);
             info = arr_new(8u);
             res = arr_new(2u);
             if (info == 0 || res == 0) {
