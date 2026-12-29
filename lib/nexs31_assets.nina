@@ -1,0 +1,342 @@
+# lib/nexs31_assets.nina — NeXS31 v0 vector asset pipeline (NINA-78).
+#
+# Host-compiled .nxv vector assets (assets/nxv/*.nxv, generated from SVG by
+# tools/svg2nxv.py) are parsed and rasterised once into RGBA88 picture caches
+# (NXBitmap). Server display lists reference assets by integer asset id
+# (opcode 5, NXDList#add_picture); NXCanvas#draw_bitmap blits the cached bitmap
+# directly into the surface Bytes. No XML or SVG parsing happens on device.
+#
+# Class order: NXBitmap, NXAsset (rasteriser), NXAssetCache (manifest + cache).
+
+class NXBitmap
+  def initialize(width, height)
+    require dimensions_positive: width > 0 && height > 0
+    @width = width
+    @height = height
+    @bytes = Bytes.new(width * height * 4)
+  end
+
+  def width
+    @width
+  end
+
+  def height
+    @height
+  end
+
+  def bytes
+    @bytes
+  end
+
+  # Source-over RGBA pixel write at byte offset `pos` (unchecked hot path;
+  # callers validate coordinates). Alpha 255 overwrites; alpha 0 is a no-op.
+  def put(pos, r, g, b, a)
+    if a >= 255
+      @bytes[pos] = r
+      @bytes[pos + 1] = g
+      @bytes[pos + 2] = b
+      @bytes[pos + 3] = 255
+      return true
+    end
+    if a <= 0
+      return true
+    end
+    da = @bytes[pos + 3]
+    if da == 0
+      @bytes[pos] = r
+      @bytes[pos + 1] = g
+      @bytes[pos + 2] = b
+      @bytes[pos + 3] = a
+      return true
+    end
+    inv = 255 - a
+    out_a = (a * 255 + da * inv) / 255
+    if out_a <= 0
+      return true
+    end
+    @bytes[pos] = (r * a * 255 + @bytes[pos] * da * inv) / (out_a * 255)
+    @bytes[pos + 1] = (g * a * 255 + @bytes[pos + 1] * da * inv) / (out_a * 255)
+    @bytes[pos + 2] = (b * a * 255 + @bytes[pos + 2] * da * inv) / (out_a * 255)
+    @bytes[pos + 3] = out_a
+    true
+  end
+end
+
+# Parsed .nxv vector shapes + integer scanline rasteriser.
+# Shape forms: [1, x, y, w, h, r, g, b, a] rect;
+#              [2, xs, ys, r, g, b, a] polygon (even-odd fill, half-open scanlines).
+class NXAsset
+  def initialize(width, height)
+    require dimensions_positive: width > 0 && height > 0
+    @width = width
+    @height = height
+    @shapes = []
+  end
+
+  def width
+    @width
+  end
+
+  def height
+    @height
+  end
+
+  def shape_count
+    @shapes.length
+  end
+
+  def add_rect(x, y, w, h, r, g, b, a)
+    @shapes.push([1, x, y, w, h, r, g, b, a])
+    true
+  end
+
+  def add_poly(xs, ys, r, g, b, a)
+    if xs.length < 3 || xs.length != ys.length
+      return false
+    end
+    @shapes.push([2, xs, ys, r, g, b, a])
+    true
+  end
+
+  def rasterize
+    bitmap = NXBitmap.new(@width, @height)
+    i = 0
+    while i < @shapes.length
+      shape = @shapes[i]
+      if shape[0] == 1
+        raster_rect(bitmap, shape)
+      else
+        raster_poly(bitmap, shape)
+      end
+      i += 1
+    end
+    return bitmap
+  end
+
+  def raster_rect(bitmap, shape)
+    x0 = shape[1]
+    y0 = shape[2]
+    rw = shape[3]
+    rh = shape[4]
+    r = shape[5]
+    g = shape[6]
+    b = shape[7]
+    a = shape[8]
+    y = 0
+    while y < rh
+      py = y0 + y
+      if py >= 0 && py < @height
+        x = 0
+        while x < rw
+          px = x0 + x
+          if px >= 0 && px < @width
+            bitmap.put((py * @width + px) * 4, r, g, b, a)
+          end
+          x += 1
+        end
+      end
+      y += 1
+    end
+    true
+  end
+
+  # ceil(v / 1024) for possibly negative integer v.
+  def ceil_div1024(v)
+    if v >= 0
+      return (v + 1023) / 1024
+    end
+    return v / 1024
+  end
+
+  # Even-odd scanline fill using pixel-centre sampling (y + 0.5). Edge
+  # intersections are computed in 1/1024-pixel fixed point, so no floats are
+  # used and the result is deterministic across hosts.
+  def raster_poly(bitmap, shape)
+    xs = shape[1]
+    ys = shape[2]
+    r = shape[3]
+    g = shape[4]
+    b = shape[5]
+    a = shape[6]
+    n = xs.length
+    y = 0
+    while y < @height
+      yc2 = 2 * y + 1
+      inter = []
+      i = 0
+      while i < n
+        j = i + 1
+        if j >= n
+          j = 0
+        end
+        x1 = xs[i]
+        y1 = ys[i]
+        x2 = xs[j]
+        y2 = ys[j]
+        y1c = 2 * y1
+        y2c = 2 * y2
+        cross = 0
+        if y1c <= yc2 && yc2 < y2c
+          cross = 1
+        elsif y2c <= yc2 && yc2 < y1c
+          cross = 1
+        end
+        if cross == 1
+          num = (x2 - x1) * (yc2 - y1c)
+          den = y2c - y1c
+          xfp = x1 * 1024 + (num * 1024) / den
+          inter.push(xfp)
+        end
+        i += 1
+      end
+      # Insertion sort of the (small) intersection list.
+      i = 1
+      while i < inter.length
+        key = inter[i]
+        j = i - 1
+        while j >= 0 && inter[j] > key
+          inter[j + 1] = inter[j]
+          j -= 1
+        end
+        inter[j + 1] = key
+        i += 1
+      end
+      k = 0
+      while k + 1 < inter.length
+        left = inter[k]
+        right = inter[k + 1]
+        start_x = ceil_div1024(left - 512)
+        end_x = ceil_div1024(right - 512)
+        if start_x < 0
+          start_x = 0
+        end
+        if end_x > @width
+          end_x = @width
+        end
+        px = start_x
+        while px < end_x
+          bitmap.put((y * @width + px) * 4, r, g, b, a)
+          px += 1
+        end
+        k += 2
+      end
+      y += 1
+    end
+    true
+  end
+end
+
+# Manifest (id name per line) + lazily rasterised picture cache. Asset ids
+# come from assets/nxv/manifest.txt written by tools/svg2nxv.py.
+class NXAssetCache
+  def initialize(base)
+    @base = base
+    @ids = []
+    @names = []
+    @bitmaps = []
+    load_manifest()
+  end
+
+  def load_manifest
+    text = read_file(@base + "/manifest.txt")
+    lines = text.split("\n")
+    i = 0
+    while i < lines.length
+      line = lines[i]
+      if line.length > 0
+        parts = line.split(" ")
+        if parts.length >= 2
+          @ids.push(parts[0].to_i)
+          @names.push(parts[1])
+          @bitmaps.push(nil)
+        end
+      end
+      i += 1
+    end
+    true
+  end
+
+  def count
+    @names.length
+  end
+
+  def index_of(name)
+    i = 0
+    while i < @names.length
+      if @names[i] == name
+        return i
+      end
+      i += 1
+    end
+    return -1
+  end
+
+  def id_of(name)
+    i = index_of(name)
+    if i < 0
+      return -1
+    end
+    return @ids[i]
+  end
+
+  def bitmap_by_id(id)
+    i = 0
+    while i < @ids.length
+      if @ids[i] == id
+        if @bitmaps[i] == nil
+          @bitmaps[i] = load_asset(@names[i])
+        end
+        return @bitmaps[i]
+      end
+      i += 1
+    end
+    return nil
+  end
+
+  def bitmap_by_name(name)
+    i = index_of(name)
+    if i < 0
+      return nil
+    end
+    if @bitmaps[i] == nil
+      @bitmaps[i] = load_asset(@names[i])
+    end
+    return @bitmaps[i]
+  end
+
+  def load_asset(name)
+    text = read_file(@base + "/" + name + ".nxv")
+    lines = text.split("\n")
+    asset = nil
+    i = 0
+    while i < lines.length
+      line = lines[i]
+      if line.length > 0
+        t = line.split(" ")
+        cmd = t[0]
+        if cmd == "canvas"
+          asset = NXAsset.new(t[1].to_i, t[2].to_i)
+        elsif cmd == "rect"
+          asset.add_rect(t[1].to_i, t[2].to_i, t[3].to_i, t[4].to_i, t[5].to_i, t[6].to_i, t[7].to_i, t[8].to_i)
+        elsif cmd == "poly"
+          n = t[1].to_i
+          xs = []
+          ys = []
+          k = 0
+          while k < n
+            xs.push(t[2 + k * 2].to_i)
+            ys.push(t[3 + k * 2].to_i)
+            k += 1
+          end
+          col = 2 + n * 2
+          asset.add_poly(xs, ys, t[col].to_i, t[col + 1].to_i, t[col + 2].to_i, t[col + 3].to_i)
+        end
+      end
+      i += 1
+    end
+    if asset == nil
+      return nil
+    end
+    return asset.rasterize()
+  end
+end

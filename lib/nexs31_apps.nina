@@ -1,0 +1,61 @@
+# lib/nexs31_apps.nina — NeXS31 sample client apps (display lists only).
+#
+# Client-side content builders for the desktop demo: they produce NXDList
+# display lists that NXClient serialises into create_window Mach messages.
+# The server never builds these bodies; it decodes them from the wire.
+
+class NXApps
+  def initialize(assets)
+    require assets_present: assets != nil
+    @assets = assets
+  end
+
+  def workspace
+    list = NXDList.new
+    list.add_fill(0, 0, 160, 16, 62, 78, 92, 255)
+    list.add_text(6, 5, "NeXS31 / Workspace", 1, 255, 255, 255, 255)
+    labels = ["Home", "NextApps", "NeXS31", "ReadMe.rtf", "Pong.app", "Trash"]
+    row = 0
+    while row < labels.length
+      y = 22 + row * 13
+      if row == 2
+        list.add_fill(4, y - 2, 152, 11, 40, 52, 64, 255)
+        list.add_text(14, y, labels[row], 1, 245, 245, 245, 255)
+      else
+        list.add_fill(8, y, 5, 5, 120, 140, 160, 255)
+        list.add_text(18, y, labels[row], 1, 20, 20, 20, 255)
+      end
+      row += 1
+    end
+    list
+  end
+
+  def about
+    list = NXDList.new
+    list.add_fill(0, 0, 164, 40, 62, 78, 92, 255)
+    list.add_picture(@assets.id_of("logo"), 8, 4, 1)
+    list.add_text(48, 5, "NeXS31", 2, 255, 255, 255, 255)
+    list.add_text(48, 25, "v0.1 - NINA-78 + SDL", 1, 220, 228, 234, 255)
+    list.add_text(10, 50, "Mach + DPS, re-imagined:", 1, 20, 20, 20, 255)
+    list.add_text(10, 62, "typed display lists + SDL", 1, 20, 20, 20, 255)
+    list.add_text(10, 74, "RV32 target later", 1, 20, 20, 20, 255)
+    list.add_bevel(126, 76, 32, 14, 1)
+    list.add_text(134, 80, "OK", 1, 20, 20, 20, 255)
+    list
+  end
+
+  def pong
+    list = NXDList.new
+    list.add_fill(4, 4, 106, 40, 16, 16, 22, 255)
+    list.add_fill(56, 7, 1, 4, 220, 220, 220, 255)
+    list.add_fill(56, 15, 1, 4, 220, 220, 220, 255)
+    list.add_fill(56, 23, 1, 4, 220, 220, 220, 255)
+    list.add_fill(56, 31, 1, 4, 220, 220, 220, 255)
+    list.add_fill(56, 39, 1, 4, 220, 220, 220, 255)
+    list.add_fill(10, 14, 4, 18, 240, 240, 240, 255)
+    list.add_fill(100, 18, 4, 18, 240, 240, 240, 255)
+    list.add_fill(52, 24, 4, 4, 255, 220, 80, 255)
+    list.add_text(4, 50, "Pong.app demo", 1, 20, 20, 20, 255)
+    list
+  end
+end

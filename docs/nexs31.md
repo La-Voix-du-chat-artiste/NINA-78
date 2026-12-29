@@ -1,0 +1,271 @@
+# NeXS31 v0 — typed display lists + window server + Mach transport in NINA-78
+
+Status: v0.6 — host gates pass on the macOS host (SDL3 backend, dummy and
+cocoa drivers; headless transport probe) and an RV32 bare-metal target profile
+passes under QEMU `riscv32` (see `docs/rv32_target.md`). This is the NeXS31
+increment inside NINA-78: the DPS replacement from `../discovery.md` §11 and
+`../coding_plan.md` (M2/M3) in the language itself. Desktop icons and the
+About logo come from **SVG → .nxv → rasterised picture cache** assets (v0.2),
+the window server is driven by a **libdraw-style client over a Mach-shaped
+port/message adapter** (v0.3, see "Transport split" below), and the hot
+display paths, Mach adapter and a NINA bytecode subset now run on RV32
+(v0.4). Handoff notes for future agents are in `docs/nexs31_agent_notes.md`;
+the combined discovery + coding-plan archive is
+`plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md`.
+
+## Run it
+
+```sh
+# build the SDL3 host backend first (see sdl_contracts.md)
+make NINA78_GFX_SDL=1 BUILD=build-sdl SP_BUILD=build-sdl -j2 \
+  build-sdl/NINA-78 build-sdl/native_gfx_sdl build-sdl/mach_test
+
+# interactive SDL window
+./build-sdl/NINA-78 examples/nexs31_desktop.nina
+
+# deterministic scripted run (and gates)
+./build-sdl/NINA-78 examples/nexs31_desktop.nina --bounded 14
+sh tests/run_nexs31.sh
+
+# headless transport probe + host Mach adapter unit test
+./build-sdl/NINA-78 examples/nexs31_transport.nina
+sh tests/run_nexs31_transport.sh
+
+# RV32 target profile gate (zig + qemu-system-riscv32; bare-metal QEMU virt)
+sh tests/run_rv32.sh
+```
+
+Interactive controls: click a desktop icon once to select it and again to
+open/raise its window (`Workspace`, `About`, `Pong`); drag a window by its
+title bar; click the close box; type text to see it echoed at the bottom-left;
+press `q` to quit. `--bounded 14` injects the same gestures as scripted
+pointer/text/key events and prints 11 summary lines.
+
+## What is in the box
+
+NINA-78 libraries (`lib/nexs31.nina`, `lib/nexs31_assets.nina`,
+`lib/nexs31_wire.nina`, `lib/nexs31_apps.nina`, `lib/nexs31_client.nina`; no
+change to `lib/gfx.nina`), plus a host adapter in C (`src/mach.c`/`src/mach.h`,
+8 builtins):
+
+| Class / module | Role |
+|---|---|
+| `NXCanvas` | Clipped immediate drawing on a `GFXSurface`: `fill`, `frame`, `bevel`, `text`, `icon` (procedural 32×32 vector-style icons), `draw_bitmap` and a clip stack (`push_clip`/`pop_clip`). Text writes straight into the surface `Bytes`. |
+| `NXDList` | **Typed display list** — a window body is a sequence of commands: `[1, x,y,w,h, r,g,b,a]` fill, `[2, x,y,w,h, raised]` bevel, `[3, x,y, string, scale, r,g,b,a]` text, `[4, kind, x,y, selected]` procedural icon fallback, `[5, asset_id, x,y, scale]` cached picture. No PostScript, no client code execution. |
+| `NXWindow` | Geometry, title, visibility, body `NXDList`; hit tests for window/title bar/close box. |
+| `NXDesktop` | **Window server / desktop model**: owned windows in z-order, focus, drag state, desktop icons, typed-text echo, dirty flag and **damage rectangle**, event handlers (`handle_pointer`, `handle_key`, `handle_text`), `paint(surface)`, and the server side of the transport (`attach_port`, `drain_messages`, typed window/input message handlers, `received_count`, `sent_count`, `protocol_errors`). |
+| `NXMsg`, `NXWireWriter`, `NXWireReader` | Typed wire codec (`lib/nexs31_wire.nina`): 8-byte header (magic `NX`, u16 message id, u32 seq), little-endian i32 fields, length-prefixed strings; 1024-octet message budget. |
+| `NXClient` | **libdraw-style client** (`lib/nexs31_client.nina`): bootstrap lookup, reply port, `create_window` with serialised display list, `move_window`/`set_visible`/`raise_window`/`close_window`/`focus_window`, `post_pointer`/`post_key`/`post_text`, `drain_replies`, `close`. |
+| `NXApps` | Sample client content (`lib/nexs31_apps.nina`): `workspace`, `about`, `pong` body builders producing `NXDList`s that the client sends over the wire. |
+| `src/mach.c` | Host Mach-shaped port/message adapter: 16 ports, 16 bootstrap services, 64-message static pool, 32-message per-port FIFO, 1024-octet inline payloads. No malloc, no threads (see `docs/grammar.md` §14). |
+
+`examples/nexs31_desktop.nina` requires `lib/gfx.nina`,
+`lib/nexs31_assets.nina`, `lib/nexs31_wire.nina`, `lib/nexs31.nina`,
+`lib/nexs31_apps.nina` and `lib/nexs31_client.nina` in that order (library
+files contain classes only; the main script requires them flatly). It allocates
+and registers the server port (`"nexs31.desktop"`), connects an `NXClient`,
+has the client create the three demo windows with their display lists, then
+opens a 320×240 `GFX` session through `open_native` (SDL3 window on the host,
+headless only if `open` is used). SDL pointer/text/key events are posted by the
+client as typed Mach messages; each tick the server drains its port and the
+client drains its reply port (replies and typed events); repaint happens only
+when dirty and presents through `GFX#fit`/`present`.
+
+## Transport split (v0.3)
+
+```
+        libdraw-style client                       window server
+  ┌───────────────────────────┐             ┌───────────────────────────┐
+  │ NXClient + NXApps/NXDList │             │ NXDesktop (NXCanvas,      │
+  │  create_window / move /   │             │  windows, icons, focus,   │
+  │  focus / post_pointer/... │             │  damage, paint)           │
+  └─────────────┬─────────────┘             └─────────────┬─────────────┘
+                │ mach_msg_send(@port, Bytes)             │
+                └───────────────► mach_port ◄─────────────┘
+                  typed wire      (src/mach.c)   mach_msg_receive(@port)
+                  messages                      decode → NXDList/handlers
+                ◄─────────────── reply port ◄──────────────┘
+                  hello_ack, window_created, ack, error,
+                  event_text, event_quit
+```
+
+- **Mach-shaped adapter builtins** (`src/mach.h`, 8 functions):
+  `mach_port_allocate()` → receive-right port name or `-1`;
+  `mach_port_destroy(port)` (fails while send rights are held; drops queued
+  messages and service names); `mach_port_bootstrap_register(name, port)`;
+  `mach_port_bootstrap_lookup(name)` → send-right name or `-1`;
+  `mach_port_deallocate(port)`; `mach_msg_send(port, bytes)` → bool (payload
+  ≤ 1024 octets; oversize raises `SP_ERR_LIMIT`); `mach_msg_receive(port)` →
+  `Bytes` or `nil` (FIFO); `mach_msg_pending(port)` → count. Operations on
+  unknown/dead ports return `false`/`nil`/`-1`; wrong argument types raise
+  normal NINA type errors. This is an in-process subset with a single linear
+  port-name space, not a kernel ABI.
+- **Wire protocol** (`lib/nexs31_wire.nina`, documented in its header):
+  header `NX` magic + u16 msg id + u32 seq, fields = i32 LE / u32-len string.
+  Client→server: `hello`, `create_window` (id, title, geometry, visible,
+  focused, op count + typed display-list ops 1–5), `move_window`,
+  `set_visible`, `raise_window`, `close_window`, `focus_window`, `pointer`,
+  `key`, `text`. Server→client: `hello_ack` (version, width, height),
+  `window_created`, `ack` (window id, status 1/0), `error` (code 400/404/409/
+  422), `event_text`, `event_quit`.
+- **Server behaviour:** `NXDesktop#initialize` starts with no windows and
+  `focused_id = -1`; windows exist only once a client creates them. Content
+  lives client-side in `NXApps`/`NXDList`; the server decodes the wire ops and
+  executes them through the same `NXCanvas` path. Duplicate window ids,
+  unknown message ids, malformed headers and malformed bodies bump
+  `protocol_errors` (and produce `error` replies when a request seq is
+  known).
+- **Events:** typed `event_text` and `event_quit` are sent to the client's
+  reply port (`NXClient#typed`, `#quit_requested`, `#events`); request/reply
+  messages carry seq numbers and are collected in `#created`, `#acks`,
+  `#errors`.
+- **Teardown:** `NXClient#close` deallocates the send right and destroys the
+  reply port; `mach_port_destroy(server_port)` then succeeds. The desktop demo
+  prints the same 11 summary lines and produces the **same golden frames**
+  (`frame-0000.ppm` `3165068560`, `frame-0007.ppm` `27881232`) as v0.2:
+  moving window creation and input through the transport is byte-identical
+  on screen.
+- **Headless probe:** `examples/nexs31_transport.nina` (43 deterministic
+  lines, checked by `tests/run_nexs31_transport.sh`) exercises bootstrap
+  hello/ack, a 5-op display-list window, move/hide/show/focus/raise/close,
+  unknown window ack(0), duplicate-window error 409, typed text/quit events,
+  short malformed payload, unknown message id 404, message pending counts,
+  destroy-with-send-right refusal, teardown, missing-service client, and
+  tx/rx counters (server 15 rx / 13 tx, client 13 tx / 13 rx). The C unit
+  test `tests/unit/mach_test.c` covers the adapter directly (FIFO, queue/pool
+  limits, oversize rejection, service/unregister, send-ref accounting).
+
+## Vector asset pipeline (v0.2)
+
+```
+assets/svg/*.svg  ──(tools/svg2nxv.py, host Python 3)──►  assets/nxv/*.nxv + manifest.txt
+        │                                                        │
+        │  rect, circle, ellipse, polygon, path (M/L/H/V/C/S/Q/T/Z),
+        │  groups, translate/scale/matrix/rotate, fill/opacity
+        ▼                                                        ▼
+  authoring format only                          NINA runtime (lib/nexs31_assets.nina)
+                                                 parse .nxv → NXAsset.rasterize() → NXBitmap cache
+                                                 NXDList opcode 5 → NXCanvas#draw_bitmap → surface Bytes
+```
+
+- **Assets:** `app`, `document`, `folder`, `logo`, `trash` in `assets/svg/`;
+  compiled `.nxv` files and `manifest.txt` (`id name` per line) live in
+  `assets/nxv/` and are committed. Regenerate with
+  `python3 tools/svg2nxv.py --batch assets/svg assets/nxv` (the gate re-runs
+  this into `tmp/` and diffs it against `assets/nxv/` when `python3` exists).
+- **`.nxv` format:** plain text, integers only — `canvas W H`,
+  `rect x y w h r g b a`, `poly N x1 y1 … xN yN r g b a`. No XML, no SVG, no
+  gradients/strokes on device.
+- **On-device rasteriser:** `NXAsset.rasterize` fills rects and polygons
+  (even-odd, half-open scanlines, pixel-centre sampling, intersections in
+  1/1024-pixel integer fixed point — deterministic, no floats) into an RGBA88
+  `NXBitmap` (`Bytes`, width·height·4). Results are cached per asset in
+  `NXAssetCache` and reused by every window and desktop icon.
+- **Blitting:** `NXCanvas#draw_bitmap` copies 1:1 (integer scale supported)
+  straight into the surface `Bytes`; opaque pixels are a fast path, partial
+  alpha is source-over blended on RGBA8888 (RGB565 takes the opaque path).
+- **Fallback:** if an asset name is missing from the manifest, desktop icons
+  fall back to the procedural `NXCanvas#icon` shapes. Missing files/read errors
+  are loud NINA I/O errors.
+- **Startup cost:** rasterising the five icons (≈3 KB of `.nxv` text total)
+  adds about 0.1 s to the NINA AST interpreter run on the host; the per-frame
+  cost is the same cached-bitmap blit.
+- **Golden frames:** `tests/run_nexs31.sh` checks the POSIX `cksum` of
+  `frame-0000.ppm` (`3165068560`) and `frame-0007.ppm` (`27881232`) in addition
+  to the 11 summary lines, so a rasteriser or asset regression fails the gate.
+
+The scripted bounded scenario: select the Pong icon → activate it (window opens
+and gets focus) → drag its title bar from `(240,136)` to `(196,96)` (window lands
+at `140,88`) → type `ok` → click the close box → select and activate Workspace
+→ press `q`. Expected summary:
+
+```
+13        ticks
+8         presented frames (initial + 7 damage updates)
+false     input_error
+0         selected_icon (Workspace)
+1         focused_id (Workspace)
+140       Pong window x (after drag)
+88        Pong window y (after drag)
+false     Pong window visible (closed)
+ok        typed text
+true      quit_requested
+true      screen.close
+```
+
+## Design notes
+
+- **Server-side state, client-side data.** Every window body is data in an
+  `NXDList` built by the client (`NXApps`); the client serialises it into a
+  typed Mach message, the server decodes it and paints chrome plus the list
+  through `NXCanvas`. This is the v0 shape of the "typed vector command stream
+  over Mach ports" architecture; the Mach adapter is in-process on the host
+  (a native builtin, no threads/processes yet) and already has the
+  receive/send-right, bootstrap, seq and reply-port surface a cross-process
+  or RV32 backend will implement.
+- **Damage clipping.** Changing a selection marks the two icon rectangles;
+  dragging marks the old and new window rectangles; focus/raise marks the
+  affected windows. `paint` clips the whole scene to the union damage rectangle
+  and resets it on full repaint, so a drag does not clear and redraw the whole
+  screen. On the scripted run, user time dropped from ~1.0 s to ~0.25 s for 8
+  frames (NINA AST interpreter, Apple silicon host).
+- **Bounded sessions.** NINA-78's main arena is monotone (`docs/limitations.md`
+  LIM-019/LIM-020): the example is deterministic in `--bounded` mode and
+  interactive runs are paced at 30 Hz with repaint only on input. A long-lived
+  interactive server will need arena recycling / GC or a target VM profile.
+- **Host test aid.** `NINA_SDL_DUMP_PREFIX=tmp/frame` makes the SDL presenter
+  write each presented logical frame as `frame-NNNN.ppm` (see sdl_contracts.md).
+
+## RV32 target profile (v0.6)
+
+`target/rv32/` holds the RV32/S31 target profile, verified bare-metal under
+QEMU `riscv32` (`virt`) with `zig cc` on both `rv32ima`/`ilp32` and
+`rv32imafc`/`ilp32f`: hand-written RV32IMA assembly kernels for fill / RGBA
+blit (blend + scale + clip) / RGB565 blit / RGBA→RGB565 present pack /
+even-odd polygon scanline fill with source-over composite (19 parity cases
+bit-exact vs `rv32_ref.c`), the host `src/mach.c` adapter compiled unchanged
+for RV32, and a NINA `.nbc` target-profile VM with classes/methods/ivars,
+arrays, strings, `Bytes`, embedded `read_file` assets and Mach builtins.
+It runs `examples/rv32_sum.nina` (276 steps, `63`),
+`examples/rv32_objects.nina` (213 steps, 12 lines) and the **full NeXS31
+transport probe** `examples/nexs31_transport.nina` compiled to 210 KB of
+bytecode with all `lib/nexs31*.nina`/`lib/gfx.nina` classes and embedded
+`.nxv` icons — 53773 VM steps, 43-line output identical to host
+`NINA-78 run`. Full details, ABI, subset, transcript and non-claims are in
+`docs/rv32_target.md`. `tests/run_rv32.sh` / `make test-rv32` gates
+host↔RV32 transcript parity (86 lines).
+
+## Non-claims and next steps
+
+v0.6 host + QEMU RV32 target profile. Not yet implemented: ThorVG or binary
+HVIF icons (the `.nxv` pipeline is our own text vector format with host-side
+SVG compilation; strokes, gradients and runtime SVG parsing are out of
+scope), cross-process/out-of-process Mach transport (`src/mach.c` is an
+in-process port table with static pools, no threads or sockets, single linear
+port-name space, copy-free only inside one arena), multiple clients per server
+(one `@client_port` slot), damage acknowledgement / per-window backing store,
+window resizing and scrolling, a full NINA runtime on RV32 (the target VM
+runs the class-based NeXS31 transport probe with Bytes/embedded assets/Mach,
+but still rejects contracts/blocks, actors, hashes, floats/decimals and GFX
+builtins; `examples/nexs31_desktop.nina` needs the `gfx_*` builtins wired to
+the RV32 kernels), any ESP32-S31 hardware/`esp-emu` image, LCD/PPA/2D-DMA
+HAL, or floating-point kernels (the `rv32imafc`/`ilp32f` build is validated
+for ABI and transcript parity but uses no FP instructions).
+
+Planned continuation, in order:
+
+1. ~~Asset pipeline (SVG → raster/picture cache)~~ — done (v0.2, above);
+   remaining: multi-size picture cache keys, optional ThorVG adapter, HVIF
+   binary import.
+2. ~~Transport split over a Mach-shaped port/message adapter~~ — done
+   (v0.3, above); remaining: cross-process transport (e.g. AF_UNIX
+   SOCK_SEQPACKET + SCM_RIGHTS or the ESP32-S31 Linux `libmach`) behind the
+   same 8 builtins, multiple clients, damage ack.
+3. **Target** — RV32 bare-metal profile done (v0.6: asm fill/blit/pack/
+   polygon kernels, Mach adapter on RV32, `.nbc` VM with objects/arrays/
+   strings/Bytes/embedded assets/Mach running the real NeXS31 transport
+   probe under QEMU virt, soft- and hard-float ABIs); remaining: `gfx_*`
+   target builtins + bounded desktop render on RV32, ESP32-S31 HAL (fbdev /
+   PPA / 2D-DMA / LCD panel) and `esp-emu` CI, full runtime contracts/blocks,
+   on-hardware benchmarks, cross-process Mach transport keeping the wire
+   protocol unchanged.

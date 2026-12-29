@@ -1,0 +1,220 @@
+# NeXS31 desktop v0.3 — NINA-78 typed display lists + window server + Mach
+# port transport on GFX/SDL.
+#
+# The demo is split into a window server (NXDesktop, owns windows/icons/focus/
+# damage/paint) and a libdraw-style client (NXClient) that talks to it over a
+# Mach-shaped port/message adapter: the client creates windows with typed
+# display-list messages and posts input tokens; the server replies and emits
+# typed events on the client's reply port.
+#
+# Interactive SDL window:
+#   ./build-sdl/NINA-78 examples/nexs31_desktop.nina
+#   click a desktop icon (twice: select then activate), drag a title bar,
+#   click a close box, type text (echoed), press q to quit.
+#
+# Deterministic bounded run (scripted pointer/text/key events):
+#   ./build-sdl/NINA-78 examples/nexs31_desktop.nina --bounded 14
+
+require "lib/gfx.nina"
+require "lib/nexs31_assets.nina"
+require "lib/nexs31_wire.nina"
+require "lib/nexs31.nina"
+require "lib/nexs31_apps.nina"
+require "lib/nexs31_client.nina"
+
+arguments = args()
+bounded = false
+frame_limit = 0
+arg_index = 0
+while arg_index < arguments.length
+  if arguments[arg_index] == "--bounded"
+    bounded = true
+    arg_index += 1
+    if arg_index < arguments.length
+      frame_limit = arguments[arg_index].to_i
+    end
+  end
+  arg_index += 1
+end
+if bounded && frame_limit <= 0
+  frame_limit = 1
+end
+
+screen = GFX.new(320, 240)
+desktop = NXDesktop.new(320, 240)
+validator = GFXEventQueue.new(1)
+pacer = GFXPacer.new(33333333)
+ticks = 0
+painted = 0
+input_error = false
+quit = false
+
+# --- Transport setup: bootstrap the server port and connect the client -----
+server_port = mach_port_allocate()
+if server_port < 0 || !desktop.attach_port(server_port)
+  input_error = true
+end
+if !input_error && !mach_port_bootstrap_register("nexs31.desktop", server_port)
+  input_error = true
+end
+client_assets = NXAssetCache.new("assets/nxv")
+apps = NXApps.new(client_assets)
+client = NXClient.new("nexs31.desktop")
+if !input_error
+  if client.create_window(1, "Workspace", 72, 22, 164, 126, true, false, apps.workspace) < 0
+    input_error = true
+  end
+  if !input_error && client.create_window(2, "About NeXS31", 136, 96, 168, 116, true, true, apps.about) < 0
+    input_error = true
+  end
+  if !input_error && client.create_window(3, "Pong", 184, 128, 118, 82, false, false, apps.pong) < 0
+    input_error = true
+  end
+end
+if !input_error
+  if !desktop.drain_messages || !client.drain_replies || !client.connected
+    input_error = true
+  end
+end
+
+if !screen.open_native
+  puts("native open failed")
+  puts(screen.error)
+  exit(1)
+end
+if !pacer.reset(screen.now)
+  puts("pacer reset failed")
+  screen.close
+  exit(1)
+end
+
+while !quit && (!bounded || ticks < frame_limit)
+  # Deterministic script: select/activate desktop icon, drag a window, type
+  # text, close the window from its close box, raise Workspace, quit.
+  if bounded && ticks == 1
+    if !screen.enqueue([6, 26, 134, 0]) || !screen.enqueue([6, 26, 134, 1]) || !screen.enqueue([6, 26, 134, 0])
+      input_error = true
+    end
+  end
+  if bounded && ticks == 3
+    if !screen.enqueue([6, 26, 134, 1]) || !screen.enqueue([6, 26, 134, 0])
+      input_error = true
+    end
+  end
+  if bounded && ticks == 5
+    if !screen.enqueue([6, 240, 136, 1]) || !screen.enqueue([6, 220, 116, 1]) || !screen.enqueue([6, 196, 96, 1]) || !screen.enqueue([6, 196, 96, 0])
+      input_error = true
+    end
+  end
+  if bounded && ticks == 7
+    if !screen.enqueue([5, "ok"])
+      input_error = true
+    end
+  end
+  if bounded && ticks == 8
+    if !screen.enqueue([6, 148, 96, 1]) || !screen.enqueue([6, 148, 96, 0])
+      input_error = true
+    end
+  end
+  if bounded && ticks == 10
+    if !screen.enqueue([6, 26, 30, 0]) || !screen.enqueue([6, 26, 30, 1]) || !screen.enqueue([6, 26, 30, 0])
+      input_error = true
+    end
+  end
+  if bounded && ticks == 11
+    if !screen.enqueue([6, 26, 30, 1]) || !screen.enqueue([6, 26, 30, 0])
+      input_error = true
+    end
+  end
+  if bounded && ticks == 12
+    if !screen.enqueue([4, 113, true])
+      input_error = true
+    end
+  end
+
+  event = screen.poll()
+  while event != nil && !input_error
+    if !validator.valid_event(event)
+      input_error = true
+    else
+      kind = event[0]
+      if kind == 1 || kind == 2
+        quit = true
+      elsif kind == 4
+        # Input tokens are posted to the window server over the Mach port.
+        if client.post_key(event[1], event[2]) < 0
+          input_error = true
+        end
+      elsif kind == 5
+        if client.post_text(event[1]) < 0
+          input_error = true
+        end
+      elsif kind == 6
+        if client.post_pointer(event[1], event[2], event[3]) < 0
+          input_error = true
+        end
+      end
+    end
+    if !input_error && !quit
+      event = screen.poll()
+    else
+      event = nil
+    end
+  end
+
+  # Server drains queued requests (window creation, input), then the client
+  # drains replies/events from its reply port.
+  if !input_error && !quit
+    if !desktop.drain_messages || !client.drain_replies
+      input_error = true
+    end
+    if client.quit_requested || desktop.quit_requested
+      quit = true
+    end
+  end
+
+  if !input_error && !quit
+    if desktop.dirty || painted == 0
+      if !desktop.paint(screen.surface)
+        input_error = true
+      end
+      if !screen.fit(320, 240)
+        input_error = true
+      end
+      if !screen.present(screen.geometry.dst_x, screen.geometry.dst_y, screen.geometry.dst_width, screen.geometry.dst_height)
+        input_error = true
+      end
+      painted += 1
+    end
+  end
+
+  if !input_error && !quit
+    now = screen.now
+    pacer.advance(now)
+    remaining = pacer.remaining(now)
+    if remaining > 0
+      if !screen.sleep(remaining)
+        input_error = true
+      end
+    end
+  end
+  ticks += 1
+end
+
+# Tear down the transport: drop the client send right, destroy the server
+# receive right, then close the SDL session.
+if !client.close || !mach_port_destroy(server_port)
+  input_error = true
+end
+
+puts(ticks)
+puts(painted)
+puts(input_error)
+puts(desktop.selected_icon)
+puts(desktop.focused_id)
+puts(desktop.window_x(3))
+puts(desktop.window_y(3))
+puts(desktop.window_visible(3))
+puts(desktop.typed)
+puts(desktop.quit_requested)
+puts(screen.close)

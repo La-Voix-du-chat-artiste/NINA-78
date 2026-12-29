@@ -1407,3 +1407,129 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   conversion/OCR bloqués. L’identification physique du board reste donc ouverte.
 - Les manifestes Gate 0, Stage 7 et la documentation de référence ont été mis à
   jour. Aucun build, flash ou acceptation matériel n’est claimé.
+
+## NeXS31 — fenêtre SDL3 et Window Server typé (v0.1, 2026-12-29)
+
+- Découverte et plan combinés archivés dans
+  `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md` (copie unique de
+  `../discovery.md` v1.1 et `../coding_plan.md` v1) ; image marketing
+  `assets/NeXS31.png` référencée en tête de `README.md`.
+- Backend hôte SDL3 optionnel `src/gfx_sdl.c` (`NINA78_GFX_SDL=1`, build
+  `build-sdl/`, `docs/sdl_contracts.md`) : toujours les sept opérations
+  `NINA_GFX_*`, aucune nouvelle opération publique ; pilotes `dummy` et
+  `cocoa` validés, `NINA_SDL_DUMP_PREFIX` pour dumper les frames PPM.
+- `lib/nexs31.nina` v0.1 : `NXCanvas` (fill/frame/bevel/texte 5×7/icônes
+  procédurales/clip stack), `NXDList` (display list typée, opcodes 1–4),
+  `NXWindow`, `NXDesktop` (fenêtres, focus, drag, icônes, écho clavier,
+  damage rect unique, `paint`). `examples/nexs31_desktop.nina` (320×240,
+  interactif + `--bounded 14`), `tests/run_nexs31.sh`.
+- Golden borné : 13 ticks, 8 frames, `input_error=false`, icône 0, focus 1,
+  fenêtre Pong à 140,88 fermée, `typed=ok`, `quit=true`, `screen.close=true`.
+- Limites : pas de transport, icônes procédurales, pas de RV32.
+
+## NeXS31 — pipeline d'assets vectoriels (v0.2, 2026-12-29)
+
+- `assets/svg/*.svg` (app, document, folder, logo, trash) compilés par
+  `tools/svg2nxv.py` (Python 3 stdlib : rect/circle/ellipse/polygon/path
+  M/L/H/V/C/S/Q/T/Z, groupes, transformations, couleurs/opacité) vers
+  `assets/nxv/*.nxv` + `manifest.txt`.
+- `lib/nexs31_assets.nina` : `NXBitmap` (RGBA88 `Bytes`), `NXAsset`
+  (rastériseur scanline even-odd, échantillonnage centre pixel, points
+  fixes 1/1024, sans flottants), `NXAssetCache` (manifest + cache paresseux
+  via `read_file`).
+- `NXDList` opcode 5 (`add_picture`), `NXCanvas#draw_bitmap` (copie opaque,
+  blend source-over alpha partiel, RGB565), repli icônes procédurales si
+  asset absent.
+- Gate `run_nexs31.sh` : régénération `svg2nxv.py --batch` + diff contre
+  `assets/nxv`, CRCs golden frames `0000=3165068560`, `0007=27881232`
+  (230415 octets chacune, 8 frames). Coût démarrage rastérisation ≈ 0.1 s
+  sur l'interpréteur AST hôte.
+
+## NeXS31 — transport Mach et découpage client/serveur (v0.3, 2026-12-29)
+
+- Adaptateur Mach hôte `src/mach.h`/`src/mach.c` (aucun malloc, pools
+  statiques : 16 ports, 16 services, 64 messages, 32/port, 1024 octets) et
+  8 builtins : `mach_port_allocate`, `mach_port_destroy`,
+  `mach_port_deallocate`, `mach_port_bootstrap_register`,
+  `mach_port_bootstrap_lookup`, `mach_msg_send`, `mach_msg_receive`,
+  `mach_msg_pending` (noms ajoutés à la whitelist `src/resolve.c`).
+- Codec filaire `lib/nexs31_wire.nina` : en-tête 8 octets (`NX`, u16 msg id,
+  u32 seq), i32 little-endian, chaînes préfixées longueur ; messages
+  hello/hello_ack/create_window/window_created/ack/error/move/set_visible/
+  raise/close/focus/pointer/key/text/event_text/event_quit ; opcodes
+  display-list 1–5.
+- `lib/nexs31_client.nina` (`NXClient`, style libdraw), `lib/nexs31_apps.nina`
+  (`NXApps` constructeurs de corps côté client), `NXDesktop` serveur sans
+  fenêtres initiales : `attach_port`, `drain_messages`, handlers typés,
+  compteurs rx/tx et `protocol_errors`, `window_op_count`.
+- `examples/nexs31_desktop.nina` : création des fenêtres et entrées via
+  messages Mach ; sortie 11 lignes et frames golden identiques à v0.2.
+- `examples/nexs31_transport.nina` + `tests/run_nexs31_transport.sh` : sonde
+  headless 43 lignes (hello/ack, fenêtre 5 opcodes, move/hide/show/focus/
+  raise/close, ack(0), erreur 409, texte/quit, payload court invalide, msg
+  inconnu 404, pending, refus destroy avec droit d'envoi, teardown, service
+  absent, compteurs serveur 15 rx / 13 tx, client 13 tx / 13 rx). Test C
+  `tests/unit/mach_test.c` (FIFO, files/pool, oversize, services, refs).
+- Limites : transport en processus, un seul client, pas d'ack damage.
+
+## NeXS31 — profil cible RV32 bare-metal (v0.4, 2026-12-29)
+
+- `target/rv32/` : démarrage QEMU `virt` (`start.S`, `link.ld` RAM
+  `0x80000000`, UART 16550 `0x10000000`, `sifive_test` `0x100000`,
+  `uart.c`, `string.c`, `compat/string.h`), `rv32.h`, `rv32_ref.c`,
+  `rv32_int64.c` (`__divdi3`/`__moddi3`), `rv32_nbc.c`, `rv32_main.c`,
+  `host_io.c`.
+- Noyaux assembleur RV32IMA écrits main : `rv32_fill_rect`,
+  `rv32_blit_rgba` (échelle/clip/source-over, alpha dst préservé),
+  `rv32_blit_rgb565`, `rv32_rgba_to_rgb565` ; parité bit-exacte avec la
+  référence C (FNV-1a) via transcript hôte vs cible.
+- `src/mach.c` recompilé tel quel pour `riscv32-freestanding-none` (via
+  compat string.h) : bootstrap/send/receive du fixture `create_window`
+  82 octets produit par NINA, destruction/refs.
+- VM `.nbc` minimale (sous-ensemble entier haut niveau) exécutant
+  `examples/rv32_sum.nina` (276 étapes, sortie 63) identique à l'hôte.
+- Build `zig cc` + `qemu-system-riscv32` ; `tests/run_rv32.sh` /
+  `make test-rv32` ; caches zig confinés dans `build-rv32/`.
+
+## NeXS31 — noyau polygone, VM objets et ABI hard-float (v0.5, 2026-12-29)
+
+- `rv32_raster_poly` (assembleur RV32IMA) : remplissage even-odd par
+  scanline, échantillonnage centre pixel `yc2=2y+1`, intersections en
+  points fixes 1/1024 avec division plancher Ruby, tri insertion,
+  `ceil_div1024`, composite source-over `NXBitmap#put` (alpha partiel) ;
+  6 cas de parité (`poly.logo/star/alpha/clip/flat/offscreen`), soit 19 cas
+  noyaux au total ; hypothèse documentée |coords| ≤ 256.
+- VM `.nbc` étendue : classes/méthodes/héritage/ivars, tableaux, chaînes,
+  arithmétique entière (div/mod plancher Ruby), `NEW`, `INDEX/INDEX_SET`,
+  `ARRAY_LIT`, `DUP2`, builtins `puts/print/to_s/ord/char_by_code/
+  value_type`, `length/size/push/pop` ; limites (pile, frames, objets,
+  tas 256 Kio) ; rejets contrats/blocs/acteurs/hash/floats/GFX.
+- `examples/rv32_objects.nina` (`Counter`, `Label`) : 12 lignes, 213 étapes,
+  identique à `NINA-78 run` ; `rv32_sum` 276 étapes.
+- Gate RV32 : build et exécution aussi en `rv32imafc`/`ilp32f` (ABI
+  single-float, `-cpu rv32`), transcript identique (41 lignes).
+
+## NeXS31 — la sonde de transport complète tourne sur la VM RV32 (v0.6, 2026-12-29)
+
+- VM RV32 : type `Bytes` (`Bytes.new`, length/size, index get/set),
+  builtins `read_file` sur table de fichiers embarqués
+  (`tools/files2blob.py` → `assets/nxv/manifest.txt` + 5 `.nxv`), `split`,
+  `to_i`, et les 8 builtins Mach branchés sur `src/mach.c` (payloads
+  `Bytes`) ; `BREAK/NEXT`, `value_type("bytes")` ; limites relevées
+  (1024 noms, 64 classes, 512 méthodes, 40 locales/méthode, profondeur 32,
+  256 objets, tableau 2048, tas 1 Mio, 20M pas), état VM statique, pile
+  cible 256 Kio.
+- `examples/nexs31_transport.nina` compilé en `.nbc` (~210 Ko : 18 classes,
+  250 méthodes, 24 k mots) et embarqué : la VM RV32 exécute toute la sonde
+  (rastérisation d'assets `.nxv` comprise) en 53773 pas et reproduit les
+  43 lignes de l'hôte (fenêtre 5 opcodes, manipulations distantes, erreurs
+  409/404, événements texte/quit, Mach teardown, compteurs 15 rx/13 tx et
+  13 tx/13 rx).
+- `tests/run_rv32.sh` : transcript hôte/cible 86 lignes identique sur
+  `rv32ima/ilp32` et `rv32imafc/ilp32f` ; ELF test ≈ 243 Kio texte /
+  ≈ 1.49 Mio BSS (tas 1 Mio + pile 256 Kio + buffers).
+- Non-claims maintenus : QEMU `virt` seulement (pas de matériel S31, pas
+  d'`esp-emu`, pas de HAL LCD/PPA/2D-DMA, pas de noyaux flottants, pas de
+  transport inter-processus, pas de `gfx_*` dans la VM RV32 donc
+  `nexs31_desktop.nina` pas encore exécutable sur cible).
+- Notes de passation pour agents futurs : `docs/nexs31_agent_notes.md`.

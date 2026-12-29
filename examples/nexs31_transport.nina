@@ -1,0 +1,140 @@
+# NeXS31 v0.3 transport probe — host Mach-shaped port/message adapter.
+#
+# Exercises the client/server split without opening a window: bootstrap
+# lookup, typed request/reply, window creation with a display list carrying
+# all five opcodes, remote window manipulation, typed events, protocol
+# errors (duplicate window, malformed payload, unknown message id), queue
+# limits and port teardown.
+#
+#   ./build-sdl/NINA-78 examples/nexs31_transport.nina
+
+require "lib/gfx.nina"
+require "lib/nexs31_assets.nina"
+require "lib/nexs31_wire.nina"
+require "lib/nexs31.nina"
+require "lib/nexs31_apps.nina"
+require "lib/nexs31_client.nina"
+
+server_port = mach_port_allocate()
+desktop = NXDesktop.new(320, 240)
+desktop.attach_port(server_port)
+mach_port_bootstrap_register("nexs31.test", server_port)
+
+client = NXClient.new("nexs31.test")
+# The hello request is already queued on the server port.
+puts(mach_msg_pending(server_port))
+desktop.drain_messages()
+# The server queued hello_ack on the client reply port.
+puts(mach_msg_pending(client.reply_port))
+client.drain_replies()
+puts(client.connected)
+puts(client.server_width)
+puts(client.server_height)
+puts(client.event_count)
+
+# Build a body containing every NXDList opcode (fill, bevel, text, icon,
+# picture).
+assets = NXAssetCache.new("assets/nxv")
+body = NXDList.new
+body.add_fill(0, 0, 100, 60, 40, 60, 80, 255)
+body.add_bevel(4, 4, 20, 12, 1)
+body.add_text(6, 8, "probe", 1, 255, 255, 255, 255)
+body.add_icon(1, 4, 30, 0)
+body.add_picture(assets.id_of("logo"), 70, 20, 1)
+
+client.create_window(10, "Probe", 20, 30, 120, 80, true, true, body)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.window_visible(10))
+puts(desktop.focused_id)
+puts(desktop.window_x(10))
+puts(desktop.window_y(10))
+puts(desktop.window_op_count(10))
+puts(client.created_count)
+
+# Remote manipulation: move, hide, show, focus, close.
+client.move_window(10, 44, 55)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.window_x(10))
+puts(desktop.window_y(10))
+puts(client.acks[0][2])
+
+client.set_visible(10, false)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.window_visible(10))
+puts(desktop.focused_id)
+puts(client.acks[1][2])
+
+client.set_visible(10, true)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.window_visible(10))
+
+client.focus_window(10)
+client.raise_window(10)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.focused_id)
+puts(client.ack_count)
+
+client.close_window(10)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.window_visible(10))
+
+# Unknown window id -> ack status 0 (window_id 99, no crash).
+client.focus_window(99)
+desktop.drain_messages()
+client.drain_replies()
+puts(client.acks[client.ack_count - 1][2])
+
+# Duplicate window id -> error 409 on the reply port.
+client.create_window(10, "Again", 0, 0, 20, 20, true, false, body)
+desktop.drain_messages()
+client.drain_replies()
+puts(client.error_count)
+puts(client.errors[0][1])
+
+# Input tokens: text is echoed and emitted as an event; q emits event_quit.
+client.post_text("hi")
+client.post_key(113, true)
+client.post_key(119, true)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.typed)
+puts(client.typed)
+puts(desktop.quit_requested)
+puts(client.quit_requested)
+
+# Malformed payload (too short) and unknown message id -> error 404.
+bad = Bytes.new(5)
+puts(mach_msg_send(server_port, bad))
+desktop.drain_messages()
+client.drain_replies()
+w = NXWireWriter.new
+w.begin_message(99, 777)
+puts(mach_msg_send(server_port, w.finish()))
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.protocol_errors)
+puts(client.error_count)
+puts(client.errors[client.error_count - 1][1])
+
+# Teardown: a receive right with an outstanding send right cannot be
+# destroyed; the client drops its send right first.
+puts(mach_port_destroy(server_port))
+puts(client.close)
+puts(mach_port_destroy(server_port))
+
+# Unknown bootstrap service: client still closes cleanly.
+missing = NXClient.new("nexs31.missing")
+puts(missing.connected)
+puts(missing.close)
+
+# Counters: server messages received and replies/events sent, client tx/rx.
+puts(desktop.received_count)
+puts(desktop.sent_count)
+puts(client.tx_count)
+puts(client.rx_count)

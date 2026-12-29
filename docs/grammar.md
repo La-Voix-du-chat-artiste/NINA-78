@@ -584,3 +584,25 @@ d'exactement un octet ; il est utilisé par le rendu de glyphes, car
 `String#[]` en AST/bytecode retourne une chaîne d'un octet. Les limites du
 backend headless et les non-claims macOS/Tab5/cible sont dans
 `docs/graphics.md` et `docs/limitations.md`.
+
+### Adaptateur Mach hôte (transport NeXS31)
+
+Huit builtins sans récepteur exposent un sous-ensemble Mach en mémoire
+(`src/mach.h`, pools statiques, aucune allocation hors arène) :
+
+| Builtin | Effet |
+|---|---|
+| `mach_port_allocate()` | alloue un droit de réception, retourne son nom entier ou `-1` |
+| `mach_port_destroy(port)` | détruit le droit de réception (`false` si des droits d'envoi sont encore détenus), vide la file et retire les services |
+| `mach_port_bootstrap_register(name, port)` | enregistre `name` (1..47 octets, sans NUL) → `port` ; `false` si doublon/table pleine |
+| `mach_port_bootstrap_lookup(name)` | acquiert un droit d'envoi sur le port du service, ou `-1` |
+| `mach_port_deallocate(port)` | relâche un droit d'envoi |
+| `mach_msg_send(port, bytes)` | copie `bytes` (≤ 1024 octets, sinon `SP_ERR_LIMIT`) dans la file FIFO du port ; `false` si port mort/file pleine |
+| `mach_msg_receive(port)` | retire le plus ancien message et retourne un `Bytes`, ou `nil` si vide |
+| `mach_msg_pending(port)` | nombre de messages en attente |
+
+Capacités fixes de l'adaptateur hôte : 16 ports, 16 services, 64 messages
+(32 par port). Les noms de ports sont des entiers recyclés après destruction
+sans droit d'envoi résiduel. Le protocole typé de NeXS31 (codec de messages,
+`NXClient`, `NXDesktop`) vit dans `lib/nexs31_wire.nina`,
+`lib/nexs31_client.nina` et `lib/nexs31.nina` ; voir `docs/nexs31.md`.

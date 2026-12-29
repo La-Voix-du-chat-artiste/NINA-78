@@ -49,7 +49,27 @@ GFX_MACOS_SRC     :=
 GFX_MACOS_CFLAGS  :=
 GFX_MACOS_LDFLAGS :=
 endif
-LINK_LIBS := $(LLVM_LDFLAGS) $(TLS_LDFLAGS) $(GFX_MACOS_LDFLAGS)
+
+# Optional SDL3 host backend (NINA78_GFX_SDL=1): one SDL window/presenter for
+# macOS, Linux and Windows. Mutually exclusive with the AppKit backend.
+# Override SDL3_PREFIX (or SDL3_CFLAGS/SDL3_LDFLAGS) to point at another SDL3.
+ifeq ($(NINA78_GFX_SDL),1)
+ifneq ($(NINA78_GFX_MACOS),1)
+SDL3_PREFIX   ?= /opt/homebrew/opt/sdl3
+SDL3_CFLAGS   ?= -isystem $(SDL3_PREFIX)/include
+SDL3_LDFLAGS  ?= -L$(SDL3_PREFIX)/lib -Wl,-rpath,$(SDL3_PREFIX)/lib -lSDL3
+GFX_SDL_SRC     := src/gfx_sdl.c
+GFX_SDL_CFLAGS  := $(SDL3_CFLAGS) -DSP_HAVE_GFX_SDL=1
+GFX_SDL_LDFLAGS := $(SDL3_LDFLAGS)
+else
+$(error NINA78_GFX_SDL=1 and NINA78_GFX_MACOS=1 are mutually exclusive)
+endif
+else
+GFX_SDL_SRC     :=
+GFX_SDL_CFLAGS  :=
+GFX_SDL_LDFLAGS :=
+endif
+LINK_LIBS := $(LLVM_LDFLAGS) $(TLS_LDFLAGS) $(GFX_MACOS_LDFLAGS) $(GFX_SDL_LDFLAGS)
 
 LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
              src/ast.c src/parser.c src/resolve.c src/value.c src/object.c \
@@ -57,7 +77,7 @@ LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
              src/mailbox.c src/actor.c src/scheduler.c src/embed.c \
              src/codegen.c src/bcvm.c src/bcfile.c src/decimal.c src/hash.c \
              src/graph.c src/masgpack.c src/property.c src/vector.c \
-             src/bytes.c src/gfx.c \
+             src/bytes.c src/gfx.c src/mach.c $(GFX_SDL_SRC) \
              src/aot.c \
              src/tls.c \
              src/native_arm64.c \
@@ -68,10 +88,10 @@ MAIN_SRC  := src/main.c
 LIB_OBJ   := $(LIB_SRC:src/%.c=$(BUILD)/%.o) $(GFX_MACOS_SRC:src/%.m=$(BUILD)/%.o)
 MAIN_OBJ  := $(BUILD)/main.o
 
-ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP $(LLVM_CFLAGS) $(TLS_CFLAGS) $(GFX_MACOS_CFLAGS)
+ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP $(LLVM_CFLAGS) $(TLS_CFLAGS) $(GFX_MACOS_CFLAGS) $(GFX_SDL_CFLAGS)
 DEPS       := $(wildcard $(BUILD)/*.d)
 
-.PHONY: all test test-asan test-macos check-alloc fuzz test-compilers print-lib-src clean
+.PHONY: all test test-asan test-macos test-sdl test-rv32 check-alloc fuzz test-compilers print-lib-src clean
 
 all: $(BIN) $(LIB)
 
@@ -81,7 +101,8 @@ UTESTS    := $(BUILD)/vm_test $(BUILD)/checked_test $(BUILD)/arena_test \
              $(BUILD)/eval_test $(BUILD)/class_test $(BUILD)/builtins_test \
              $(BUILD)/contract_test $(BUILD)/mailbox_test \
              $(BUILD)/actor_test $(BUILD)/value_copy_test \
-             $(BUILD)/scheduler_test $(BUILD)/bytes_test $(BUILD)/gfx_test
+             $(BUILD)/scheduler_test $(BUILD)/bytes_test $(BUILD)/gfx_test \
+             $(BUILD)/mach_test
 SAFETY    := $(BUILD)/safety_checked_boundaries $(BUILD)/safety_oom \
              $(BUILD)/safety_bounds $(BUILD)/safety_fuzz_lexer \
              $(BUILD)/safety_fuzz_parser $(BUILD)/safety_flow \
@@ -119,6 +140,18 @@ $(BUILD)/native_gfx_macos: tests/native_gfx_macos.c $(LIB) | $(BUILD)
 test-macos: $(BIN) $(BUILD)/native_gfx_macos
 	./$(BUILD)/native_gfx_macos
 endif
+
+ifeq ($(NINA78_GFX_SDL),1)
+$(BUILD)/native_gfx_sdl: tests/native_gfx_sdl.c $(LIB) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) $< $(LIB) $(LINK_LIBS) -o $@
+
+test-sdl: $(BIN) $(BUILD)/native_gfx_sdl
+	./$(BUILD)/native_gfx_sdl
+endif
+
+# NeXS31 RV32 target-profile gate (requires zig + qemu-system-riscv32).
+test-rv32:
+	sh tests/run_rv32.sh
 
 $(BUILD)/safety_checked_boundaries: tests/safety/checked_boundaries.c tests/test.h $(LIB) | $(BUILD)
 	$(CC) $(ALL_CFLAGS) -Itests $< $(LIB) $(LINK_LIBS) -o $@

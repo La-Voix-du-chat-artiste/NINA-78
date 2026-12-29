@@ -1,5 +1,15 @@
 # NINA-78: Ruby, with twists…
 
+<p align="center">
+  <img src="assets/NeXS31.png" alt="NeXS31 — NeXT on ESP32-S31, built in NINA-78" width="642">
+</p>
+
+> **NeXS31** — a NeXTSTEP-flavoured Mach-shaped window server, typed display
+> lists and RV32/S31 target profile, built in NINA-78. See
+> [`docs/nexs31.md`](docs/nexs31.md), [`docs/rv32_target.md`](docs/rv32_target.md)
+> and the combined plan archive
+> [`plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md`](plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md).
+
 ## Actors over threads · Contracts over tests · Simplicity over Complexity
 
 > **Every TCP connection is an actor, every method carries a contract,
@@ -92,6 +102,11 @@ yields. Honest caveats are documented, not hidden: `docs/limitations.md`.
 - `docs/bytecode.md` / `docs/regal_spec.md` — the bytecode VM and the web framework.
 - `DISCOVERY.md` — architecture and design decisions; `DEVLOG.md` — the full CP-00 → CP-56 build log.
 - `docs/enhancement.md` — roadmap (GC for long-lived actors, native codegen, …).
+- `docs/nexs31.md` — NeXS31 v0.6: typed display lists + window server + SVG→`.nxv` vector asset cache + Mach-shaped client/server transport in NINA-78 on GFX/SDL, plus the RV32 target profile link (`examples/nexs31_desktop.nina`, `examples/nexs31_transport.nina`).
+- `docs/rv32_target.md` — RV32 bare-metal target profile: hand-written RV32IMA fill/blit/pack/polygon kernels, `src/mach.c` on RV32, NINA `.nbc` VM with classes/arrays/strings/Bytes/embedded assets running the real NeXS31 transport probe under QEMU `virt` (`target/rv32/`, `tests/run_rv32.sh`).
+- `docs/nexs31_agent_notes.md` — handoff notes for future agents (file map, build/gate commands, pitfalls, next steps).
+- `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md` — combined archive of the NeXS31 discovery (v1.1) and coding plan (v1).
+- `assets/NeXS31.png` — NeXS31 banner used at the top of this README.
 
 ## Build
 
@@ -105,6 +120,9 @@ make clean
 ```
 
 Requirements: `cc` (Clang or GCC), `make`, `ar`. Zero external dependencies.
+
+Optional host windows: the AppKit backend (`make NINA78_GFX_MACOS=1 BUILD=build-macos SP_BUILD=build-macos ...`)
+or the **SDL3 backend** (`make NINA78_GFX_SDL=1 BUILD=build-sdl SP_BUILD=build-sdl -j2 build-sdl/NINA-78 build-sdl/native_gfx_sdl`, then `sh tests/run_graphics_sdl.sh`). SDL3 is a host-only optional dependency (`brew install sdl3`; override `SDL3_PREFIX` if needed — see `docs/sdl_contracts.md`); the default build stays headless and dependency-free. The NeXS31 desktop demo (`examples/nexs31_desktop.nina`), its gate (`sh tests/run_nexs31.sh`) and the headless Mach transport probe (`examples/nexs31_transport.nina`, `sh tests/run_nexs31_transport.sh`) run on the same SDL build; see `docs/nexs31.md`.
 
 ## The language at a glance
 

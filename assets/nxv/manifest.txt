@@ -1,0 +1,5 @@
+0 app
+1 document
+2 folder
+3 logo
+4 trash

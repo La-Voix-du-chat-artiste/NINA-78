@@ -786,7 +786,16 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "gfx_open", "gfx_present",
                                                "gfx_poll", "gfx_now_ns",
                                                "gfx_sleep_ns", "gfx_close",
-                                               "gfx_error" };
+                                               "gfx_error",
+                                               /* Host Mach-shaped transport */
+                                               "mach_port_allocate",
+                                               "mach_port_destroy",
+                                               "mach_port_deallocate",
+                                               "mach_port_bootstrap_register",
+                                               "mach_port_bootstrap_lookup",
+                                               "mach_msg_send",
+                                               "mach_msg_receive",
+                                               "mach_msg_pending" };
     size_t i;
 
     if (n == NULL || n->text == NULL) {

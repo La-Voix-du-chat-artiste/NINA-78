@@ -1,0 +1,69 @@
+# examples/rv32_objects.nina — target-profile VM example (v0.5).
+#
+# Classes, methods, ivars, arrays, strings, arithmetic and builtins for the
+# RV32 .nbc target VM. Compile/run on host:
+#   ./build-sdl/NINA-78 compile --bytecode examples/rv32_objects.nina -o app.nbc
+#   ./build-sdl/NINA-78 run app.nbc
+# The RV32/QEMU build embeds the same .nbc and must print the same 12 lines.
+
+class Counter
+  def initialize(start)
+    @n = start
+    @items = []
+  end
+
+  def add(delta)
+    @n = @n + delta
+    @items.push(@n)
+    @n
+  end
+
+  def count
+    @items.length
+  end
+
+  def item(i)
+    @items[i]
+  end
+
+  def total
+    s = 0
+    i = 0
+    while i < @items.length
+      s += @items[i]
+      i += 1
+    end
+    s
+  end
+end
+
+class Label
+  def initialize(text)
+    @text = text
+  end
+
+  def text
+    @text
+  end
+
+  def with_suffix(s)
+    @text + s
+  end
+end
+
+c = Counter.new(4)
+c.add(3)
+c.add(5)
+puts(c.count)
+puts(c.total)
+puts(c.item(1))
+label = Label.new("NeXS31")
+puts(label.text)
+puts(label.with_suffix("-rv32"))
+puts("abc".length)
+puts("abc" + "def")
+puts(ord("A"))
+puts(char_by_code(66))
+puts(value_type(c))
+puts(to_s(7 / 2))
+puts(-7 % 3)

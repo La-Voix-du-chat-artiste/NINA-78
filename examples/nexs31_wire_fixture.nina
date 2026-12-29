@@ -1,0 +1,50 @@
+# examples/nexs31_wire_fixture.nina — dump a real NINA-encoded create_window
+# Mach message payload to a binary file for the RV32 target test.
+#
+#   ./build-sdl/NINA-78 examples/nexs31_wire_fixture.nina tmp/fixture.bin
+#
+# Message: create_window (id 10), seq 7, window 42 "Pi" at (1,2) 80x60,
+# visible, not focused, one op: fill(0,0,10,10,255,0,0,255).
+
+require "lib/nexs31_wire.nina"
+
+arguments = args()
+path = "tmp/nexs31_wire_fixture.bin"
+if arguments.length > 0
+  path = arguments[0]
+end
+
+proto = NXMsg.new
+w = NXWireWriter.new
+w.begin_message(proto.create_window, 7)
+w.put_int(42)
+w.put_string("Pi")
+w.put_int(1)
+w.put_int(2)
+w.put_int(80)
+w.put_int(60)
+w.put_int(1)
+w.put_int(0)
+w.put_int(1)
+w.put_int(1)
+w.put_int(0)
+w.put_int(0)
+w.put_int(10)
+w.put_int(10)
+w.put_int(255)
+w.put_int(0)
+w.put_int(0)
+w.put_int(255)
+payload = w.finish()
+if payload == nil
+  puts("encode failed")
+  exit(1)
+end
+data = ""
+i = 0
+while i < payload.length
+  data = data + char_by_code(payload[i])
+  i += 1
+end
+written = write_file(path, data)
+puts(written)

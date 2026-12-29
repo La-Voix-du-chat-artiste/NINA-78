@@ -146,10 +146,18 @@ NinaGfxStatus NINA_GFX_OPEN(const NinaGfxConfig *config,
         goto done;
     }
     if ((config->flags & NINA_GFX_FLAG_HEADLESS) == 0) {
-#ifndef SP_HAVE_GFX_MACOS
+#if !defined(SP_HAVE_GFX_SDL) && !defined(SP_HAVE_GFX_MACOS)
         status = gfx_fail(NINA_GFX_ERR_UNSUPPORTED,
                           "only the headless backend is available");
         goto done;
+#elif defined(SP_HAVE_GFX_SDL)
+        /* SDL3 accepts both RGBA8888 and RGB565 sessions; double buffering
+         * is not part of the initial SDL profile. */
+        if ((config->flags & NINA_GFX_FLAG_DOUBLE_BUFFER) != 0) {
+            status = gfx_fail(NINA_GFX_ERR_UNSUPPORTED,
+                              "native double buffering is not available");
+            goto done;
+        }
 #else
         if (config->format != NINA_GFX_FORMAT_RGBA8888) {
             status = gfx_fail(NINA_GFX_ERR_UNSUPPORTED,
@@ -224,8 +232,31 @@ NinaGfxStatus NINA_GFX_OPEN(const NinaGfxConfig *config,
     session->frame_hash = SP_GFX_FNV_OFFSET;
     session->backend = (config->flags & NINA_GFX_FLAG_HEADLESS) != 0
                            ? GFX_BACKEND_HEADLESS
+#ifdef SP_HAVE_GFX_SDL
+                           : GFX_BACKEND_SDL;
+#else
                            : GFX_BACKEND_MACOS;
+#endif
     session->backend_state = NULL;
+#ifdef SP_HAVE_GFX_SDL
+    if (session->backend == GFX_BACKEND_SDL) {
+        status = GFX_sdl_open(session, config, &info);
+        if (status != NINA_GFX_OK) {
+            session->used = false;
+            session->owner = NULL;
+            session->event_count = 0;
+            session->backend = GFX_BACKEND_HEADLESS;
+            session->backend_state = NULL;
+            status = gfx_fail(status, "native open failed");
+            goto done;
+        }
+        session->info = info;
+        *out_session = session;
+        *out_info = session->info;
+        status = gfx_ok();
+        goto done;
+    }
+#endif
 #ifdef SP_HAVE_GFX_MACOS
     if (session->backend == GFX_BACKEND_MACOS) {
         status = GFX_macos_open(session, config, &info);
@@ -272,6 +303,15 @@ static NinaGfxStatus gfx_close_locked(NinaGfxSession *session)
     if (found == NULL) {
         return gfx_fail(NINA_GFX_ERR_STATE, "invalid or closed session");
     }
+#ifdef SP_HAVE_GFX_SDL
+    if (found->backend == GFX_BACKEND_SDL) {
+        NinaGfxStatus native_status = GFX_sdl_close(found);
+
+        if (native_status != NINA_GFX_OK) {
+            return gfx_fail(native_status, "native close failed");
+        }
+    }
+#endif
 #ifdef SP_HAVE_GFX_MACOS
     if (found->backend == GFX_BACKEND_MACOS) {
         NinaGfxStatus native_status = GFX_macos_close(found);
@@ -374,6 +414,15 @@ NinaGfxStatus NINA_GFX_PRESENT(NinaGfxSession *session,
             hash *= SP_GFX_FNV_PRIME;
         }
     }
+#ifdef SP_HAVE_GFX_SDL
+    if (found->backend == GFX_BACKEND_SDL) {
+        status = GFX_sdl_present(found, frame);
+        if (status != NINA_GFX_OK) {
+            status = gfx_fail(status, "native present failed");
+            goto done;
+        }
+    }
+#endif
 #ifdef SP_HAVE_GFX_MACOS
     if (found->backend == GFX_BACKEND_MACOS) {
         status = GFX_macos_present(found, frame);
@@ -411,6 +460,15 @@ NinaGfxStatus NINA_GFX_POLL(NinaGfxSession *session,
         status = gfx_fail(NINA_GFX_ERR_STATE, "invalid or closed session");
         goto done;
     }
+#ifdef SP_HAVE_GFX_SDL
+    if (found->backend == GFX_BACKEND_SDL) {
+        status = GFX_sdl_poll(found, out_event);
+        if (status != NINA_GFX_OK) {
+            status = gfx_fail(status, "native poll failed");
+        }
+        goto done;
+    }
+#endif
 #ifdef SP_HAVE_GFX_MACOS
     if (found->backend == GFX_BACKEND_MACOS) {
         status = GFX_macos_poll(found, out_event);
@@ -450,6 +508,15 @@ NinaGfxStatus NINA_GFX_NOW_NS(NinaGfxSession *session, uint64_t *out_ns)
         status = gfx_fail(NINA_GFX_ERR_STATE, "invalid or closed session");
         goto done;
     }
+#ifdef SP_HAVE_GFX_SDL
+    if (found->backend == GFX_BACKEND_SDL) {
+        status = GFX_sdl_now_ns(found, out_ns);
+        if (status != NINA_GFX_OK) {
+            status = gfx_fail(status, "native clock failed");
+        }
+        goto done;
+    }
+#endif
 #ifdef SP_HAVE_GFX_MACOS
     if (found->backend == GFX_BACKEND_MACOS) {
         status = GFX_macos_now_ns(found, out_ns);
@@ -480,6 +547,15 @@ NinaGfxStatus NINA_GFX_SLEEP_NS(NinaGfxSession *session,
         status = gfx_fail(NINA_GFX_ERR_STATE, "invalid or closed session");
         goto done;
     }
+#ifdef SP_HAVE_GFX_SDL
+    if (found->backend == GFX_BACKEND_SDL) {
+        status = GFX_sdl_sleep_ns(found, duration_ns);
+        if (status != NINA_GFX_OK) {
+            status = gfx_fail(status, "native sleep failed");
+        }
+        goto done;
+    }
+#endif
 #ifdef SP_HAVE_GFX_MACOS
     if (found->backend == GFX_BACKEND_MACOS) {
         status = GFX_macos_sleep_ns(found, duration_ns);

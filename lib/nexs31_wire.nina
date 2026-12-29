@@ -1,0 +1,326 @@
+# lib/nexs31_wire.nina — NeXS31 v0.3 typed wire codec for Mach messages.
+#
+# Every Mach message payload (Bytes, max 1024 octets) starts with an 8-byte
+# little-endian header:
+#   0   u8   magic 0x4E ('N')
+#   1   u8   magic 0x58 ('X')
+#   2..3 u16 message id
+#   4..7 u32 sequence number (request/reply correlation)
+# Body fields are signed 32-bit little-endian integers ("int") and
+# strings ("str" = u32 byte length + raw bytes).
+#
+# Message ids (NXMsg methods):
+#   1  hello            c->s  int reply_port, str client_name
+#   2  hello_ack        s->c  int version, int width, int height
+#   3  error            s->c  int code
+#   4  ack              s->c  int window_id, int status (1 ok, 0 unknown)
+#   10 create_window    c->s  int id, str title, int x,y,w,h,
+#                             int visible, int focused, int op_count, ops...
+#   11 window_created   s->c  int window_id, int ok
+#   12 move_window      c->s  int id, int x, int y
+#   13 set_visible      c->s  int id, int flag
+#   14 raise_window     c->s  int id
+#   15 close_window     c->s  int id
+#   16 focus_window     c->s  int id
+#   20 pointer          c->s  int x, int y, int buttons
+#   21 key              c->s  int key, int pressed
+#   22 text             c->s  str s
+#   30 event_text       s->c  str s
+#   31 event_quit       s->c  (empty body)
+#
+# Display-list ops inside create_window match NXDList:
+#   1 fill     int code, x,y,w,h, r,g,b,a
+#   2 bevel    int code, x,y,w,h, raised
+#   3 text     int code, x,y, str s, scale, r,g,b,a
+#   4 icon     int code, kind, x,y, selected
+#   5 picture  int code, asset_id, x,y, scale
+#
+# Class order: NXMsg, NXWireWriter, NXWireReader. Library files contain
+# classes only; the main script requires them in dependency order.
+
+class NXMsg
+  def hello
+    1
+  end
+
+  def hello_ack
+    2
+  end
+
+  def error
+    3
+  end
+
+  def ack
+    4
+  end
+
+  def create_window
+    10
+  end
+
+  def window_created
+    11
+  end
+
+  def move_window
+    12
+  end
+
+  def set_visible
+    13
+  end
+
+  def raise_window
+    14
+  end
+
+  def close_window
+    15
+  end
+
+  def focus_window
+    16
+  end
+
+  def pointer
+    20
+  end
+
+  def key
+    21
+  end
+
+  def text
+    22
+  end
+
+  def event_text
+    30
+  end
+
+  def event_quit
+    31
+  end
+end
+
+class NXWireWriter
+  def initialize
+    @buf = Bytes.new(1024)
+    @limit = 1024
+    @pos = 0
+    @ok = true
+  end
+
+  def ok
+    @ok
+  end
+
+  def pos
+    @pos
+  end
+
+  def begin_message(msg_id, seq)
+    @pos = 0
+    @ok = true
+    raw_byte(78)
+    raw_byte(88)
+    raw_u16(msg_id)
+    raw_u32(seq)
+    @ok
+  end
+
+  def raw_byte(v)
+    if @pos + 1 > @limit
+      @ok = false
+      return false
+    end
+    @buf[@pos] = v
+    @pos += 1
+    true
+  end
+
+  def raw_u16(v)
+    if @pos + 2 > @limit
+      @ok = false
+      return false
+    end
+    x = v
+    if x < 0
+      x = x + 65536
+    end
+    @buf[@pos] = x % 256
+    @buf[@pos + 1] = (x / 256) % 256
+    @pos += 2
+    true
+  end
+
+  def raw_u32(v)
+    if @pos + 4 > @limit
+      @ok = false
+      return false
+    end
+    x = v
+    if x < 0
+      x = x + 4294967296
+    end
+    @buf[@pos] = x % 256
+    @buf[@pos + 1] = (x / 256) % 256
+    @buf[@pos + 2] = (x / 65536) % 256
+    @buf[@pos + 3] = (x / 16777216) % 256
+    @pos += 4
+    true
+  end
+
+  # Signed 32-bit integer field.
+  def put_int(v)
+    if v < -2147483648 || v > 2147483647
+      @ok = false
+      return false
+    end
+    raw_u32(v)
+  end
+
+  # Length-prefixed byte string field (UTF-8/ASCII bytes).
+  def put_string(s)
+    if value_type(s) != "string"
+      @ok = false
+      return false
+    end
+    put_int(s.length)
+    i = 0
+    while i < s.length && @ok
+      raw_byte(ord(s[i]))
+      i += 1
+    end
+    @ok
+  end
+
+  # Copy the encoded prefix into an exact-length Bytes value, or nil when
+  # the message overflowed the 1024-octet budget.
+  def finish
+    if !@ok
+      return nil
+    end
+    out = Bytes.new(@pos)
+    i = 0
+    while i < @pos
+      out[i] = @buf[i]
+      i += 1
+    end
+    out
+  end
+end
+
+class NXWireReader
+  def initialize(bytes)
+    @buf = bytes
+    @len = 0
+    @pos = 0
+    @ok = true
+    @msg_id = 0
+    @seq = 0
+    if bytes == nil
+      @ok = false
+      return true
+    end
+    @len = bytes.length
+    if @len < 8
+      @ok = false
+      return true
+    end
+    if bytes[0] != 78 || bytes[1] != 88
+      @ok = false
+      return true
+    end
+    @pos = 2
+    @msg_id = raw_u16()
+    @seq = raw_u32()
+    true
+  end
+
+  def valid
+    @ok
+  end
+
+  def ok
+    @ok
+  end
+
+  def msg_id
+    @msg_id
+  end
+
+  def seq
+    @seq
+  end
+
+  def pos
+    @pos
+  end
+
+  def remaining
+    @len - @pos
+  end
+
+  def at_end
+    @pos == @len
+  end
+
+  def raw_u16
+    if @pos + 2 > @len
+      @ok = false
+      return 0
+    end
+    b0 = @buf[@pos]
+    b1 = @buf[@pos + 1]
+    @pos += 2
+    b0 + b1 * 256
+  end
+
+  def raw_u32
+    if @pos + 4 > @len
+      @ok = false
+      return 0
+    end
+    b0 = @buf[@pos]
+    b1 = @buf[@pos + 1]
+    b2 = @buf[@pos + 2]
+    b3 = @buf[@pos + 3]
+    @pos += 4
+    b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+  end
+
+  # Signed 32-bit integer field (0 on truncation, with @ok false).
+  def read_int
+    v = raw_u32()
+    if !@ok
+      return 0
+    end
+    if v >= 2147483648
+      return v - 4294967296
+    end
+    v
+  end
+
+  # Length-prefixed string field ("" on truncation, with @ok false).
+  def read_string
+    n = read_int()
+    if !@ok || n < 0
+      @ok = false
+      return ""
+    end
+    if @pos + n > @len
+      @ok = false
+      return ""
+    end
+    out = ""
+    i = 0
+    while i < n
+      out = out + char_by_code(@buf[@pos])
+      @pos += 1
+      i += 1
+    end
+    out
+  end
+end

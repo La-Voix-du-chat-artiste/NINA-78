@@ -11,6 +11,7 @@
 #include "checked.h"
 #include "gfx.h"
 #include "hash.h"
+#include "mach.h"
 #include "masgpack.h"
 #include "tls.h"
 
@@ -1083,6 +1084,149 @@ static bool fn_gfx_error(SpBuiltinCtx *x)
         return gfx_builtin_oom(x, "gfx_error");
     }
     *x->out = sp_value_string(string);
+    return true;
+}
+
+/* Host Mach-shaped port/message adapter (src/mach.h). Eight builtins:
+ * mach_port_allocate, mach_port_destroy, mach_port_deallocate,
+ * mach_port_bootstrap_register, mach_port_bootstrap_lookup,
+ * mach_msg_send, mach_msg_receive, mach_msg_pending. */
+static bool mach_port_arg(SpBuiltinCtx *x, size_t index, int32_t *out,
+                          const char *what)
+{
+    int64_t value = 0;
+
+    if (!sp_value_as_int(x->args[index], &value) ||
+        value < (int64_t)INT32_MIN || value > (int64_t)INT32_MAX) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "%s attend un nom de port entier", what);
+        return false;
+    }
+    *out = (int32_t)value;
+    return true;
+}
+
+static bool fn_mach_port_allocate(SpBuiltinCtx *x)
+{
+    *x->out = sp_value_int((int64_t)sp_mach_port_allocate());
+    return true;
+}
+
+static bool fn_mach_port_destroy(SpBuiltinCtx *x)
+{
+    int32_t port = 0;
+
+    if (!mach_port_arg(x, 0, &port, "mach_port_destroy")) {
+        return false;
+    }
+    *x->out = sp_value_bool(sp_mach_port_destroy(port));
+    return true;
+}
+
+static bool fn_mach_port_deallocate(SpBuiltinCtx *x)
+{
+    int32_t port = 0;
+
+    if (!mach_port_arg(x, 0, &port, "mach_port_deallocate")) {
+        return false;
+    }
+    *x->out = sp_value_bool(sp_mach_port_deallocate(port));
+    return true;
+}
+
+static bool fn_mach_bootstrap_register(SpBuiltinCtx *x)
+{
+    SpString *name = NULL;
+    int32_t port = 0;
+
+    if (!sp_value_as_string(x->args[0], &name) || name == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "mach_port_bootstrap_register attend une chaine");
+        return false;
+    }
+    if (!mach_port_arg(x, 1, &port, "mach_port_bootstrap_register")) {
+        return false;
+    }
+    *x->out = sp_value_bool(sp_mach_bootstrap_register(name->bytes, name->len,
+                                                       port));
+    return true;
+}
+
+static bool fn_mach_bootstrap_lookup(SpBuiltinCtx *x)
+{
+    SpString *name = NULL;
+
+    if (!sp_value_as_string(x->args[0], &name) || name == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "mach_port_bootstrap_lookup attend une chaine");
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)sp_mach_bootstrap_lookup(name->bytes,
+                                                              name->len));
+    return true;
+}
+
+static bool fn_mach_msg_send(SpBuiltinCtx *x)
+{
+    SpBytes *payload = NULL;
+    int32_t port = 0;
+    size_t len = 0;
+
+    if (!mach_port_arg(x, 0, &port, "mach_msg_send")) {
+        return false;
+    }
+    if (!sp_value_as_bytes(x->args[1], &payload) || payload == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "mach_msg_send attend un payload Bytes");
+        return false;
+    }
+    len = sp_bytes_length(payload);
+    if (len > (size_t)SP_MACH_MSG_MAX_BYTES) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "mach_msg_send: message trop long (max %u octets)",
+                    (unsigned)SP_MACH_MSG_MAX_BYTES);
+        return false;
+    }
+    *x->out = sp_value_bool(sp_mach_msg_send(port, sp_bytes_data(payload),
+                                             len));
+    return true;
+}
+
+static bool fn_mach_msg_receive(SpBuiltinCtx *x)
+{
+    int32_t port = 0;
+    uint8_t tmp[SP_MACH_MSG_MAX_BYTES];
+    size_t len = 0;
+    SpBytes *payload;
+
+    if (!mach_port_arg(x, 0, &port, "mach_msg_receive")) {
+        return false;
+    }
+    if (!sp_mach_msg_receive(port, tmp, sizeof(tmp), &len)) {
+        *x->out = sp_value_nil();
+        return true;
+    }
+    payload = sp_bytes_new(x->arena, len);
+    if (payload == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (mach_msg_receive)");
+        return false;
+    }
+    if (len > 0) {
+        memcpy(payload->data, tmp, len);
+    }
+    *x->out = sp_value_bytes(payload);
+    return true;
+}
+
+static bool fn_mach_msg_pending(SpBuiltinCtx *x)
+{
+    int32_t port = 0;
+
+    if (!mach_port_arg(x, 0, &port, "mach_msg_pending")) {
+        return false;
+    }
+    *x->out = sp_value_int((int64_t)sp_mach_port_pending(port));
     return true;
 }
 
@@ -5903,6 +6047,15 @@ static const SpBuiltinInfo k_builtins[] = {
     { "gfx_sleep_ns", 12, SP_RECV_NONE, 2, 2, fn_gfx_sleep_ns, NULL },
     { "gfx_close", 9, SP_RECV_NONE, 1, 1, fn_gfx_close, NULL },
     { "gfx_error", 9, SP_RECV_NONE, 0, 0, fn_gfx_error, NULL },
+    /* Host Mach-shaped port/message adapter (src/mach.h). */
+    { "mach_port_allocate", 18, SP_RECV_NONE, 0, 0, fn_mach_port_allocate, NULL },
+    { "mach_port_destroy", 17, SP_RECV_NONE, 1, 1, fn_mach_port_destroy, NULL },
+    { "mach_port_deallocate", 20, SP_RECV_NONE, 1, 1, fn_mach_port_deallocate, NULL },
+    { "mach_port_bootstrap_register", 28, SP_RECV_NONE, 2, 2, fn_mach_bootstrap_register, NULL },
+    { "mach_port_bootstrap_lookup", 26, SP_RECV_NONE, 1, 1, fn_mach_bootstrap_lookup, NULL },
+    { "mach_msg_send", 13, SP_RECV_NONE, 2, 2, fn_mach_msg_send, NULL },
+    { "mach_msg_receive", 16, SP_RECV_NONE, 1, 1, fn_mach_msg_receive, NULL },
+    { "mach_msg_pending", 16, SP_RECV_NONE, 1, 1, fn_mach_msg_pending, NULL },
     /* CP-78 : Vector (DISCOVERY.md §46 Option A) — Vector.new via
      * pseudo-classe sentinelle -5 (récepteur nil). */
     { "Vector", 6, SP_RECV_NONE, 1, 1, fn_vector_new, NULL },

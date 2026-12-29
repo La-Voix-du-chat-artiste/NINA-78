@@ -6,3 +6,5 @@ build-asan/
 /tmp/*
 tests/golden/tmp_*.ngb
 tests/tmp_*.ngb*
+/build-sdl/
+/build-rv32/

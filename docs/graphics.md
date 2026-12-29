@@ -213,6 +213,21 @@ Both automated native gates have passed. Exit `77` is an explicit skip, not
 a pass; compile/link success alone does not close GFX-05 or PONG-04, and
 manual visual/physical observation remains required.
 
+The **SDL3 host backend** is the alternative to AppKit for the same seven
+`NINA_GFX_*` operations (RGBA8888 and RGB565, one window per process, pointer
+events in addition to the AppKit event set). Build and run:
+
+```sh
+make NINA78_GFX_SDL=1 BUILD=build-sdl SP_BUILD=build-sdl -j2 \
+  build-sdl/NINA-78 build-sdl/native_gfx_sdl
+sh tests/run_graphics_sdl.sh                         # SDL dummy driver (CI)
+NINA_SDL_DRIVER=cocoa sh tests/run_graphics_sdl.sh   # real macOS window
+```
+
+See [sdl_contracts.md](sdl_contracts.md) for the exact profile, event mapping
+and non-claims. `NINA78_GFX_SDL=1` and `NINA78_GFX_MACOS=1` are mutually
+exclusive; the default build stays dependency-free and headless.
+
 ## Limitations and non-claims
 
 - The native macOS backend passes automated runtime checks, but manual visual

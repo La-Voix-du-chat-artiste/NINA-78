@@ -1,0 +1,377 @@
+# lib/nexs31_client.nina — NeXS31 v0.3 libdraw-style client over Mach ports.
+#
+# NXClient looks up the window server's bootstrap service, allocates a reply
+# port, and speaks the typed wire protocol from lib/nexs31_wire.nina:
+#   - requests go to the server port via mach_msg_send;
+#   - replies (hello_ack, window_created, ack, error) and events (event_text,
+#     event_quit) are drained from the reply port by drain_replies.
+# The client never touches NXDesktop state or the surface: it only encodes
+# display lists and input tokens.
+#
+# Requires (loaded by the main script in this order): lib/nexs31_wire.nina,
+# lib/nexs31.nina (NXDList). No require directives inside library files.
+
+class NXClient
+  def initialize(service)
+    require service_present: service != nil
+    @msg = NXMsg.new
+    @service = service
+    @port = mach_port_bootstrap_lookup(service)
+    @reply_port = mach_port_allocate()
+    @seq = 0
+    @connected = false
+    @quit_requested = false
+    @typed = ""
+    @server_width = 0
+    @server_height = 0
+    @events = []
+    @created = []
+    @acks = []
+    @errors = []
+    @tx_count = 0
+    @rx_count = 0
+    if @port >= 0 && @reply_port >= 0
+      seq = next_seq()
+      w = NXWireWriter.new
+      w.begin_message(@msg.hello, seq)
+      w.put_int(@reply_port)
+      w.put_string("nexs31-client")
+      send_writer(w, seq)
+    end
+  end
+
+  def next_seq
+    @seq += 1
+    @seq
+  end
+
+  def send_writer(w, seq)
+    payload = w.finish()
+    if payload == nil
+      return -1
+    end
+    if @port < 0
+      return -1
+    end
+    if !mach_msg_send(@port, payload)
+      return -1
+    end
+    @tx_count += 1
+    seq
+  end
+
+  def flag_int(flag)
+    if flag
+      return 1
+    end
+    0
+  end
+
+  def port
+    @port
+  end
+
+  def reply_port
+    @reply_port
+  end
+
+  def service
+    @service
+  end
+
+  def seq
+    @seq
+  end
+
+  def connected
+    @connected
+  end
+
+  def server_width
+    @server_width
+  end
+
+  def server_height
+    @server_height
+  end
+
+  def quit_requested
+    @quit_requested
+  end
+
+  def typed
+    @typed
+  end
+
+  def events
+    @events
+  end
+
+  def created
+    @created
+  end
+
+  def acks
+    @acks
+  end
+
+  def errors
+    @errors
+  end
+
+  def event_count
+    @events.length
+  end
+
+  def created_count
+    @created.length
+  end
+
+  def ack_count
+    @acks.length
+  end
+
+  def error_count
+    @errors.length
+  end
+
+  def tx_count
+    @tx_count
+  end
+
+  def rx_count
+    @rx_count
+  end
+
+  # Serialise a window body display list: op count followed by each typed op.
+  def put_body(w, body)
+    ops = body.ops
+    w.put_int(ops.length)
+    i = 0
+    while i < ops.length && w.ok
+      op = ops[i]
+      code = op[0]
+      if code == 1
+        w.put_int(1)
+        w.put_int(op[1])
+        w.put_int(op[2])
+        w.put_int(op[3])
+        w.put_int(op[4])
+        w.put_int(op[5])
+        w.put_int(op[6])
+        w.put_int(op[7])
+        w.put_int(op[8])
+      elsif code == 2
+        w.put_int(2)
+        w.put_int(op[1])
+        w.put_int(op[2])
+        w.put_int(op[3])
+        w.put_int(op[4])
+        w.put_int(op[5])
+      elsif code == 3
+        w.put_int(3)
+        w.put_int(op[1])
+        w.put_int(op[2])
+        w.put_string(op[3])
+        w.put_int(op[4])
+        w.put_int(op[5])
+        w.put_int(op[6])
+        w.put_int(op[7])
+        w.put_int(op[8])
+      elsif code == 4
+        w.put_int(4)
+        w.put_int(op[1])
+        w.put_int(op[2])
+        w.put_int(op[3])
+        w.put_int(op[4])
+      elsif code == 5
+        w.put_int(5)
+        w.put_int(op[1])
+        w.put_int(op[2])
+        w.put_int(op[3])
+        w.put_int(op[4])
+      else
+        w.put_int(-1)
+      end
+      i += 1
+    end
+    w.ok
+  end
+
+  def create_window(id, title, x, y, w, h, visible, focused, body)
+    require body_present: body != nil
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.create_window, seq)
+    wr.put_int(id)
+    wr.put_string(title)
+    wr.put_int(x)
+    wr.put_int(y)
+    wr.put_int(w)
+    wr.put_int(h)
+    wr.put_int(flag_int(visible))
+    wr.put_int(flag_int(focused))
+    put_body(wr, body)
+    send_writer(wr, seq)
+  end
+
+  def move_window(id, x, y)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.move_window, seq)
+    wr.put_int(id)
+    wr.put_int(x)
+    wr.put_int(y)
+    send_writer(wr, seq)
+  end
+
+  def set_visible(id, flag)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.set_visible, seq)
+    wr.put_int(id)
+    wr.put_int(flag_int(flag))
+    send_writer(wr, seq)
+  end
+
+  def raise_window(id)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.raise_window, seq)
+    wr.put_int(id)
+    send_writer(wr, seq)
+  end
+
+  def close_window(id)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.close_window, seq)
+    wr.put_int(id)
+    send_writer(wr, seq)
+  end
+
+  def focus_window(id)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.focus_window, seq)
+    wr.put_int(id)
+    send_writer(wr, seq)
+  end
+
+  def post_pointer(x, y, buttons)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.pointer, seq)
+    wr.put_int(x)
+    wr.put_int(y)
+    wr.put_int(buttons)
+    send_writer(wr, seq)
+  end
+
+  def post_key(key, pressed)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.key, seq)
+    wr.put_int(key)
+    wr.put_int(flag_int(pressed))
+    send_writer(wr, seq)
+  end
+
+  def post_text(s)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.text, seq)
+    wr.put_string(s)
+    send_writer(wr, seq)
+  end
+
+  def drain_replies
+    if @reply_port < 0
+      return false
+    end
+    payload = mach_msg_receive(@reply_port)
+    while payload != nil
+      @rx_count += 1
+      dispatch_reply(payload)
+      payload = mach_msg_receive(@reply_port)
+    end
+    true
+  end
+
+  def dispatch_reply(payload)
+    r = NXWireReader.new(payload)
+    if !r.valid
+      @errors.push([-1, -1])
+      return false
+    end
+    id = r.msg_id
+    seq = r.seq
+    if id == @msg.hello_ack
+      version = r.read_int()
+      sw = r.read_int()
+      sh = r.read_int()
+      if r.ok
+        @connected = true
+        @server_width = sw
+        @server_height = sh
+        @events.push([@msg.hello_ack, seq, version, sw, sh])
+      else
+        @errors.push([seq, 400])
+      end
+    elsif id == @msg.window_created
+      wid = r.read_int()
+      ok = r.read_int()
+      if r.ok
+        @created.push([seq, wid, ok])
+        @events.push([@msg.window_created, seq, wid, ok])
+      else
+        @errors.push([seq, 400])
+      end
+    elsif id == @msg.ack
+      wid = r.read_int()
+      status = r.read_int()
+      if r.ok
+        @acks.push([seq, wid, status])
+        @events.push([@msg.ack, seq, wid, status])
+      else
+        @errors.push([seq, 400])
+      end
+    elsif id == @msg.event_text
+      s = r.read_string()
+      if r.ok
+        @typed = @typed + s
+        @events.push([@msg.event_text, seq, s])
+      else
+        @errors.push([seq, 400])
+      end
+    elsif id == @msg.event_quit
+      @quit_requested = true
+      @events.push([@msg.event_quit, seq])
+    elsif id == @msg.error
+      code = r.read_int()
+      @errors.push([seq, code])
+      @events.push([@msg.error, seq, code])
+    else
+      @errors.push([seq, 404])
+    end
+    true
+  end
+
+  # Drop the send right on the server port and destroy the reply port.
+  def close
+    ok = true
+    if @port >= 0
+      if !mach_port_deallocate(@port)
+        ok = false
+      end
+      @port = -1
+    end
+    if @reply_port >= 0
+      if !mach_port_destroy(@reply_port)
+        ok = false
+      end
+      @reply_port = -1
+    end
+    ok
+  end
+end

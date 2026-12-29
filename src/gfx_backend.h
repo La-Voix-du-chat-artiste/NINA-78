@@ -8,7 +8,8 @@
 
 typedef enum {
     GFX_BACKEND_HEADLESS = 0,
-    GFX_BACKEND_MACOS = 1
+    GFX_BACKEND_MACOS = 1,
+    GFX_BACKEND_SDL = 2
 } GfxBackendKind;
 
 struct NinaGfxSession {
@@ -45,5 +46,23 @@ NinaGfxStatus GFX_macos_sleep_ns(NinaGfxSession *session,
  * synthetic lifecycle harness. This is not a NINA builtin or public ABI. */
 NinaGfxStatus GFX_macos_test_inject(NinaGfxSession *session,
                                     const NinaGfxEvent *event);
+
+/* Implemented only in the opt-in SDL3 backend build (host window via SDL3).
+ * The SDL backend and the AppKit backend are mutually exclusive. */
+NinaGfxStatus GFX_sdl_open(NinaGfxSession *session,
+                           const NinaGfxConfig *config,
+                           NinaGfxInfo *out_info);
+NinaGfxStatus GFX_sdl_close(NinaGfxSession *session);
+NinaGfxStatus GFX_sdl_present(NinaGfxSession *session,
+                              const NinaGfxFrame *frame);
+NinaGfxStatus GFX_sdl_poll(NinaGfxSession *session,
+                           NinaGfxEvent *out_event);
+NinaGfxStatus GFX_sdl_now_ns(NinaGfxSession *session, uint64_t *out_ns);
+NinaGfxStatus GFX_sdl_sleep_ns(NinaGfxSession *session,
+                               uint64_t duration_ns);
+
+/* Private SDL test hook, same role as GFX_macos_test_inject. */
+NinaGfxStatus GFX_sdl_test_inject(NinaGfxSession *session,
+                                  const NinaGfxEvent *event);
 
 #endif /* SP_GFX_BACKEND_H */

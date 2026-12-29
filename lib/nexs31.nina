@@ -1,0 +1,1390 @@
+# lib/nexs31.nina — NeXS31 v0: typed display lists + window server on NINA-78.
+#
+# This is the NINA-78 prototype of the NeXS31 DPS replacement (discovery §11,
+# coding_plan.md M2/M3): clients describe windows with typed drawing commands
+# (NXDList), the server (NXDesktop) owns z-order, focus, drag/close, desktop
+# icons and status, and paints through GFXSurface primitives (GFX/SDL host
+# window). No PostScript interpreter and no client code execution.
+#
+# Coordinates are logical surface pixels (GFX surface). NINA-78's monotone
+# arena means sessions are bounded: the example runs in interactive or
+# --bounded mode.
+
+# Clipped immediate drawing surface used by the server and display lists.
+class NXCanvas
+  def initialize(surface)
+    require surface_present: surface != nil
+    @surface = surface
+    @font = GFXFont.new(5, 7, 96)
+    @clip_x = 0
+    @clip_y = 0
+    @clip_w = surface.width
+    @clip_h = surface.height
+    @clip_stack = []
+  end
+
+  # Absolute clip rectangle intersected with the surface bounds.
+  def set_clip(x, y, w, h)
+    x0 = x
+    if x0 < 0
+      x0 = 0
+    end
+    y0 = y
+    if y0 < 0
+      y0 = 0
+    end
+    x1 = x + w
+    if x1 > @surface.width
+      x1 = @surface.width
+    end
+    y1 = y + h
+    if y1 > @surface.height
+      y1 = @surface.height
+    end
+    if x1 <= x0 || y1 <= y0
+      @clip_w = 0
+      @clip_h = 0
+      return true
+    end
+    @clip_x = x0
+    @clip_y = y0
+    @clip_w = x1 - x0
+    @clip_h = y1 - y0
+    true
+  end
+
+  def reset_clip
+    @clip_x = 0
+    @clip_y = 0
+    @clip_w = @surface.width
+    @clip_h = @surface.height
+    true
+  end
+
+  # Intersect the current clip with a new rectangle, remembering the previous
+  # clip on a small stack (pop_clip restores it). Used to clip window bodies,
+  # title bars from the body, and every repaint to the server damage rectangle.
+  def push_clip(x, y, w, h)
+    @clip_stack.push([@clip_x, @clip_y, @clip_w, @clip_h])
+    x0 = x
+    if x0 < @clip_x
+      x0 = @clip_x
+    end
+    y0 = y
+    if y0 < @clip_y
+      y0 = @clip_y
+    end
+    x1 = x + w
+    cx1 = @clip_x + @clip_w
+    if x1 > cx1
+      x1 = cx1
+    end
+    y1 = y + h
+    cy1 = @clip_y + @clip_h
+    if y1 > cy1
+      y1 = cy1
+    end
+    if x1 <= x0 || y1 <= y0
+      @clip_w = 0
+      @clip_h = 0
+      return true
+    end
+    @clip_x = x0
+    @clip_y = y0
+    @clip_w = x1 - x0
+    @clip_h = y1 - y0
+    true
+  end
+
+  def pop_clip
+    if @clip_stack.length <= 0
+      return false
+    end
+    saved = @clip_stack.pop()
+    @clip_x = saved[0]
+    @clip_y = saved[1]
+    @clip_w = saved[2]
+    @clip_h = saved[3]
+    true
+  end
+
+  # Filled rectangle clipped to the current clip rectangle.
+  def fill(x, y, w, h, r, g, b, a)
+    if w <= 0 || h <= 0 || @clip_w <= 0 || @clip_h <= 0
+      return true
+    end
+    x0 = x
+    if x0 < @clip_x
+      x0 = @clip_x
+    end
+    y0 = y
+    if y0 < @clip_y
+      y0 = @clip_y
+    end
+    x1 = x + w
+    cx1 = @clip_x + @clip_w
+    if x1 > cx1
+      x1 = cx1
+    end
+    y1 = y + h
+    cy1 = @clip_y + @clip_h
+    if y1 > cy1
+      y1 = cy1
+    end
+    if x1 <= x0 || y1 <= y0
+      return true
+    end
+    @surface.fill_rect(x0, y0, x1 - x0, y1 - y0, r, g, b, a)
+  end
+
+  def frame(x, y, w, h, t, r, g, b, a)
+    if t <= 0 || w <= 0 || h <= 0
+      return true
+    end
+    fill(x, y, w, t, r, g, b, a)
+    fill(x, y + h - t, w, t, r, g, b, a)
+    fill(x, y + t, t, h - 2 * t, r, g, b, a)
+    fill(x + w - t, y + t, t, h - 2 * t, r, g, b, a)
+    true
+  end
+
+  # 2-pixel NeXT-style bevel: fills the interior grey, then light/shadow edges.
+  def bevel(x, y, w, h, raised)
+    fill(x, y, w, h, 196, 196, 196, 255)
+    if raised == 1
+      fill(x, y, w, 2, 255, 255, 255, 255)
+      fill(x, y, 2, h, 255, 255, 255, 255)
+      fill(x, y + h - 2, w, 2, 78, 78, 78, 255)
+      fill(x + w - 2, y, 2, h, 78, 78, 78, 255)
+    else
+      fill(x, y, w, 2, 78, 78, 78, 255)
+      fill(x, y, 2, h, 78, 78, 78, 255)
+      fill(x, y + h - 2, w, 2, 255, 255, 255, 255)
+      fill(x + w - 2, y, 2, h, 255, 255, 255, 255)
+    end
+    true
+  end
+
+  # 5x7 glyphs scaled by `scale` (advance 6*scale, height 7*scale), clipped.
+  # Pixels are written straight into the surface Bytes so a glyph costs no
+  # per-pixel NINA method frame (the arena is monotone).
+  def text(x, y, s, scale, r, g, b, a)
+    if s == nil || scale <= 0
+      return false
+    end
+    bytes = @surface.bytes
+    stride = @surface.stride
+    bpp = @surface.bytes_per_pixel
+    surface_h = @surface.height
+    red5 = r / 8
+    green6 = g / 4
+    blue5 = b / 8
+    pixel = red5 * 2048 + green6 * 32 + blue5
+    low_byte = pixel % 256
+    high_byte = pixel / 256
+    i = 0
+    while i < s.length
+      code = ord(s[i])
+      if code >= 32 && code <= 126
+        rows = @font.glyph(code)
+        if rows != nil
+          row = 0
+          while row < 7
+            mask = rows[row]
+            bit = 16
+            col = 0
+            while col < 5
+              if (mask / bit) % 2 == 1
+                px = x + i * 6 * scale + col * scale
+                py = y + row * scale
+                sx = 0
+                while sx < scale
+                  sy = 0
+                  while sy < scale
+                    qx = px + sx
+                    qy = py + sy
+                    if qx >= @clip_x && qy >= @clip_y && qx < @clip_x + @clip_w && qy < @clip_y + @clip_h && qy < surface_h
+                      pos = qy * stride + qx * bpp
+                      if bpp == 4
+                        bytes[pos] = r
+                        bytes[pos + 1] = g
+                        bytes[pos + 2] = b
+                        bytes[pos + 3] = a
+                      else
+                        bytes[pos] = low_byte
+                        bytes[pos + 1] = high_byte
+                      end
+                    end
+                    sy += 1
+                  end
+                  sx += 1
+                end
+              end
+              bit = bit / 2
+              col += 1
+            end
+            row += 1
+          end
+        end
+      end
+      i += 1
+    end
+    true
+  end
+
+  # Blit a cached RGBA88 picture (NXBitmap) at logical (x, y), integer scale.
+  # Pixels are written straight into the surface Bytes; alpha-blended where
+  # 0 < alpha < 255 (RGBA8888 surfaces; RGB565 takes the opaque copy path).
+  def draw_bitmap(bitmap, x, y, scale)
+    if bitmap == nil || scale <= 0
+      return false
+    end
+    src = bitmap.bytes
+    sw = bitmap.width
+    sh = bitmap.height
+    bytes = @surface.bytes
+    stride = @surface.stride
+    bpp = @surface.bytes_per_pixel
+    surface_h = @surface.height
+    out_w = sw * scale
+    out_h = sh * scale
+    dy = 0
+    while dy < out_h
+      qy = y + dy
+      if qy >= @clip_y && qy < @clip_y + @clip_h && qy >= 0 && qy < surface_h
+        dx = 0
+        while dx < out_w
+          qx = x + dx
+          if qx >= @clip_x && qx < @clip_x + @clip_w && qx >= 0
+            sp = ((dy / scale) * sw + (dx / scale)) * 4
+            sa = src[sp + 3]
+            if sa > 0
+              pos = qy * stride + qx * bpp
+              sr = src[sp]
+              sg = src[sp + 1]
+              sb = src[sp + 2]
+              if bpp == 4
+                if sa == 255
+                  bytes[pos] = sr
+                  bytes[pos + 1] = sg
+                  bytes[pos + 2] = sb
+                  bytes[pos + 3] = 255
+                else
+                  inv = 255 - sa
+                  bytes[pos] = (sr * sa + bytes[pos] * inv) / 255
+                  bytes[pos + 1] = (sg * sa + bytes[pos + 1] * inv) / 255
+                  bytes[pos + 2] = (sb * sa + bytes[pos + 2] * inv) / 255
+                end
+              else
+                red5 = sr / 8
+                green6 = sg / 4
+                blue5 = sb / 8
+                pixel = red5 * 2048 + green6 * 32 + blue5
+                bytes[pos] = pixel % 256
+                bytes[pos + 1] = pixel / 256
+              end
+            end
+          end
+          dx += 1
+        end
+      end
+      dy += 1
+    end
+    true
+  end
+
+  # Procedural 32x32 vector-style icons (fallback when no .nxv asset exists).
+  def icon(kind, x, y, selected)
+    if kind == 0
+      # folder
+      fill(x + 2, y + 5, 12, 5, 176, 146, 80, 255)
+      fill(x + 2, y + 9, 28, 19, 226, 192, 112, 255)
+      fill(x + 4, y + 11, 24, 2, 250, 228, 168, 255)
+      fill(x + 2, y + 26, 28, 2, 120, 96, 50, 255)
+      frame(x + 2, y + 9, 28, 19, 1, 120, 96, 50, 255)
+    elsif kind == 1
+      # document
+      fill(x + 7, y + 3, 18, 26, 246, 246, 240, 255)
+      frame(x + 7, y + 3, 18, 26, 1, 84, 84, 84, 255)
+      fill(x + 21, y + 3, 4, 4, 176, 176, 176, 255)
+      fill(x + 10, y + 14, 12, 1, 84, 84, 84, 255)
+      fill(x + 10, y + 18, 12, 1, 84, 84, 84, 255)
+      fill(x + 10, y + 22, 8, 1, 84, 84, 84, 255)
+    elsif kind == 2
+      # application window (small Pong scene)
+      fill(x + 3, y + 6, 26, 20, 222, 222, 222, 255)
+      frame(x + 3, y + 6, 26, 20, 1, 50, 50, 50, 255)
+      fill(x + 4, y + 7, 24, 4, 96, 112, 128, 255)
+      fill(x + 4, y + 11, 24, 14, 18, 18, 24, 255)
+      fill(x + 7, y + 13, 2, 8, 240, 240, 240, 255)
+      fill(x + 23, y + 16, 2, 8, 240, 240, 240, 255)
+      fill(x + 14, y + 15, 2, 2, 255, 220, 80, 255)
+    elsif kind == 4
+      # trash can
+      fill(x + 9, y + 7, 14, 3, 176, 180, 186, 255)
+      fill(x + 13, y + 4, 6, 3, 176, 180, 186, 255)
+      fill(x + 10, y + 10, 12, 18, 160, 166, 174, 255)
+      fill(x + 12, y + 12, 1, 14, 84, 84, 84, 255)
+      fill(x + 15, y + 12, 1, 14, 84, 84, 84, 255)
+      fill(x + 18, y + 12, 1, 14, 84, 84, 84, 255)
+      fill(x + 10, y + 27, 12, 1, 84, 84, 84, 255)
+    else
+      fill(x + 4, y + 4, 24, 24, 180, 180, 180, 255)
+      frame(x + 4, y + 4, 24, 24, 1, 60, 60, 60, 255)
+    end
+    if selected == 1
+      frame(x - 1, y - 1, 34, 34, 1, 255, 255, 255, 255)
+    end
+    true
+  end
+end
+
+# Typed display list: a window body is a sequence of drawing commands.
+# Opcodes: 1 fill, 2 bevel, 3 text, 4 icon, 5 picture (cached asset bitmap id).
+class NXDList
+  def initialize
+    @ops = []
+  end
+
+  # Raw command array (code, fields...); read by NXClient to serialise the
+  # display list into a create_window Mach message.
+  def ops
+    @ops
+  end
+
+  def add_fill(x, y, w, h, r, g, b, a)
+    require color_bytes: r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a >= 0 && a <= 255
+    @ops.push([1, x, y, w, h, r, g, b, a])
+    true
+  end
+
+  def add_bevel(x, y, w, h, raised)
+    @ops.push([2, x, y, w, h, raised])
+    true
+  end
+
+  def add_text(x, y, s, scale, r, g, b, a)
+    require text_present: s != nil
+    @ops.push([3, x, y, s, scale, r, g, b, a])
+    true
+  end
+
+  def add_icon(kind, x, y, selected)
+    @ops.push([4, kind, x, y, selected])
+    true
+  end
+
+  # Reference a cached bitmap asset (vector asset rasterised once by
+  # NXAssetCache) at window-body coordinates (x, y) with integer scale.
+  def add_picture(asset_id, x, y, scale)
+    require picture_valid: asset_id >= 0 && scale > 0
+    @ops.push([5, asset_id, x, y, scale])
+    true
+  end
+
+  def count
+    @ops.length
+  end
+
+  def paint(canvas, assets, ox, oy)
+    require canvas_present: canvas != nil
+    i = 0
+    while i < @ops.length
+      op = @ops[i]
+      code = op[0]
+      if code == 1
+        canvas.fill(ox + op[1], oy + op[2], op[3], op[4], op[5], op[6], op[7], op[8])
+      elsif code == 2
+        canvas.bevel(ox + op[1], oy + op[2], op[3], op[4], op[5])
+      elsif code == 3
+        canvas.text(ox + op[1], oy + op[2], op[3], op[4], op[5], op[6], op[7], op[8])
+      elsif code == 4
+        canvas.icon(op[1], ox + op[2], oy + op[3], op[4])
+      elsif code == 5
+        bitmap = assets.bitmap_by_id(op[1])
+        if bitmap != nil
+          canvas.draw_bitmap(bitmap, ox + op[2], oy + op[3], op[4])
+        end
+      end
+      i += 1
+    end
+    true
+  end
+end
+
+# A window: geometry, chrome flags and a typed display list for its body.
+class NXWindow
+  def initialize(id, title, x, y, w, h, visible, body)
+    require valid_geometry: w >= 60 && h >= 56
+    require body_present: body != nil
+    @id = id
+    @title = title
+    @x = x
+    @y = y
+    @w = w
+    @h = h
+    @visible = visible
+    @body = body
+  end
+
+  def id
+    @id
+  end
+
+  def title
+    @title
+  end
+
+  def x
+    @x
+  end
+
+  def y
+    @y
+  end
+
+  def w
+    @w
+  end
+
+  def h
+    @h
+  end
+
+  def visible
+    @visible
+  end
+
+  def body
+    @body
+  end
+
+  def set_position(nx, ny)
+    @x = nx
+    @y = ny
+    true
+  end
+
+  def set_visible(flag)
+    @visible = flag
+    true
+  end
+
+  def contains(px, py)
+    return px >= @x && py >= @y && px < @x + @w && py < @y + @h
+  end
+
+  def in_title(px, py)
+    return px >= @x && py >= @y && py < @y + 16 && px < @x + @w
+  end
+
+  def in_close(px, py)
+    return px >= @x + 3 && py >= @y + 3 && px < @x + 15 && py < @y + 15
+  end
+end
+
+# Window server / desktop model (v0.3). Owns windows (bottom to top), focus,
+# drag state, desktop icons, typed-text echo and the dirty flag.
+#
+# The server no longer builds windows itself: clients attach to its Mach-shaped
+# port (attach_port) and send typed messages (see lib/nexs31_wire.nina) that
+# NXDesktop#drain_messages decodes into the same window/focus/input model.
+class NXDesktop
+  invariant geometry_positive: @width > 0 && @height > 14
+  invariant selection_bounded: @selected_icon >= -1 && @selected_icon < @icons.length
+
+  def initialize(width, height)
+    @width = width
+    @height = height
+    @dirty_full = true
+    @dirty_x = 0
+    @dirty_y = 0
+    @dirty_w = 0
+    @dirty_h = 0
+    @canvas = nil
+    @quit_requested = false
+    @typed = ""
+    @selected_icon = -1
+    @prev_buttons = 0
+    @drag_id = -1
+    @drag_dx = 0
+    @drag_dy = 0
+    @icon_x = 12
+    @icon_y = 14
+    @icon_step = 52
+    @icons = [[0, "Workspace", 1], [1, "About", 2], [2, "Pong", 3], [4, "Trash", 0]]
+    @assets = NXAssetCache.new("assets/nxv")
+    @windows = []
+    @focused_id = -1
+    @port = -1
+    @client_port = -1
+    @client_name = ""
+    @msg = NXMsg.new
+    @rx_count = 0
+    @tx_count = 0
+    @protocol_errors = 0
+  end
+
+  def width
+    @width
+  end
+
+  def height
+    @height
+  end
+
+  def dirty
+    return @dirty_full || (@dirty_w > 0 && @dirty_h > 0)
+  end
+
+  def mark_clean
+    @dirty_full = false
+    @dirty_w = 0
+    @dirty_h = 0
+    true
+  end
+
+  # Union a damage rectangle into the pending repaint region. The repaint
+  # clips every primitive to this region (v0 stores one bounding rectangle).
+  def mark_dirty_rect(x, y, w, h)
+    if w <= 0 || h <= 0 || @dirty_full
+      return true
+    end
+    if @dirty_w <= 0 || @dirty_h <= 0
+      @dirty_x = x
+      @dirty_y = y
+      @dirty_w = w
+      @dirty_h = h
+      return true
+    end
+    nx0 = x
+    if nx0 > @dirty_x
+      nx0 = @dirty_x
+    end
+    ny0 = y
+    if ny0 > @dirty_y
+      ny0 = @dirty_y
+    end
+    nx1 = x + w
+    ox1 = @dirty_x + @dirty_w
+    if nx1 < ox1
+      nx1 = ox1
+    end
+    ny1 = y + h
+    oy1 = @dirty_y + @dirty_h
+    if ny1 < oy1
+      ny1 = oy1
+    end
+    @dirty_x = nx0
+    @dirty_y = ny0
+    @dirty_w = nx1 - nx0
+    @dirty_h = ny1 - ny0
+    true
+  end
+
+  def mark_icon_dirty(index)
+    if index < 0 || index >= @icons.length
+      return true
+    end
+    iy = @icon_y + index * @icon_step
+    mark_dirty_rect(@icon_x - 8, iy, 48, 50)
+    true
+  end
+
+  def mark_window_dirty(win)
+    if win == nil
+      return true
+    end
+    mark_dirty_rect(win.x, win.y, win.w, win.h)
+    true
+  end
+
+  def mark_focus_dirty(old_id, new_id)
+    if old_id >= 0
+      idx = window_index(old_id)
+      if idx >= 0
+        mark_window_dirty(@windows[idx])
+      end
+    end
+    if new_id >= 0
+      idx = window_index(new_id)
+      if idx >= 0
+        mark_window_dirty(@windows[idx])
+      end
+    end
+    true
+  end
+
+  def selected_icon
+    @selected_icon
+  end
+
+  def focused_id
+    @focused_id
+  end
+
+  def drag_id
+    @drag_id
+  end
+
+  def typed
+    @typed
+  end
+
+  def quit_requested
+    @quit_requested
+  end
+
+  def window_index(id)
+    i = 0
+    while i < @windows.length
+      if @windows[i].id == id
+        return i
+      end
+      i += 1
+    end
+    return -1
+  end
+
+  def window_x(id)
+    i = window_index(id)
+    if i < 0
+      return -1
+    end
+    return @windows[i].x
+  end
+
+  def window_y(id)
+    i = window_index(id)
+    if i < 0
+      return -1
+    end
+    return @windows[i].y
+  end
+
+  def window_visible(id)
+    i = window_index(id)
+    if i < 0
+      return false
+    end
+    return @windows[i].visible
+  end
+
+  def window_op_count(id)
+    i = window_index(id)
+    if i < 0
+      return 0
+    end
+    return @windows[i].body.count
+  end
+
+  def raise_window(idx)
+    if idx < 0 || idx >= @windows.length - 1
+      return true
+    end
+    win = @windows[idx]
+    i = idx
+    while i < @windows.length - 1
+      @windows[i] = @windows[i + 1]
+      i += 1
+    end
+    @windows[@windows.length - 1] = win
+    true
+  end
+
+  def top_visible_id
+    i = @windows.length - 1
+    while i >= 0
+      if @windows[i].visible
+        return @windows[i].id
+      end
+      i -= 1
+    end
+    return -1
+  end
+
+  def icon_at(px, py)
+    i = 0
+    while i < @icons.length
+      ix = @icon_x
+      iy = @icon_y + i * @icon_step
+      if px >= ix - 8 && px < ix + 40 && py >= iy && py < iy + 50
+        return i
+      end
+      i += 1
+    end
+    return -1
+  end
+
+  # Desktop icon kind -> .nxv asset name (procedural icon is the fallback).
+  def asset_name_for_kind(kind)
+    if kind == 0
+      return "folder"
+    elsif kind == 1
+      return "document"
+    elsif kind == 2
+      return "app"
+    elsif kind == 4
+      return "trash"
+    end
+    return ""
+  end
+
+  def assets
+    @assets
+  end
+
+  # --- Mach-shaped transport (server side) ---------------------------------
+
+  # Attach the server receive right (port allocated by mach_port_allocate and
+  # registered with mach_port_bootstrap_register).
+  def attach_port(port)
+    if port < 0
+      return false
+    end
+    @port = port
+    true
+  end
+
+  def port
+    @port
+  end
+
+  def client_port
+    @client_port
+  end
+
+  def client_name
+    @client_name
+  end
+
+  def received_count
+    @rx_count
+  end
+
+  def sent_count
+    @tx_count
+  end
+
+  def protocol_errors
+    @protocol_errors
+  end
+
+  def send_to_client(writer)
+    if @client_port < 0
+      return false
+    end
+    payload = writer.finish()
+    if payload == nil
+      return false
+    end
+    if mach_msg_send(@client_port, payload)
+      @tx_count += 1
+      return true
+    end
+    false
+  end
+
+  def send_error(seq, code)
+    w = NXWireWriter.new
+    w.begin_message(@msg.error, seq)
+    w.put_int(code)
+    send_to_client(w)
+  end
+
+  def send_ack(seq, id, status)
+    w = NXWireWriter.new
+    w.begin_message(@msg.ack, seq)
+    w.put_int(id)
+    w.put_int(status)
+    send_to_client(w)
+  end
+
+  def check_reader(r, seq)
+    if !r.ok
+      @protocol_errors += 1
+      send_error(seq, 400)
+      return false
+    end
+    true
+  end
+
+  # Drain every queued client request from the server port. Each message is
+  # decoded and applied to the window server model; replies and events are
+  # sent to the client's reply port.
+  def drain_messages
+    if @port < 0
+      return false
+    end
+    payload = mach_msg_receive(@port)
+    while payload != nil
+      @rx_count += 1
+      dispatch_message(payload)
+      payload = mach_msg_receive(@port)
+    end
+    true
+  end
+
+  def dispatch_message(payload)
+    r = NXWireReader.new(payload)
+    if !r.valid
+      @protocol_errors += 1
+      return false
+    end
+    id = r.msg_id
+    seq = r.seq
+    if id == @msg.hello
+      return handle_hello(r, seq)
+    elsif id == @msg.create_window
+      return handle_create_window(r, seq)
+    elsif id == @msg.move_window
+      return handle_move_window(r, seq)
+    elsif id == @msg.set_visible
+      return handle_set_visible(r, seq)
+    elsif id == @msg.raise_window
+      return handle_raise_window(r, seq)
+    elsif id == @msg.close_window
+      return handle_close_window(r, seq)
+    elsif id == @msg.focus_window
+      return handle_focus_window(r, seq)
+    elsif id == @msg.pointer
+      return handle_pointer_message(r)
+    elsif id == @msg.key
+      return handle_key_message(r, seq)
+    elsif id == @msg.text
+      return handle_text_message(r, seq)
+    end
+    @protocol_errors += 1
+    send_error(seq, 404)
+    false
+  end
+
+  def handle_hello(r, seq)
+    reply_port = r.read_int()
+    name = r.read_string()
+    if !check_reader(r, seq)
+      return false
+    end
+    if reply_port < 0
+      @protocol_errors += 1
+      send_error(seq, 422)
+      return false
+    end
+    @client_port = reply_port
+    @client_name = name
+    w = NXWireWriter.new
+    w.begin_message(@msg.hello_ack, seq)
+    w.put_int(1)
+    w.put_int(@width)
+    w.put_int(@height)
+    send_to_client(w)
+    true
+  end
+
+  def handle_create_window(r, seq)
+    id = r.read_int()
+    title = r.read_string()
+    x = r.read_int()
+    y = r.read_int()
+    w = r.read_int()
+    h = r.read_int()
+    visible = r.read_int()
+    focused = r.read_int()
+    op_count = r.read_int()
+    if !check_reader(r, seq)
+      return false
+    end
+    if op_count < 0 || op_count > 64 || id < 0 || w <= 0 || h <= 0
+      @protocol_errors += 1
+      send_error(seq, 422)
+      return false
+    end
+    if window_index(id) >= 0
+      @protocol_errors += 1
+      send_error(seq, 409)
+      return false
+    end
+    list = NXDList.new
+    i = 0
+    while i < op_count
+      code = r.read_int()
+      if code == 1
+        ox = r.read_int()
+        oy = r.read_int()
+        ow = r.read_int()
+        oh = r.read_int()
+        cr = r.read_int()
+        cg = r.read_int()
+        cb = r.read_int()
+        ca = r.read_int()
+        list.add_fill(ox, oy, ow, oh, cr, cg, cb, ca)
+      elsif code == 2
+        ox = r.read_int()
+        oy = r.read_int()
+        ow = r.read_int()
+        oh = r.read_int()
+        raised = r.read_int()
+        list.add_bevel(ox, oy, ow, oh, raised)
+      elsif code == 3
+        ox = r.read_int()
+        oy = r.read_int()
+        s = r.read_string()
+        scale = r.read_int()
+        cr = r.read_int()
+        cg = r.read_int()
+        cb = r.read_int()
+        ca = r.read_int()
+        list.add_text(ox, oy, s, scale, cr, cg, cb, ca)
+      elsif code == 4
+        kind = r.read_int()
+        ox = r.read_int()
+        oy = r.read_int()
+        selected = r.read_int()
+        list.add_icon(kind, ox, oy, selected)
+      elsif code == 5
+        asset_id = r.read_int()
+        ox = r.read_int()
+        oy = r.read_int()
+        scale = r.read_int()
+        list.add_picture(asset_id, ox, oy, scale)
+      else
+        @protocol_errors += 1
+        break
+      end
+      if !r.ok
+        break
+      end
+      i += 1
+    end
+    if !check_reader(r, seq)
+      return false
+    end
+    win = NXWindow.new(id, title, x, y, w, h, visible != 0, list)
+    @windows.push(win)
+    if focused != 0
+      @focused_id = id
+    end
+    if !@dirty_full
+      mark_window_dirty(win)
+    end
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.window_created, seq)
+    wr.put_int(id)
+    wr.put_int(1)
+    send_to_client(wr)
+    true
+  end
+
+  def handle_move_window(r, seq)
+    id = r.read_int()
+    x = r.read_int()
+    y = r.read_int()
+    if !check_reader(r, seq)
+      return false
+    end
+    idx = window_index(id)
+    if idx < 0
+      send_ack(seq, id, 0)
+      return true
+    end
+    win = @windows[idx]
+    mark_window_dirty(win)
+    win.set_position(x, y)
+    mark_window_dirty(win)
+    send_ack(seq, id, 1)
+    true
+  end
+
+  def handle_set_visible(r, seq)
+    id = r.read_int()
+    flag = r.read_int()
+    if !check_reader(r, seq)
+      return false
+    end
+    idx = window_index(id)
+    if idx < 0
+      send_ack(seq, id, 0)
+      return true
+    end
+    win = @windows[idx]
+    old_focus = @focused_id
+    win.set_visible(flag != 0)
+    if flag == 0 && @focused_id == id
+      @drag_id = -1
+      @focused_id = top_visible_id()
+    end
+    mark_window_dirty(win)
+    if old_focus != @focused_id
+      mark_focus_dirty(old_focus, @focused_id)
+    end
+    send_ack(seq, id, 1)
+    true
+  end
+
+  def handle_raise_window(r, seq)
+    id = r.read_int()
+    if !check_reader(r, seq)
+      return false
+    end
+    idx = window_index(id)
+    if idx < 0
+      send_ack(seq, id, 0)
+      return true
+    end
+    win = @windows[idx]
+    raise_window(idx)
+    mark_window_dirty(win)
+    send_ack(seq, id, 1)
+    true
+  end
+
+  def handle_close_window(r, seq)
+    id = r.read_int()
+    if !check_reader(r, seq)
+      return false
+    end
+    idx = window_index(id)
+    if idx < 0
+      send_ack(seq, id, 0)
+      return true
+    end
+    win = @windows[idx]
+    old_focus = @focused_id
+    win.set_visible(false)
+    @drag_id = -1
+    if @focused_id == id
+      @focused_id = top_visible_id()
+    end
+    mark_window_dirty(win)
+    if old_focus != @focused_id
+      mark_focus_dirty(old_focus, @focused_id)
+    end
+    send_ack(seq, id, 1)
+    true
+  end
+
+  def handle_focus_window(r, seq)
+    id = r.read_int()
+    if !check_reader(r, seq)
+      return false
+    end
+    idx = window_index(id)
+    if idx < 0
+      send_ack(seq, id, 0)
+      return true
+    end
+    win = @windows[idx]
+    old_focus = @focused_id
+    raise_window(idx)
+    @focused_id = id
+    if old_focus != id
+      mark_focus_dirty(old_focus, id)
+    end
+    mark_window_dirty(win)
+    send_ack(seq, id, 1)
+    true
+  end
+
+  def handle_pointer_message(r)
+    x = r.read_int()
+    y = r.read_int()
+    buttons = r.read_int()
+    if !r.ok || buttons < 0
+      @protocol_errors += 1
+      return false
+    end
+    handle_pointer(x, y, buttons)
+  end
+
+  def handle_key_message(r, seq)
+    key = r.read_int()
+    pressed = r.read_int()
+    if !r.ok
+      @protocol_errors += 1
+      return false
+    end
+    was_quit = @quit_requested
+    handle_key(key, pressed != 0)
+    if @quit_requested && !was_quit
+      w = NXWireWriter.new
+      w.begin_message(@msg.event_quit, seq)
+      send_to_client(w)
+    end
+    true
+  end
+
+  def handle_text_message(r, seq)
+    s = r.read_string()
+    if !r.ok
+      @protocol_errors += 1
+      return false
+    end
+    if !handle_text(s)
+      @protocol_errors += 1
+      return false
+    end
+    w = NXWireWriter.new
+    w.begin_message(@msg.event_text, seq)
+    w.put_string(s)
+    send_to_client(w)
+    true
+  end
+
+  # --- End Mach-shaped transport -------------------------------------------
+
+  def activate_icon(index)
+    target = @icons[index][2]
+    if target == 0
+      return true
+    end
+    idx = window_index(target)
+    if idx < 0
+      return false
+    end
+    win = @windows[idx]
+    old_focus = @focused_id
+    if !win.visible
+      win.set_visible(true)
+    end
+    raise_window(idx)
+    @focused_id = win.id
+    mark_focus_dirty(old_focus, win.id)
+    mark_window_dirty(win)
+    true
+  end
+
+  def press(x, y)
+    i = @windows.length - 1
+    while i >= 0
+      win = @windows[i]
+      if win.visible && win.contains(x, y)
+        if win.in_close(x, y)
+          win.set_visible(false)
+          @drag_id = -1
+          old_focus = @focused_id
+          @focused_id = top_visible_id()
+          mark_window_dirty(win)
+          if @focused_id >= 0 && @focused_id != old_focus
+            idx2 = window_index(@focused_id)
+            if idx2 >= 0
+              mark_window_dirty(@windows[idx2])
+            end
+          end
+          return true
+        end
+        old_focus = @focused_id
+        raise_window(i)
+        @focused_id = win.id
+        if win.in_title(x, y)
+          @drag_id = win.id
+          @drag_dx = x - win.x
+          @drag_dy = y - win.y
+        else
+          @drag_id = -1
+        end
+        if old_focus != win.id && old_focus >= 0
+          old_idx = window_index(old_focus)
+          if old_idx >= 0
+            mark_window_dirty(@windows[old_idx])
+          end
+        end
+        mark_window_dirty(win)
+        return true
+      end
+      i -= 1
+    end
+    icon = icon_at(x, y)
+    if icon >= 0
+      old_selected = @selected_icon
+      if @selected_icon == icon
+        @selected_icon = icon
+        activate_icon(icon)
+      else
+        @selected_icon = icon
+        mark_icon_dirty(old_selected)
+        mark_icon_dirty(icon)
+      end
+    else
+      old_selected = @selected_icon
+      @selected_icon = -1
+      mark_icon_dirty(old_selected)
+    end
+    return true
+  end
+
+  def drag_to(x, y)
+    if @drag_id < 0
+      return true
+    end
+    idx = window_index(@drag_id)
+    if idx < 0
+      return false
+    end
+    win = @windows[idx]
+    nx = x - @drag_dx
+    ny = y - @drag_dy
+    if nx < 0
+      nx = 0
+    end
+    if nx > @width - 24
+      nx = @width - 24
+    end
+    if ny < 0
+      ny = 0
+    end
+    if ny > @height - 30
+      ny = @height - 30
+    end
+    if win.x != nx || win.y != ny
+      mark_window_dirty(win)
+      win.set_position(nx, ny)
+      mark_window_dirty(win)
+    end
+    true
+  end
+
+  def handle_pointer(x, y, buttons)
+    require button_mask_valid: buttons >= 0
+    left = (buttons % 2) == 1
+    prev = (@prev_buttons % 2) == 1
+    if left && !prev
+      press(x, y)
+    elsif left && prev
+      drag_to(x, y)
+    elsif !left && prev
+      @drag_id = -1
+    end
+    @prev_buttons = buttons
+    true
+  end
+
+  def handle_key(key, pressed)
+    if pressed && key == 113
+      @quit_requested = true
+      return true
+    end
+    return false
+  end
+
+  def handle_text(s)
+    if value_type(s) != "string"
+      return false
+    end
+    if s.length <= 0
+      return true
+    end
+    if @typed.length + s.length <= 24
+      @typed = @typed + s
+      mark_dirty_rect(0, @height - 27, @width, 14)
+    end
+    true
+  end
+
+  def paint_window(c, win, active)
+    x = win.x
+    y = win.y
+    w = win.w
+    h = win.h
+    c.push_clip(x, y, w, h)
+    c.bevel(x, y, w, h, 1)
+    if active
+      c.fill(x + 2, y + 2, w - 4, 14, 222, 222, 222, 255)
+      c.fill(x + w - 22, y + 4, 1, 10, 130, 130, 130, 255)
+      c.fill(x + w - 19, y + 4, 1, 10, 130, 130, 130, 255)
+      c.fill(x + w - 16, y + 4, 1, 10, 130, 130, 130, 255)
+    else
+      c.fill(x + 2, y + 2, w - 4, 14, 176, 176, 176, 255)
+    end
+    c.bevel(x + 4, y + 4, 10, 10, 1)
+    c.fill(x + 7, y + 7, 4, 4, 40, 40, 40, 255)
+    title_w = win.title.length * 6 - 1
+    tx = x + (w - title_w) / 2
+    if active
+      c.text(tx, y + 6, win.title, 1, 10, 10, 10, 255)
+    else
+      c.text(tx, y + 6, win.title, 1, 70, 70, 70, 255)
+    end
+    c.fill(x + 2, y + 16, w - 4, 1, 78, 78, 78, 255)
+    c.fill(x + 2, y + 17, w - 4, 1, 255, 255, 255, 255)
+    c.fill(x + 2, y + 18, w - 4, h - 20, 212, 212, 212, 255)
+    c.push_clip(x + 2, y + 18, w - 4, h - 20)
+    win.body.paint(c, @assets, x + 2, y + 18)
+    c.pop_clip
+    c.pop_clip
+    true
+  end
+
+  def paint(surface)
+    require surface_present: surface != nil
+    # The canvas wraps the caller's surface so the same Bytes are drawn.
+    if @canvas == nil
+      @canvas = NXCanvas.new(surface)
+    end
+    c = @canvas
+    if @dirty_full
+      c.reset_clip
+    else
+      c.set_clip(@dirty_x, @dirty_y, @dirty_w, @dirty_h)
+    end
+    c.fill(0, 0, @width, @height, 34, 54, 66, 255)
+    row = 4
+    while row < @height - 14
+      c.fill(0, row, @width, 1, 38, 60, 73, 255)
+      row += 8
+    end
+    i = 0
+    while i < @icons.length
+      entry = @icons[i]
+      ix = @icon_x
+      iy = @icon_y + i * @icon_step
+      selected = 0
+      if i == @selected_icon
+        selected = 1
+      end
+      bitmap = @assets.bitmap_by_name(asset_name_for_kind(entry[0]))
+      if bitmap != nil
+        c.draw_bitmap(bitmap, ix, iy, 1)
+        if selected == 1
+          c.frame(ix - 2, iy - 2, 36, 36, 1, 255, 255, 255, 255)
+        end
+      else
+        c.icon(entry[0], ix, iy, selected)
+      end
+      label = entry[1]
+      tw = label.length * 6 - 1
+      tx = ix + 16 - tw / 2
+      if selected == 1
+        c.fill(tx - 2, iy + 35, tw + 4, 11, 255, 255, 255, 255)
+        c.text(tx, iy + 37, label, 1, 10, 10, 10, 255)
+      else
+        c.text(tx, iy + 37, label, 1, 240, 240, 240, 255)
+      end
+      i += 1
+    end
+    i = 0
+    while i < @windows.length
+      win = @windows[i]
+      if win.visible
+        active = 0
+        if win.id == @focused_id
+          active = 1
+        end
+        paint_window(c, win, active)
+      end
+      i += 1
+    end
+    if @typed.length > 0
+      bar_w = (@typed.length + 7) * 6 + 6
+      c.fill(4, @height - 27, bar_w, 12, 12, 12, 16, 255)
+      c.frame(4, @height - 27, bar_w, 12, 1, 255, 220, 80, 255)
+      c.text(8, @height - 25, "typed: " + @typed, 1, 255, 220, 80, 255)
+    end
+    c.fill(0, @height - 14, @width, 14, 18, 18, 22, 255)
+    c.fill(0, @height - 14, @width, 1, 90, 104, 116, 255)
+    c.text(6, @height - 11, "NeXS31 - drag titlebar, click icon, q quits", 1, 200, 210, 218, 255)
+    @dirty_full = false
+    @dirty_w = 0
+    @dirty_h = 0
+    true
+  end
+end
