@@ -9,6 +9,11 @@
 # Body fields are signed 32-bit little-endian integers ("int") and
 # strings ("str" = u32 byte length + raw bytes).
 #
+# Since v0.13, NXClient appends its reply_port as an optional trailing int to
+# every c->s request so a server with several clients can route each reply or
+# event back to the sender. Raw NXWireWriter messages (wire fixtures, tests)
+# may omit it; the server then falls back to the most recent hello reply port.
+#
 # Message ids (NXMsg methods):
 #   1  hello            c->s  int reply_port, str client_name
 #   2  hello_ack        s->c  int version, int width, int height

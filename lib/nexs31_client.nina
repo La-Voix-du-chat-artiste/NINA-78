@@ -46,6 +46,12 @@ class NXClient
   end
 
   def send_writer(w, seq)
+    # v0.13: trailer with the reply port lets a multi-client server route the
+    # reply/event to this client instead of the last hello port. hello already
+    # carries it in its body; handlers simply ignore the duplicate trailer.
+    if !w.put_int(@reply_port)
+      return -1
+    end
     payload = w.finish()
     if payload == nil
       return -1

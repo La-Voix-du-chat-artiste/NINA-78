@@ -482,8 +482,10 @@ class NXDesktop
     @windows = []
     @focused_id = -1
     @port = -1
+    @clients = []
     @client_port = -1
     @client_name = ""
+    @window_ports = []
     @msg = NXMsg.new
     @rx_count = 0
     @tx_count = 0
@@ -723,6 +725,33 @@ class NXDesktop
     @client_name
   end
 
+  def client_count
+    @clients.length
+  end
+
+  def client_port_at(index)
+    if index < 0 || index >= @clients.length
+      return -1
+    end
+    @clients[index][0]
+  end
+
+  def client_name_at(index)
+    if index < 0 || index >= @clients.length
+      return ""
+    end
+    @clients[index][1]
+  end
+
+  # Reply port of the client that created window `id`, or -1 when unknown.
+  def window_owner(id)
+    idx = window_index(id)
+    if idx < 0 || idx >= @window_ports.length
+      return -1
+    end
+    @window_ports[idx]
+  end
+
   def received_count
     @rx_count
   end
@@ -735,34 +764,72 @@ class NXDesktop
     @protocol_errors
   end
 
-  def send_to_client(writer)
-    if @client_port < 0
+  def send_to_port(port, writer)
+    if port < 0
       return false
     end
     payload = writer.finish()
     if payload == nil
       return false
     end
-    if mach_msg_send(@client_port, payload)
+    if mach_msg_send(port, payload)
       @tx_count += 1
       return true
     end
     false
   end
 
-  def send_error(seq, code)
+  # Legacy/default route: most recent hello reply port.
+  def send_to_client(writer)
+    send_to_port(@client_port, writer)
+  end
+
+  def send_error_to(port, seq, code)
     w = NXWireWriter.new
     w.begin_message(@msg.error, seq)
     w.put_int(code)
-    send_to_client(w)
+    send_to_port(port, w)
   end
 
-  def send_ack(seq, id, status)
+  def send_error(seq, code)
+    send_error_to(@client_port, seq, code)
+  end
+
+  def send_ack_to(port, seq, id, status)
     w = NXWireWriter.new
     w.begin_message(@msg.ack, seq)
     w.put_int(id)
     w.put_int(status)
-    send_to_client(w)
+    send_to_port(port, w)
+  end
+
+  def send_ack(seq, id, status)
+    send_ack_to(@client_port, seq, id, status)
+  end
+
+  # v0.13: client requests end with an optional sender reply_port int.
+  # Legacy raw messages without the trailer fall back to the last hello port.
+  def sender_port(r)
+    if r.remaining >= 4
+      p = r.read_int()
+      if r.ok && p >= 0
+        return p
+      end
+    end
+    @client_port
+  end
+
+  def register_client(port, name)
+    i = 0
+    while i < @clients.length
+      if @clients[i][0] == port
+        @clients[i] = [port, name]
+        return true
+      end
+      i += 1
+    end
+    @clients.push([port, name])
+    true
   end
 
   def check_reader(r, seq)
@@ -837,12 +904,13 @@ class NXDesktop
     end
     @client_port = reply_port
     @client_name = name
+    register_client(reply_port, name)
     w = NXWireWriter.new
     w.begin_message(@msg.hello_ack, seq)
     w.put_int(1)
     w.put_int(@width)
     w.put_int(@height)
-    send_to_client(w)
+    send_to_port(reply_port, w)
     true
   end
 
@@ -862,11 +930,6 @@ class NXDesktop
     if op_count < 0 || op_count > 64 || id < 0 || w <= 0 || h <= 0
       @protocol_errors += 1
       send_error(seq, 422)
-      return false
-    end
-    if window_index(id) >= 0
-      @protocol_errors += 1
-      send_error(seq, 409)
       return false
     end
     list = NXDList.new
@@ -924,8 +987,15 @@ class NXDesktop
     if !check_reader(r, seq)
       return false
     end
+    sender = sender_port(r)
+    if window_index(id) >= 0
+      @protocol_errors += 1
+      send_error_to(sender, seq, 409)
+      return false
+    end
     win = NXWindow.new(id, title, x, y, w, h, visible != 0, list)
     @windows.push(win)
+    @window_ports.push(sender)
     if focused != 0
       @focused_id = id
     end
@@ -936,7 +1006,7 @@ class NXDesktop
     wr.begin_message(@msg.window_created, seq)
     wr.put_int(id)
     wr.put_int(1)
-    send_to_client(wr)
+    send_to_port(sender, wr)
     true
   end
 
@@ -947,16 +1017,17 @@ class NXDesktop
     if !check_reader(r, seq)
       return false
     end
+    sender = sender_port(r)
     idx = window_index(id)
     if idx < 0
-      send_ack(seq, id, 0)
+      send_ack_to(sender, seq, id, 0)
       return true
     end
     win = @windows[idx]
     mark_window_dirty(win)
     win.set_position(x, y)
     mark_window_dirty(win)
-    send_ack(seq, id, 1)
+    send_ack_to(sender, seq, id, 1)
     true
   end
 
@@ -966,9 +1037,10 @@ class NXDesktop
     if !check_reader(r, seq)
       return false
     end
+    sender = sender_port(r)
     idx = window_index(id)
     if idx < 0
-      send_ack(seq, id, 0)
+      send_ack_to(sender, seq, id, 0)
       return true
     end
     win = @windows[idx]
@@ -982,7 +1054,7 @@ class NXDesktop
     if old_focus != @focused_id
       mark_focus_dirty(old_focus, @focused_id)
     end
-    send_ack(seq, id, 1)
+    send_ack_to(sender, seq, id, 1)
     true
   end
 
@@ -991,15 +1063,16 @@ class NXDesktop
     if !check_reader(r, seq)
       return false
     end
+    sender = sender_port(r)
     idx = window_index(id)
     if idx < 0
-      send_ack(seq, id, 0)
+      send_ack_to(sender, seq, id, 0)
       return true
     end
     win = @windows[idx]
     raise_window(idx)
     mark_window_dirty(win)
-    send_ack(seq, id, 1)
+    send_ack_to(sender, seq, id, 1)
     true
   end
 
@@ -1008,9 +1081,10 @@ class NXDesktop
     if !check_reader(r, seq)
       return false
     end
+    sender = sender_port(r)
     idx = window_index(id)
     if idx < 0
-      send_ack(seq, id, 0)
+      send_ack_to(sender, seq, id, 0)
       return true
     end
     win = @windows[idx]
@@ -1024,7 +1098,7 @@ class NXDesktop
     if old_focus != @focused_id
       mark_focus_dirty(old_focus, @focused_id)
     end
-    send_ack(seq, id, 1)
+    send_ack_to(sender, seq, id, 1)
     true
   end
 
@@ -1033,9 +1107,10 @@ class NXDesktop
     if !check_reader(r, seq)
       return false
     end
+    sender = sender_port(r)
     idx = window_index(id)
     if idx < 0
-      send_ack(seq, id, 0)
+      send_ack_to(sender, seq, id, 0)
       return true
     end
     win = @windows[idx]
@@ -1046,7 +1121,7 @@ class NXDesktop
       mark_focus_dirty(old_focus, id)
     end
     mark_window_dirty(win)
-    send_ack(seq, id, 1)
+    send_ack_to(sender, seq, id, 1)
     true
   end
 
@@ -1068,12 +1143,13 @@ class NXDesktop
       @protocol_errors += 1
       return false
     end
+    sender = sender_port(r)
     was_quit = @quit_requested
     handle_key(key, pressed != 0)
     if @quit_requested && !was_quit
       w = NXWireWriter.new
       w.begin_message(@msg.event_quit, seq)
-      send_to_client(w)
+      send_to_port(sender, w)
     end
     true
   end
@@ -1084,6 +1160,7 @@ class NXDesktop
       @protocol_errors += 1
       return false
     end
+    sender = sender_port(r)
     if !handle_text(s)
       @protocol_errors += 1
       return false
@@ -1091,7 +1168,7 @@ class NXDesktop
     w = NXWireWriter.new
     w.begin_message(@msg.event_text, seq)
     w.put_string(s)
-    send_to_client(w)
+    send_to_port(sender, w)
     true
   end
 

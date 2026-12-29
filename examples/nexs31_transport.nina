@@ -122,10 +122,70 @@ puts(desktop.protocol_errors)
 puts(client.error_count)
 puts(client.errors[client.error_count - 1][1])
 
-# Teardown: a receive right with an outstanding send right cannot be
-# destroyed; the client drops its send right first.
+# --- Multiple clients (v0.13) -------------------------------------------
+# A second client registers its own reply port; every NXClient request now
+# carries a trailing reply_port so replies and events route to the sender.
+client2 = NXClient.new("nexs31.test")
+desktop.drain_messages()
+client2.drain_replies()
+puts(client2.connected)
+puts(desktop.client_count)
+puts(desktop.client_port_at(0) == client.reply_port)
+puts(desktop.client_port_at(1) == client2.reply_port)
+puts(desktop.client_name_at(1))
+
+body2 = NXDList.new
+body2.add_fill(0, 0, 40, 20, 10, 20, 30, 255)
+client2.create_window(20, "Second", 5, 6, 80, 60, true, false, body2)
+desktop.drain_messages()
+client2.drain_replies()
+puts(desktop.window_visible(20))
+puts(desktop.window_x(20))
+puts(desktop.window_op_count(20))
+puts(desktop.window_owner(20) == client2.reply_port)
+puts(client2.created_count)
+puts(client2.created[0][1])
+
+client2.move_window(20, 9, 10)
+desktop.drain_messages()
+client2.drain_replies()
+puts(desktop.window_x(20))
+puts(desktop.window_y(20))
+puts(client2.ack_count)
+
+# A request from the first client is acknowledged to that sender even
+# though the window belongs to client2; ownership is unchanged.
+client.move_window(20, 12, 14)
+desktop.drain_messages()
+client.drain_replies()
+client2.drain_replies()
+puts(desktop.window_x(20))
+puts(desktop.window_owner(20) == client2.reply_port)
+puts(client.ack_count)
+puts(client2.ack_count)
+
+# Typed echo goes only to the client that posted the text.
+client2.post_text("yo")
+desktop.drain_messages()
+client2.drain_replies()
+puts(client2.typed)
+puts(client.typed)
+
+client2.focus_window(20)
+desktop.drain_messages()
+client2.drain_replies()
+puts(desktop.focused_id)
+client2.close_window(20)
+desktop.drain_messages()
+client2.drain_replies()
+puts(desktop.window_visible(20))
+puts(client2.ack_count)
+
+# Teardown: a receive right with outstanding send rights cannot be
+# destroyed; both clients drop their send rights first.
 puts(mach_port_destroy(server_port))
 puts(client.close)
+puts(client2.close)
 puts(mach_port_destroy(server_port))
 
 # Unknown bootstrap service: client still closes cleanly.
@@ -138,3 +198,5 @@ puts(desktop.received_count)
 puts(desktop.sent_count)
 puts(client.tx_count)
 puts(client.rx_count)
+puts(client2.tx_count)
+puts(client2.rx_count)

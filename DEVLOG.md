@@ -1748,3 +1748,38 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `docs/nexs31_agent_notes.md`, `README.md` en v0.12. Non-claims :
   `NXAsset#raster_rect` semi-transparent et repli texte toujours en NINA,
   pas de HAL S31/`esp-emu`, QEMU `virt` seulement.
+
+## NeXS31 — serveur multi-clients et routage par expéditeur (v0.13, 2026-12-29)
+
+- `NXClient#send_writer` ajoute désormais le port de réponse du client en
+  entier optionnel en fin de chaque requête c→s (`lib/nexs31_wire.nina`
+  documenté) ; les messages bruts `NXWireWriter` (fixture de 82 octets,
+  tests d'erreur) restent valides et retombent sur le dernier port hello.
+- `NXDesktop` gagne un registre de clients `@clients` (`[reply_port, name]`) et
+  un propriétaire par fenêtre `@window_ports` : `client_count`,
+  `client_port_at(i)`, `client_name_at(i)`, `window_owner(id)`. Chaque
+  handler lit `sender_port(r)` après ses champs et répond via
+  `send_to_port` / `send_ack_to` / `send_error_to` (les réponses `ack`,
+  `window_created`, `error`, `event_text`, `event_quit` vont à l'expéditeur
+  de la requête ; `hello_ack` va au `reply_port` du hello). Le hello enregistre
+  ou remplace l'entrée du même port ; la fermeture d'un client ne
+  désenregistre pas encore son entrée (pas de message disconnect).
+- `examples/nexs31_transport.nina` étendu (43 → **69 lignes**) : deuxième
+  `NXClient` concurrent, enregistrement, création de la fenêtre 20, `move`
+  client2, `move` croisé par client1 (ack routé à client1, propriété
+  inchangée), écho texte routé uniquement à client2, focus/close par client2,
+  teardown avec deux droits d'envoi. Compteurs : serveur 22 rx / 20 tx,
+  client1 14 tx / 14 rx, client2 6 tx / 6 rx. `tests/run_nexs31_transport.sh`
+  mis à jour (69 lignes attendues).
+- Effet RV32 : transcript hôte/cible **181 lignes** sur `rv32ima/ilp32` et
+  `rv32imafc/ilp32f` ; transport 53 774 → **86 385 pas VM** ; desktop borné
+  335 760 → **339 790 pas VM** (+4 030, 11 lignes de résumé et 8 hachages de
+  frames inchangés) ; `surf565` 860 → 869 pas ; `rv32_gfx` 1213/`22c8a912`,
+  `gfx565` 121/`1ef86d63`, golden CRCs hôte (dummy + cocoa) inchangés. ELF
+  test ≈ 665 Kio texte / ≈ 2.67 Mio BSS.
+- Docs : `docs/nexs31.md` (registre clients, protocole, compteurs, non-claims
+  disconnect/damage ack restants), `docs/rv32_target.md` (transcript complet
+  régénéré), `docs/nexs31_agent_notes.md`, `README.md`, `DEVLOG.md` en v0.13.
+  Non-claims : pas de transport inter-processus, pas de nettoyage à la
+  déconnexion, pas d'ack de damage, pas de HAL S31/`esp-emu`, QEMU `virt`
+  seulement.
