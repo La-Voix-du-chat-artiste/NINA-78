@@ -77,6 +77,25 @@ bool sp_surface_text_rgb565(uint8_t *pixels, size_t pixels_len, int32_t stride,
                             size_t font_len, int32_t scale, uint8_t r,
                             uint8_t g, uint8_t b, uint8_t a);
 
+/* GFXFont#draw cell renderer: one-line ASCII text starting at (x, y) with
+ * cell_width x cell_height cells (raw pixel writes at col*cell_w/5,
+ * row*cell_h/7 for lit 5x7 glyph bits, no wrap/scroll; used by the wrapped
+ * draw loop per character and by its simple-line fast path). */
+bool sp_surface_text_cells_rgba(uint8_t *pixels, size_t pixels_len,
+                                int32_t stride, int32_t width, int32_t height,
+                                int32_t x, int32_t y, const uint8_t *text,
+                                size_t text_len, const uint8_t *font,
+                                size_t font_len, int32_t cell_w,
+                                int32_t cell_h, uint8_t r, uint8_t g,
+                                uint8_t b, uint8_t a);
+bool sp_surface_text_cells_rgb565(uint8_t *pixels, size_t pixels_len,
+                                  int32_t stride, int32_t width,
+                                  int32_t height, int32_t x, int32_t y,
+                                  const uint8_t *text, size_t text_len,
+                                  const uint8_t *font, size_t font_len,
+                                  int32_t cell_w, int32_t cell_h, uint8_t r,
+                                  uint8_t g, uint8_t b, uint8_t a);
+
 /* Even-odd polygon scanline fill with pixel-centre sampling, 1/1024 fixed
  * point (Ruby floor division), source-over composite into a tight RGBA8888
  * bitmap (width * height * 4 bytes). */

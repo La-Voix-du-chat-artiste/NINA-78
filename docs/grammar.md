@@ -585,16 +585,17 @@ d'exactement un octet ; il est utilisé par le rendu de glyphes, car
 backend headless et les non-claims macOS/Tab5/cible sont dans
 `docs/graphics.md` et `docs/limitations.md`.
 
-### Opérations de surface natives (NeXS31 v0.18)
+### Opérations de surface natives (NeXS31 v0.19)
 
-Huit builtins supplémentaires sans récepteur permettent aux bibliothèques
+Dix builtins supplémentaires sans récepteur permettent aux bibliothèques
 `lib/gfx.nina`, `lib/nexs31.nina` et `lib/nexs31_assets.nina` de sortir les
 boucles pixel par pixel de NINA. Ils ne changent pas les sept opérations
 `NINA_GFX_*` : sur l'hôte ils sont implémentés en C dans `src/surface.c`
 (aucune allocation) ; sur la VM `.nbc` RV32 ils appellent les noyaux
-assembleur `rv32_fill_rect`, `rv32_fill_rgb565`, `rv32_blit_rgba`,
-`rv32_blit_rgb565` et `rv32_raster_poly` (`rv32_ref_*` sur le build hôte de
-référence), avec les mêmes sémantiques que les boucles NINA d'origine.
+assembleur `rv32_fill_rect`, `rv32_fill_rect_blend`, `rv32_fill_rgb565`,
+`rv32_blit_rgba`, `rv32_blit_rgb565` et `rv32_raster_poly` (`rv32_ref_*` sur
+le build hôte de référence), avec les mêmes sémantiques que les boucles NINA
+d'origine.
 
 | Builtin | Effet |
 |---|---|
@@ -606,6 +607,8 @@ référence), avec les mêmes sémantiques que les boucles NINA d'origine.
 | `surface_text_rgba(bytes, stride, width, height, clip_x, clip_y, clip_w, clip_h, x, y, text, font_data, scale, r, g, b, a)` | dessine du texte ASCII avec les glyphes 5×7 encodés dans `font_data` (665 octets, 95 glyphes `'0'..'O'` = masques 0..31), avance `6*scale`, blocs `scale×scale` clippés, octets `r,g,b,a` écrits tels quels (pas de mélange alpha) ; appelé par `NXCanvas#text` sur surface RGBA8888 |
 | `surface_text_rgb565(bytes, stride, width, height, clip_x, clip_y, clip_w, clip_h, x, y, text, font_data, scale, r, g, b, a)` | même dessin de texte dans une surface RGB565 little-endian (pixel `(r>>3)<<11 \| (g>>2)<<5 \| (b>>3)`, `a` ignoré) ; appelé par `NXCanvas#text` sur surface bpp 2 |
 | `surface_raster_poly(bytes, width, height, xs, ys, r, g, b, a)` | remplit un polygone even-odd par scanlines (échantillonnage centre pixel, points fixes 1/1024, division plancher Ruby, composite source-over) dans un bitmap RGBA8888 serré `width*height*4` ; 3 à 64 sommets (limite `|coords| ≤ 256` sur cible RV32) |
+| `surface_text_cells_rgba(bytes, stride, width, height, x, y, text, font_data, cell_width, cell_height, r, g, b, a)` | rend `text` (une ligne ASCII, sans retour à la ligne) avec les cellules `cell_width×cell_height` de `GFXFont#draw` : glyphe 5×7 de `font_data` (665 octets), pixel allumé en `(x + i*cell_width + col*cell_width/5, y + row*cell_height/7)` écrit brut `r,g,b,a` (pas de mélange), clippé aux bornes de la surface ; appelé par `GFXFont#draw` sur surface RGBA8888 |
+| `surface_text_cells_rgb565(bytes, stride, width, height, x, y, text, font_data, cell_width, cell_height, r, g, b, a)` | même rendu de cellules dans une surface RGB565 little-endian (pixel `(r>>3)<<11 \| (g>>2)<<5 \| (b>>3)`, `a` ignoré) ; appelé par `GFXFont#draw` sur surface bpp 2 |
 
 Ces builtins lèvent `SP_ERR_TYPE` sur un argument mal typé et
 `SP_ERR_LIMIT` pour un nombre de sommets hors 3..64 ou un `font_data` de
@@ -613,10 +616,12 @@ moins de 665 octets. `GFXSurface#fill_rect` utilise `surface_fill_rgba`
 (bpp 4) ou `surface_fill_rgb565` (bpp 2), `NXCanvas#draw_bitmap` utilise
 `surface_blit_rgba`/`surface_blit_rgb565`, `NXAsset#raster_poly` utilise
 `surface_raster_poly`, `NXCanvas#text` utilise `surface_text_rgba` (bpp 4) ou
-`surface_text_rgb565` (bpp 2) via `GFXFont#data`, et `NXAsset#raster_rect`
-utilise `surface_fill_rgba` pour les rectangles opaques (`a >= 255`) ou
-`surface_rect_rgba` pour `0 < a < 255` (plus de boucle pixel NINA). Le chemin
-présent RV32 est décrit dans `docs/rv32_target.md`.
+`surface_text_rgb565` (bpp 2) via `GFXFont#data`, `GFXFont#draw` utilise
+`surface_text_cells_rgba`/`surface_text_cells_rgb565` pour son chemin rapide
+ligne simple et par caractère (repli sur la boucle NINA `glyph` sinon), et
+`NXAsset#raster_rect` utilise `surface_fill_rgba` pour les rectangles opaques
+(`a >= 255`) ou `surface_rect_rgba` pour `0 < a < 255` (plus de boucle pixel
+NINA). Le chemin présent RV32 est décrit dans `docs/rv32_target.md`.
 
 ### Adaptateur Mach hôte (transport NeXS31)
 

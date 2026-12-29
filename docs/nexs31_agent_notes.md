@@ -1,9 +1,9 @@
-# NeXS31 — notes for future agents (v0.18 handoff)
+# NeXS31 — notes for future agents (v0.19 handoff)
 
 Status snapshot: `NeXS31` branch on top of NINA-78 master. Host implementation
 is complete through v0.3 (SDL3 window server + vector asset cache + Mach-shaped
 client/server transport); RV32 bare-metal target profile is complete through
-v0.18 (assembly kernels incl. blended RGBA rect fill, Mach adapter with host
+v0.19 (assembly kernels incl. blended RGBA rect fill, Mach adapter with host
 POSIX shared-memory cross-process backend + multi-client window server with
 disconnect cleanup + resize/scroll + opt-in damage ack, NINA `.nbc` VM
 running the real NeXS31 transport probe and the bounded desktop render in
@@ -12,8 +12,9 @@ and RGB565 present paths
 are routed through an `Rv32Surface` and the fill/blit/copy kernels; native
 NINA-visible surface builtins `surface_fill_rgba`/`surface_rect_rgba`/
 `surface_fill_rgb565`/`surface_blit_rgba`/`surface_blit_rgb565`/
-`surface_raster_poly`/`surface_text_rgba`/`surface_text_rgb565` are backed by
-the same kernels on target and by `src/surface.c` on host). Read `docs/nexs31.md` (host),
+`surface_raster_poly`/`surface_text_rgba`/`surface_text_rgb565`/
+`surface_text_cells_rgba`/`surface_text_cells_rgb565` are backed by the same
+kernels on target and by `src/surface.c` on host). Read `docs/nexs31.md` (host),
 `docs/rv32_target.md` (RV32) and
 `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md` (combined discovery + coding
 plan archive) for the *what/why*.
@@ -72,7 +73,7 @@ Expected highlights:
   `examples/nexs31_mach_ipc.nina` ping/pong demo (`NINA78_MACH_SHM`), and
   `mach_test`/`mach_ipc_test` when present.
 - `run_rv32.sh`: `RV32 target checks: OK (rv32ima/ilp32 + rv32imafc/ilp32f
-  ELFs, 225 transcript lines, parity with host)`; builds and runs both ABIs
+  ELFs, 235 transcript lines, parity with host)`; builds and runs both ABIs
   under QEMU `virt`; compares target transcript bit-for-bit with host
   reference build (so the asm present/surface kernels are diffed against
   `rv32_ref_*`, including the 27 kernel parity cases: `fill.*`,
@@ -81,7 +82,7 @@ Expected highlights:
   outputs against host `NINA-78 run` for `rv32_sum` (`63`, 276 steps),
   `rv32_objects` (12 lines, 213 steps), `nexs31_transport` (109 lines, 156223
   steps), `rv32_gfx` (7 lines, 1213 steps), `rv32_gfx565` (7 lines, 121
-  steps) and `rv32_surface565` (19 lines, 890 steps); prints `gfx frames=1` /
+  steps) and `rv32_surface565` (29 lines, 1987 steps); prints `gfx frames=1` /
   `gfx frame=0 hash=22c8a912` and `gfx565 frames=1` / `gfx565 frame=0
   hash=1ef86d63`; runs the embedded `nexs31_desktop.nbc` with
   `args()` = `["--bounded", "14"]` and requires the 11-line host summary
@@ -193,13 +194,13 @@ Expected highlights:
   `nbc_gfx_out` are 4-byte aligned because the assembly blit uses word
   loads/stores on opaque RGBA pixels. BSS is ~2.75 MiB (1 MiB VM heap +
   1.17 MiB GFX output buffer + `NbcObj` table sized for 40 ivars/object +
-  stack/buffers), text ~725 KiB (the `rv32_surface565` blob embeds the
-  `nexs31` classes for `NXCanvas#text`; the transport/desktop blobs grew with
-  the v0.13–v0.18 multi-client, disconnect, resize/scroll, damage and blended
-  rect support). The transport probe creates a 320x240 GFXSurface (307,200 bytes) for
+  stack/buffers), text ~738 KiB (the `rv32_surface565` blob embeds the
+  `nexs31`/`gfx` classes for `NXCanvas#text`/`GFXFont#draw`; the
+  transport/desktop blobs grew with the v0.13–v0.18 multi-client, disconnect,
+  resize/scroll, damage and blended rect support). The transport probe creates a 320x240 GFXSurface (307,200 bytes) for
   its damage paints; it fits in the 1 MiB bump heap. Add embedded files in
   `tests/run_rv32.sh` if the VM needs more.
-- **Native surface builtins (v0.9–v0.18)**: `surface_fill_rgba` (opaque raw
+- **Native surface builtins (v0.9–v0.19)**: `surface_fill_rgba` (opaque raw
   write), `surface_rect_rgba` (same 12 args; clipped NXBitmap#put source-over
   composite, target `rv32_fill_rect_blend`), and
   `surface_fill_rgb565` (12 args: bytes, stride, w, h, x, y, w, h, r, g, b,
@@ -212,16 +213,19 @@ Expected highlights:
   Target VM: `target/rv32/rv32_nbc.c` validates arguments like
   `src/surface.c` and calls `rv32_fill_rect`/`rv32_fill_rect_blend`/
   `rv32_fill_rgb565`/`rv32_blit_rgba`/`rv32_blit_rgb565`/`rv32_raster_poly`
+  plus `rv32_fill_rect`/`rv32_fill_rgb565` 1x1 per `GFXFont#draw` cell pixel
   (macros alias to
   `rv32_ref_*` on the host reference build, so transcript parity checks asm
   vs C reference). Libs call them from `GFXSurface#fill_rect` (RGBA8888 and
   RGB565), `NXCanvas#draw_bitmap` (RGBA and RGB565) and `NXAsset#raster_poly`
   (count 3..64; fallback NINA loop below that range). All
   `NXAsset#raster_rect` (opaque via `surface_fill_rgba`, partial alpha via
-  `surface_rect_rgba` since v0.18) and both `NXCanvas#text` pixel formats are
-  native since v0.11/v0.12. Only the defensive `NXCanvas#text` fallback
-  (font data != 665 bytes) and the `GFXFont#draw` cell renderer remain as
-  NINA text loops. Blit/fill stride validation
+  `surface_rect_rgba` since v0.18), both `NXCanvas#text` pixel formats
+  (v0.11/v0.12) and `GFXFont#draw` (`surface_text_cells_rgba` /
+  `surface_text_cells_rgb565`, 14 args, single-line fast path and per-char
+  wrapped loop, since v0.19) are native. Only the defensive `NXCanvas#text`
+  fallback (font data != 665 bytes) and the `GFXFont#draw` fallback glyph
+  loop remain as NINA text loops. Blit/fill stride validation
   uses 4 bytes/pixel for RGBA and 2 bytes/pixel for RGB565 (a v0.9
   unit-test catch). `surface_text_rgba(bytes, stride, w, h, clip_x, clip_y,
   clip_w, clip_h, x, y, text, font_data, scale, r, g, b, a)` (17 args, raised
@@ -235,7 +239,9 @@ Expected highlights:
   `surface_text_rgb565` (same 17 args, alpha ignored, `rv32_fill_rgb565` per
   scaled glyph block on target; host `sp_surface_text_rgb565`); see above
   for `NXAsset#raster_rect` (`a >= 255` → `surface_fill_rgba`, `0 < a < 255`
-  → `surface_rect_rgba`). All builtins
+  → `surface_rect_rgba`); `GFXFont#draw` calls `surface_text_cells_rgba` /
+  `surface_text_cells_rgb565` (clipped raw cell pixels, 665-byte font data
+  required, host `sp_surface_text_cells_*`). All builtins
   must be listed in `src/resolve.c` `is_builtin_name` and the table in
   `src/builtins.c`; they are NINA-level builtins and do **not** change the
   seven `NINA_GFX_*` host backend calls. The polygon kernel assumes
@@ -279,10 +285,11 @@ Expected highlights:
 ## Next steps (roadmap)
 
 1. **Remaining NINA pixel path**: only the defensive `NXCanvas#text` fallback
-   (font data != 665 bytes) and the `GFXFont#draw` cell renderer used by
-   `GFXSurface#text`/`GFX#text` still run as NINA loops (desktop is now
-   342,269 VM steps; RGBA8888/RGB565 text and all `NXAsset#raster_rect`
-   rects are native since v0.11/v0.12/v0.18).
+   (font data != 665 bytes) and the `GFXFont#draw` fallback glyph loop
+   (wrapping/scrolling lines, non-665-byte font) still run as NINA loops
+   (desktop is still 342,269 VM steps; RGBA8888/RGB565 text,
+   `GFXFont#draw` cells and all `NXAsset#raster_rect` rects are native since
+   v0.11/v0.12/v0.18/v0.19).
 2. **ESP32-S31 HAL backend** behind `Rv32Surface`/kernel ABI (fbdev, PPA,
    2D-DMA, LCD panel) when a Linux image or `esp-emu` is available; add
    `esp-emu` scripted CI.

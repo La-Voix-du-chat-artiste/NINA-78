@@ -304,6 +304,97 @@ bool sp_surface_text_rgb565(uint8_t *pixels, size_t pixels_len, int32_t stride,
     return true;
 }
 
+static bool surface_text_cells_common(uint8_t *pixels, size_t pixels_len,
+                                      int32_t stride, int32_t width,
+                                      int32_t height, int32_t x, int32_t y,
+                                      const uint8_t *text, size_t text_len,
+                                      const uint8_t *font, size_t font_len,
+                                      int32_t cell_w, int32_t cell_h, uint8_t r,
+                                      uint8_t g, uint8_t b, uint8_t a,
+                                      bool rgb565)
+{
+    size_t i;
+    int64_t bpp = rgb565 ? 2 : 4;
+    uint32_t packed = (((uint32_t)r >> 3) << 11) |
+                      (((uint32_t)g >> 2) << 5) | ((uint32_t)b >> 3);
+    uint8_t lo = (uint8_t)(packed & 0xFFu);
+    uint8_t hi = (uint8_t)((packed >> 8) & 0xFFu);
+
+    if (pixels == NULL || width <= 0 || height <= 0 ||
+        (int64_t)stride < (int64_t)width * bpp || cell_w <= 0 || cell_h <= 0 ||
+        font == NULL || font_len < 665u || (text == NULL && text_len > 0) ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)pixels_len) {
+        return false;
+    }
+    for (i = 0; i < text_len; i++) {
+        int code = (int)text[i];
+        int base;
+        int row;
+
+        if (code < 32 || code > 126) {
+            continue;
+        }
+        base = (code - 32) * 7;
+        for (row = 0; row < 7; row++) {
+            int mask = (int)font[base + row] - 48;
+            int col;
+
+            for (col = 0; col < 5; col++) {
+                int64_t px, py;
+                uint8_t *p;
+
+                if ((mask / (16 >> col)) % 2 != 1) {
+                    continue;
+                }
+                px = (int64_t)x + (int64_t)i * cell_w +
+                     ((int64_t)col * cell_w) / 5;
+                py = (int64_t)y + ((int64_t)row * cell_h) / 7;
+                if (px < 0 || px >= width || py < 0 || py >= height) {
+                    continue;
+                }
+                p = pixels + (size_t)py * (size_t)stride +
+                    (size_t)px * (size_t)bpp;
+                if (rgb565) {
+                    p[0] = lo;
+                    p[1] = hi;
+                } else {
+                    p[0] = r;
+                    p[1] = g;
+                    p[2] = b;
+                    p[3] = a;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool sp_surface_text_cells_rgba(uint8_t *pixels, size_t pixels_len,
+                                int32_t stride, int32_t width, int32_t height,
+                                int32_t x, int32_t y, const uint8_t *text,
+                                size_t text_len, const uint8_t *font,
+                                size_t font_len, int32_t cell_w,
+                                int32_t cell_h, uint8_t r, uint8_t g,
+                                uint8_t b, uint8_t a)
+{
+    return surface_text_cells_common(pixels, pixels_len, stride, width, height,
+                                     x, y, text, text_len, font, font_len,
+                                     cell_w, cell_h, r, g, b, a, false);
+}
+
+bool sp_surface_text_cells_rgb565(uint8_t *pixels, size_t pixels_len,
+                                  int32_t stride, int32_t width,
+                                  int32_t height, int32_t x, int32_t y,
+                                  const uint8_t *text, size_t text_len,
+                                  const uint8_t *font, size_t font_len,
+                                  int32_t cell_w, int32_t cell_h, uint8_t r,
+                                  uint8_t g, uint8_t b, uint8_t a)
+{
+    return surface_text_cells_common(pixels, pixels_len, stride, width, height,
+                                     x, y, text, text_len, font, font_len,
+                                     cell_w, cell_h, r, g, b, a, true);
+}
+
 static bool surface_blit_common(uint8_t *dst, size_t dst_len, int32_t stride,
                                 int32_t dst_width, int32_t dst_height,
                                 int32_t clip_x, int32_t clip_y, int32_t clip_w,

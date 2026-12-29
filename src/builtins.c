@@ -1117,6 +1117,69 @@ static bool fn_surface_text_rgb565(SpBuiltinCtx *x)
     return surface_text_builtin(x, true);
 }
 
+static bool surface_text_cells_builtin(SpBuiltinCtx *x, bool rgb565)
+{
+    const char *name = rgb565 ? "surface_text_cells_rgb565" :
+                                "surface_text_cells_rgba";
+    SpBytes *bytes = NULL;
+    SpString *text = NULL;
+    SpString *font = NULL;
+    int32_t stride, width, height, px, py, cell_w, cell_h;
+    uint8_t r, g, b, a;
+    bool ok;
+
+    if (!surface_bytes_arg(x, 0, &bytes, "surface_text_cells pixels") ||
+        !surface_i32_arg(x, 1, &stride, "surface_text_cells stride") ||
+        !surface_i32_arg(x, 2, &width, "surface_text_cells width") ||
+        !surface_i32_arg(x, 3, &height, "surface_text_cells height") ||
+        !surface_i32_arg(x, 4, &px, "surface_text_cells x") ||
+        !surface_i32_arg(x, 5, &py, "surface_text_cells y") ||
+        !sp_value_as_string(x->args[6], &text) || text == NULL ||
+        !sp_value_as_string(x->args[7], &font) || font == NULL) {
+        if (!x->diag->has_error) {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "%s attend Bytes, entiers, texte et font_data", name);
+        }
+        return false;
+    }
+    if (font->len < 665u) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "%s font_data trop court (665 octets attendus)", name);
+        return false;
+    }
+    if (!surface_i32_arg(x, 8, &cell_w, "surface_text_cells cell_width") ||
+        !surface_i32_arg(x, 9, &cell_h, "surface_text_cells cell_height") ||
+        !surface_byte_arg(x, 10, &r, "surface_text_cells red") ||
+        !surface_byte_arg(x, 11, &g, "surface_text_cells green") ||
+        !surface_byte_arg(x, 12, &b, "surface_text_cells blue") ||
+        !surface_byte_arg(x, 13, &a, "surface_text_cells alpha")) {
+        return false;
+    }
+    if (rgb565) {
+        ok = sp_surface_text_cells_rgb565(
+            bytes->data, bytes->len, stride, width, height, px, py,
+            (const uint8_t *)text->bytes, text->len,
+            (const uint8_t *)font->bytes, font->len, cell_w, cell_h, r, g, b, a);
+    } else {
+        ok = sp_surface_text_cells_rgba(
+            bytes->data, bytes->len, stride, width, height, px, py,
+            (const uint8_t *)text->bytes, text->len,
+            (const uint8_t *)font->bytes, font->len, cell_w, cell_h, r, g, b, a);
+    }
+    *x->out = sp_value_bool(ok);
+    return true;
+}
+
+static bool fn_surface_text_cells_rgba(SpBuiltinCtx *x)
+{
+    return surface_text_cells_builtin(x, false);
+}
+
+static bool fn_surface_text_cells_rgb565(SpBuiltinCtx *x)
+{
+    return surface_text_cells_builtin(x, true);
+}
+
 static bool surface_blit_builtin(SpBuiltinCtx *x, bool rgb565)
 {
     SpBytes *dst = NULL;
@@ -6387,6 +6450,8 @@ static const SpBuiltinInfo k_builtins[] = {
     { "surface_fill_rgb565", 19, SP_RECV_NONE, 12, 12, fn_surface_fill_rgb565, NULL },
     { "surface_text_rgba", 17, SP_RECV_NONE, 17, 17, fn_surface_text_rgba, NULL },
     { "surface_text_rgb565", 19, SP_RECV_NONE, 17, 17, fn_surface_text_rgb565, NULL },
+    { "surface_text_cells_rgba", 23, SP_RECV_NONE, 14, 14, fn_surface_text_cells_rgba, NULL },
+    { "surface_text_cells_rgb565", 25, SP_RECV_NONE, 14, 14, fn_surface_text_cells_rgb565, NULL },
     { "surface_blit_rgba", 17, SP_RECV_NONE, 14, 14, fn_surface_blit_rgba, NULL },
     { "surface_blit_rgb565", 19, SP_RECV_NONE, 14, 14, fn_surface_blit_rgb565, NULL },
     { "surface_raster_poly", 19, SP_RECV_NONE, 9, 9, fn_surface_raster_poly, NULL },

@@ -1975,3 +1975,37 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `docs/nexs31_agent_notes.md`, `README.md`, `DEVLOG.md` en v0.18.
   Non-claims : pas de transport inter-processus sur RV32, pas de HAL
   S31/`esp-emu`, QEMU `virt` seulement.
+
+## NeXS31 — rendu natif des cellules de GFXFont#draw (v0.19, 2026-12-29)
+
+- Nouveaux builtins NINA `surface_text_cells_rgba` et
+  `surface_text_cells_rgb565` (14 args : bytes, stride, width, height, x, y,
+  text, font_data, cell_width, cell_height, r, g, b, a) : rendu brut des
+  cellules `cell_width×cell_height` de `GFXFont#draw` pour une ligne ASCII
+  (pixel allumé en `(x + i*cell_width + col*cell_width/5,
+  y + row*cell_height/7)` pour chaque bit 5×7 de `font_data`, glyphes
+  `(code-32)*7`, caractères non imprimables ignorés, clippé aux bornes de la
+  surface, `a` ignoré en RGB565). Hôte : `sp_surface_text_cells_rgba` /
+  `sp_surface_text_cells_rgb565` dans `src/surface.c` (aucune allocation) ;
+  VM cible : `surface_text_cells_builtin` dans `target/rv32/rv32_nbc.c` qui
+  appelle `rv32_fill_rect` / `rv32_fill_rgb565` 1×1 par pixel allumé ;
+  ajoutés à `src/builtins.c` (tables 14 args) et `src/resolve.c`.
+  `tests/unit/surface_test.c` ajoute `test_text_cells` (glyphe 'A' en
+  RGBA8888 et RGB565, stride invalide, font_data de 664 octets rejeté).
+- `lib/gfx.nina` : `GFXFont#draw` utilise les builtins natifs pour son chemin
+  rapide ligne simple (pas de LF/CR, `x + longueur*cell_width <= width`,
+  `y + cell_height <= height`, font 665 octets, bpp 2/4) et par caractère
+  dans la boucle de retour à la ligne / défilement ; le repli sur la boucle
+  NINA `glyph` reste pour les autres cas.
+- Effet RV32 : `examples/rv32_surface565.nina` étendu avec `GFXFont#draw("A")`
+  sur surfaces RGB565 et RGBA8888 12×8 (29 lignes, 890 → **1987 pas**) ;
+  transcript **235 lignes** sur `rv32ima/ilp32` et `rv32imafc/ilp32f` ;
+  transport 156 223 pas, desktop borné 342 269 pas et 8 hachages de frames
+  inchangés (`f34ac82c … 2352895c`), `rv32_gfx` 1213/`22c8a912`, `gfx565`
+  121/`1ef86d63`, `surf565` 1987 ; golden CRCs hôte inchangés (dummy +
+  cocoa). ELF test ≈ 738 Kio texte / ≈ 2.75 Mio BSS.
+- Docs : `docs/grammar.md` (dix builtins de surface), `docs/nexs31.md`,
+  `docs/rv32_target.md` (transcript régénéré), `docs/nexs31_agent_notes.md`,
+  `README.md`, `DEVLOG.md` en v0.19. Non-claims inchangés : pas de HAL
+  ESP32-S31/`esp-emu`, QEMU `virt` seulement, pas de transport
+  inter-processus RV32.

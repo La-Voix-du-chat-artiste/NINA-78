@@ -35,8 +35,9 @@
  *              operations `surface_fill_rgba`, `surface_rect_rgba`,
  *              `surface_fill_rgb565`,
  *              `surface_blit_rgba`, `surface_blit_rgb565`,
- *              `surface_raster_poly`, `surface_text_rgba` and
- *              `surface_text_rgb565` (glyph blocks via rv32_fill_rect /
+ *              `surface_raster_poly`, `surface_text_rgba`,
+ *              `surface_text_rgb565`, `surface_text_cells_rgba` and
+ *              `surface_text_cells_rgb565` (glyph blocks via rv32_fill_rect /
  *              rv32_fill_rgb565) calling the assembly kernels
  *              (rv32_fill_rect / rv32_fill_rgb565 / rv32_blit_rgba /
  *              rv32_blit_rgb565 / rv32_raster_poly); RGB565 presents clear
@@ -1013,6 +1014,92 @@ static int surface_fill565_builtin(const NbcVal *args, uint32_t argc,
     return 0;
 }
 
+static int surface_text_cells_builtin(const NbcVal *args, uint32_t argc,
+                                      NbcVal *out, int rgb565)
+{
+    NbcBytes *b;
+    int32_t stride, width, height, x, y, cell_w, cell_h, r, g, bcol, a;
+    uint32_t pixel;
+    Rv32Surface surf;
+    uint32_t i;
+
+    if (argc != 14u || args[0].tag != NT_BYTES || args[0].ptr == 0 ||
+        args[6].tag != NT_STR || args[7].tag != NT_STR) {
+        return -14;
+    }
+    b = (NbcBytes *)args[0].ptr;
+    if (surface_i32(args, 1u, &stride) != 0 ||
+        surface_i32(args, 2u, &width) != 0 ||
+        surface_i32(args, 3u, &height) != 0 ||
+        surface_i32(args, 4u, &x) != 0 ||
+        surface_i32(args, 5u, &y) != 0 ||
+        surface_i32(args, 8u, &cell_w) != 0 ||
+        surface_i32(args, 9u, &cell_h) != 0 ||
+        surface_byte(args, 10u, &r) != 0 ||
+        surface_byte(args, 11u, &g) != 0 ||
+        surface_byte(args, 12u, &bcol) != 0 ||
+        surface_byte(args, 13u, &a) != 0) {
+        return -14;
+    }
+    if (args[7].s == 0 || args[7].slen < 665u ||
+        (args[6].s == 0 && args[6].slen > 0)) {
+        return -14;
+    }
+    if (b->data == 0 || width <= 0 || height <= 0 || cell_w <= 0 ||
+        cell_h <= 0 || (int64_t)stride < (int64_t)width * (rgb565 ? 2 : 4) ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)b->len) {
+        *out = val_bool(0);
+        return 0;
+    }
+    surf.pixels = b->data;
+    surf.pitch = stride;
+    surf.width = width;
+    surf.height = height;
+    surf.clip_x = 0;
+    surf.clip_y = 0;
+    surf.clip_w = width;
+    surf.clip_h = height;
+    pixel = ((uint32_t)r >> 3) << 11 | ((uint32_t)g >> 2) << 5 |
+            ((uint32_t)bcol >> 3);
+    for (i = 0; i < args[6].slen; i++) {
+        int code = (int)(unsigned char)args[6].s[i];
+        int base;
+        int row;
+
+        if (code < 32 || code > 126) {
+            continue;
+        }
+        base = (code - 32) * 7;
+        for (row = 0; row < 7; row++) {
+            int mask = (int)(unsigned char)args[7].s[base + row] - 48;
+            int col;
+
+            for (col = 0; col < 5; col++) {
+                int64_t px, py;
+
+                if ((mask / (16 >> col)) % 2 != 1) {
+                    continue;
+                }
+                px = (int64_t)x + (int64_t)i * cell_w +
+                     ((int64_t)col * cell_w) / 5;
+                py = (int64_t)y + ((int64_t)row * cell_h) / 7;
+                if (px < 0 || px >= width || py < 0 || py >= height) {
+                    continue;
+                }
+                if (rgb565) {
+                    rv32_fill_rgb565(&surf, (int32_t)px, (int32_t)py, 1, 1,
+                                     pixel);
+                } else {
+                    rv32_fill_rect(&surf, (int32_t)px, (int32_t)py, 1, 1,
+                                   RV32_RGBA(r, g, bcol, a));
+                }
+            }
+        }
+    }
+    *out = val_bool(1);
+    return 0;
+}
+
 static int surface_rect_builtin(const NbcVal *args, uint32_t argc,
                                 NbcVal *out)
 {
@@ -1596,6 +1683,12 @@ static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
         }
         if (name_is(vm, sym, "surface_text_rgb565", 19)) {
             return surface_text_builtin(args, argc, out, 1);
+        }
+        if (name_is(vm, sym, "surface_text_cells_rgba", 23)) {
+            return surface_text_cells_builtin(args, argc, out, 0);
+        }
+        if (name_is(vm, sym, "surface_text_cells_rgb565", 25)) {
+            return surface_text_cells_builtin(args, argc, out, 1);
         }
         if (name_is(vm, sym, "surface_blit_rgba", 17)) {
             return surface_blit_builtin(args, argc, out, 0);
