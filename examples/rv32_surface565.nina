@@ -1,0 +1,16 @@
+# RV32 target-profile surface_fill_rgb565 sample (v0.10): GFXSurface with
+# bytes_per_pixel = 2 (RGB565, stride 8, capacity 32), fill a 2x2 rectangle
+# and print the packed little-endian bytes plus the unpacked pixel.
+require "lib/gfx.nina"
+surface = GFXSurface.new(4, 4, 8, 2, 32)
+puts(surface.fill_rect(1, 1, 2, 2, 255, 128, 64, 255))
+puts(surface.bytes[0])
+puts(surface.bytes[1])
+puts(surface.bytes[10])
+puts(surface.bytes[11])
+puts(surface.bytes[12])
+puts(surface.bytes[13])
+pixel = surface.get_pixel(1, 1)
+puts(pixel[0])
+puts(pixel[1])
+puts(pixel[2])

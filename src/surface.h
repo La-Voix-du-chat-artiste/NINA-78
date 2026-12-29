@@ -22,6 +22,12 @@ bool sp_surface_fill_rgba(uint8_t *pixels, size_t pixels_len, int32_t stride,
                           int32_t width, int32_t height, int32_t x, int32_t y,
                           int32_t w, int32_t h, uint32_t rgba);
 
+/* Clipped opaque RGB565 rectangle fill; each pixel is the packed little-endian
+ * RGB565 value (alpha is not stored, matching GFXSurface#fill_rect bpp==2). */
+bool sp_surface_fill_rgb565(uint8_t *pixels, size_t pixels_len, int32_t stride,
+                            int32_t width, int32_t height, int32_t x, int32_t y,
+                            int32_t w, int32_t h, uint32_t rgb565);
+
 /* RGBA8888 bitmap -> RGBA8888 surface, integer scale, clipped to
  * [clip_x, clip_x+clip_w) x [clip_y, clip_y+clip_h), source-over blend. */
 bool sp_surface_blit_rgba(uint8_t *dst, size_t dst_len, int32_t dst_stride,

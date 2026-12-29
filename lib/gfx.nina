@@ -130,6 +130,9 @@ class GFXSurface
     if @bytes_per_pixel == 4
       return surface_fill_rgba(@bytes, @stride, @width, @height, x, y, w, h, r, g, b, a)
     end
+    if @bytes_per_pixel == 2
+      return surface_fill_rgb565(@bytes, @stride, @width, @height, x, y, w, h, r, g, b, a)
+    end
     # Validate once and write directly. Calling set_pixel for every pixel
     # allocates a method frame per pixel in the monotone hosted arena.
     pixel = 0

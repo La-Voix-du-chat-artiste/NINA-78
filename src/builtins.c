@@ -996,6 +996,35 @@ static bool fn_surface_fill_rgba(SpBuiltinCtx *x)
     return true;
 }
 
+static bool fn_surface_fill_rgb565(SpBuiltinCtx *x)
+{
+    SpBytes *bytes = NULL;
+    int32_t stride, width, height, px, py, w, h;
+    uint8_t r, g, b, a;
+    uint32_t pixel;
+
+    if (!surface_bytes_arg(x, 0, &bytes, "surface_fill_rgb565 pixels") ||
+        !surface_i32_arg(x, 1, &stride, "surface_fill_rgb565 stride") ||
+        !surface_i32_arg(x, 2, &width, "surface_fill_rgb565 width") ||
+        !surface_i32_arg(x, 3, &height, "surface_fill_rgb565 height") ||
+        !surface_i32_arg(x, 4, &px, "surface_fill_rgb565 x") ||
+        !surface_i32_arg(x, 5, &py, "surface_fill_rgb565 y") ||
+        !surface_i32_arg(x, 6, &w, "surface_fill_rgb565 w") ||
+        !surface_i32_arg(x, 7, &h, "surface_fill_rgb565 h") ||
+        !surface_byte_arg(x, 8, &r, "surface_fill_rgb565 red") ||
+        !surface_byte_arg(x, 9, &g, "surface_fill_rgb565 green") ||
+        !surface_byte_arg(x, 10, &b, "surface_fill_rgb565 blue") ||
+        !surface_byte_arg(x, 11, &a, "surface_fill_rgb565 alpha")) {
+        return false;
+    }
+    (void)a; /* RGB565 stores no alpha; kept for GFXSurface#fill_rect parity */
+    pixel = ((uint32_t)r >> 3) << 11 | ((uint32_t)g >> 2) << 5 |
+            ((uint32_t)b >> 3);
+    *x->out = sp_value_bool(sp_surface_fill_rgb565(
+        bytes->data, bytes->len, stride, width, height, px, py, w, h, pixel));
+    return true;
+}
+
 static bool surface_blit_builtin(SpBuiltinCtx *x, bool rgb565)
 {
     SpBytes *dst = NULL;
@@ -6262,6 +6291,7 @@ static const SpBuiltinInfo k_builtins[] = {
     /* NeXS31 native surface operations (src/surface.h; RV32 kernels on
      * target). Same semantics as the original NINA loops. */
     { "surface_fill_rgba", 17, SP_RECV_NONE, 12, 12, fn_surface_fill_rgba, NULL },
+    { "surface_fill_rgb565", 19, SP_RECV_NONE, 12, 12, fn_surface_fill_rgb565, NULL },
     { "surface_blit_rgba", 17, SP_RECV_NONE, 14, 14, fn_surface_blit_rgba, NULL },
     { "surface_blit_rgb565", 19, SP_RECV_NONE, 14, 14, fn_surface_blit_rgb565, NULL },
     { "surface_raster_poly", 19, SP_RECV_NONE, 9, 9, fn_surface_raster_poly, NULL },

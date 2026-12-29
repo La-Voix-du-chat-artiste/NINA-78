@@ -1,15 +1,15 @@
-# NeXS31 — notes for future agents (v0.9 handoff)
+# NeXS31 — notes for future agents (v0.10 handoff)
 
 Status snapshot: `NeXS31` branch on top of NINA-78 master. Host implementation
 is complete through v0.3 (SDL3 window server + vector asset cache + Mach-shaped
 client/server transport); RV32 bare-metal target profile is complete through
-v0.9 (assembly kernels, Mach adapter, NINA `.nbc` VM running the real NeXS31
+v0.10 (assembly kernels, Mach adapter, NINA `.nbc` VM running the real NeXS31
 transport probe and the bounded desktop render with host-identical frame
-hashes under QEMU, RGBA8888 present routed through an `Rv32Surface` and the
-`rv32_fill_rect` + `rv32_blit_rgba` kernels, and native NINA-visible surface
-builtins `surface_fill_rgba`/`surface_blit_rgba`/`surface_blit_rgb565`/
-`surface_raster_poly` backed by the same kernels on target and by
-`src/surface.c` on host). Read `docs/nexs31.md` (host),
+hashes under QEMU; both RGBA8888 and RGB565 present paths are routed through
+an `Rv32Surface` and the fill/blit/copy kernels; native NINA-visible surface
+builtins `surface_fill_rgba`/`surface_fill_rgb565`/`surface_blit_rgba`/
+`surface_blit_rgb565`/`surface_raster_poly` are backed by the same kernels on
+target and by `src/surface.c` on host). Read `docs/nexs31.md` (host),
 `docs/rv32_target.md` (RV32) and
 `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md` (combined discovery + coding
 plan archive) for the *what/why*.
@@ -25,7 +25,7 @@ plan archive) for the *what/why*.
 | SDL3 host backend | `src/gfx_sdl.c`, `tests/native_gfx_sdl.c`, `docs/sdl_contracts.md` |
 | Native surface ops (host fallback) | `src/surface.h`, `src/surface.c`, `tests/unit/surface_test.c` (builtins in `src/builtins.c`, whitelist in `src/resolve.c`) |
 | RV32 target | `target/rv32/` (`start.S`, `link.ld`, `uart.c`, `string.c`, `compat/string.h`, `rv32_kernels.S`, `rv32_ref.c`, `rv32_int64.c`, `rv32_nbc.c`, `rv32_main.c`, `host_io.c`, `rv32.h`) |
-| RV32 examples/blobs | `examples/rv32_sum.nina`, `examples/rv32_objects.nina`, `examples/rv32_gfx.nina`, `tools/bin2blob.py`, `tools/files2blob.py` |
+| RV32 examples/blobs | `examples/rv32_sum.nina`, `examples/rv32_objects.nina`, `examples/rv32_gfx.nina`, `examples/rv32_gfx565.nina`, `examples/rv32_surface565.nina`, `tools/bin2blob.py`, `tools/files2blob.py` |
 | Gates | `tests/run_graphics_sdl.sh`, `tests/run_nexs31.sh`, `tests/run_nexs31_transport.sh`, `tests/run_rv32.sh`, `tests/unit/mach_test.c`, `tests/unit/surface_test.c` |
 | Marketing image | `assets/NeXS31.png` (referenced at the top of `README.md`) |
 | Plan archive | `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md` |
@@ -64,14 +64,17 @@ Expected highlights:
 - `run_nexs31_transport.sh`: 43 probe lines; server 15 rx / 13 tx, client
   13 tx / 13 rx; also runs `mach_test` when present.
 - `run_rv32.sh`: `RV32 target checks: OK (rv32ima/ilp32 + rv32imafc/ilp32f
-  ELFs, 119 transcript lines, parity with host)`; builds and runs both ABIs
+  ELFs, 146 transcript lines, parity with host)`; builds and runs both ABIs
   under QEMU `virt`; compares target transcript bit-for-bit with host
-  reference build (so the asm present kernels are diffed against
-  `rv32_ref_*`); checks `.nbc` outputs against host `NINA-78 run` for
-  `rv32_sum` (`63`, 276 steps), `rv32_objects` (12 lines, 213 steps),
-  `nexs31_transport` (43 lines, 53773 steps) and `rv32_gfx` (7 lines, 1213
-  steps); prints `gfx frames=1` / `gfx frame=0 hash=22c8a912` for the 4x4
-  composite present case; runs the embedded `nexs31_desktop.nbc` with
+  reference build (so the asm present/surface kernels are diffed against
+  `rv32_ref_*`, including the 23 kernel parity cases: `fill.*`, `fill565.*`,
+  `copy565.*`, `blit_rgba.*`, `blit_565.*`, `pack`, `poly.*`); checks `.nbc`
+  outputs against host `NINA-78 run` for `rv32_sum` (`63`, 276 steps),
+  `rv32_objects` (12 lines, 213 steps), `nexs31_transport` (43 lines, 53773
+  steps), `rv32_gfx` (7 lines, 1213 steps), `rv32_gfx565` (7 lines, 121
+  steps) and `rv32_surface565` (10 lines, 433 steps); prints `gfx frames=1` /
+  `gfx frame=0 hash=22c8a912` and `gfx565 frames=1` / `gfx565 frame=0
+  hash=1ef86d63`; runs the embedded `nexs31_desktop.nbc` with
   `args()` = `["--bounded", "14"]` and requires the 11-line host summary
   (`13, 8, false, 0, 1, 140, 88, false, ok, true, true`, 6,271,869 steps)
   plus the 8 frame hashes `f34ac82c 07530713 51226575 a243b7bb 727ffcb4
@@ -129,34 +132,39 @@ Expected highlights:
   `fn_gfx_present`, accepts full-frame/tight-pitch RGBA8888 presents only,
   clears the static `nbc_gfx_out` `Rv32Surface` via `rv32_fill_rect`, uploads
   via `rv32_blit_rgba`, then hashes the output's RGB bytes into
-  `rv32_gfx_frame_hashes[]`/`rv32_gfx_frame_count`; RGB565 sessions are
-  expanded and hashed directly; `gfx_poll` always nil, `gfx_now_ns`/
-  `gfx_sleep_ns` virtual clock, `gfx_close`, `gfx_error`); `exit(code)`
-  returns `-27`. `nbc_heap` and `nbc_gfx_out` are 4-byte aligned because the
-  assembly blit uses word loads/stores on opaque RGBA pixels. BSS is
-  ~2.66 MiB (1 MiB VM heap + 1.17 MiB GFX output buffer + stack/buffers),
-  text ~458 KiB. Add embedded files in `tests/run_rv32.sh` if the VM needs
-  more.
-- **Native surface builtins (v0.9)**: `surface_fill_rgba(bytes, stride, width,
-  height, x, y, w, h, r, g, b, a)`, `surface_blit_rgba`/`surface_blit_rgb565`
-  (14 args: dst bytes, stride, w, h, clip_x, clip_y, clip_w, clip_h, src
-  bytes, src_w, src_h, x, y, scale) and `surface_raster_poly(bytes, w, h,
-  xs, ys, r, g, b, a)`. Host: `src/surface.c` (no allocation; golden CRCs
-  prove bit-exactness with the old NINA loops). Target VM:
-  `target/rv32/rv32_nbc.c` validates arguments like `src/surface.c` and calls
-  `rv32_fill_rect`/`rv32_blit_rgba`/`rv32_blit_rgb565`/`rv32_raster_poly`
-  (macros alias to `rv32_ref_*` on the host reference build, so transcript
-  parity checks asm vs C reference). Libs call them from
-  `GFXSurface#fill_rect` (RGBA8888 only), `NXCanvas#draw_bitmap` (RGBA and
-  RGB565) and `NXAsset#raster_poly` (count 3..64; fallback NINA loop below
-  that range). RGB565 `fill_rect`, NXCanvas text glyphs and `raster_rect`
-  still use NINA loops. Blit stride validation uses 4 bytes/pixel for RGBA
-  and 2 bytes/pixel for RGB565 (a v0.9 unit-test catch). The four builtins
-  must be listed in `src/resolve.c` `is_builtin_name` and the table in
-  `src/builtins.c`; they are NINA-level builtins and do **not** change the
-  seven `NINA_GFX_*` host backend calls. The polygon kernel assumes
-  |coords| ≤ 256; host `surface.c` uses int64 intermediates (parity holds
-  for the documented target range).
+  `rv32_gfx_frame_hashes[]`/`rv32_gfx_frame_count`; RGB565 sessions use an
+  RGB565 output surface: `rv32_fill_rgb565` background, `rv32_copy_rgb565`
+  full-frame upload, then hash the output expanded to RGB; `gfx_poll` always
+  nil, `gfx_now_ns`/`gfx_sleep_ns` virtual clock, `gfx_close`, `gfx_error`);
+  `exit(code)` returns `-27`. Full-frame presents only (no resize path on
+  target); RGBA8888 requires tight `width*4` source pitch (no stride field in
+  `Rv32Bitmap`), RGB565 accepts any `pitch >= width*2`. `nbc_heap` and
+  `nbc_gfx_out` are 4-byte aligned because the assembly blit uses word
+  loads/stores on opaque RGBA pixels. BSS is ~2.67 MiB (1 MiB VM heap +
+  1.17 MiB GFX output buffer + stack/buffers), text ~517 KiB. Add embedded
+  files in `tests/run_rv32.sh` if the VM needs more.
+- **Native surface builtins (v0.9/v0.10)**: `surface_fill_rgba` and
+  `surface_fill_rgb565` (12 args: bytes, stride, w, h, x, y, w, h, r, g, b,
+  a; RGB565 ignores a and packs r5/g6/b5 little-endian), `surface_blit_rgba`/
+  `surface_blit_rgb565` (14 args: dst bytes, stride, w, h, clip_x, clip_y,
+  clip_w, clip_h, src bytes, src_w, src_h, x, y, scale) and
+  `surface_raster_poly(bytes, w, h, xs, ys, r, g, b, a)`. Host:
+  `src/surface.c` (no allocation; golden CRCs prove bit-exactness with the
+  old NINA loops for RGBA8888; `surface_test.c` covers RGB565 fill/blit).
+  Target VM: `target/rv32/rv32_nbc.c` validates arguments like
+  `src/surface.c` and calls `rv32_fill_rect`/`rv32_fill_rgb565`/
+  `rv32_blit_rgba`/`rv32_blit_rgb565`/`rv32_raster_poly` (macros alias to
+  `rv32_ref_*` on the host reference build, so transcript parity checks asm
+  vs C reference). Libs call them from `GFXSurface#fill_rect` (RGBA8888 and
+  RGB565), `NXCanvas#draw_bitmap` (RGBA and RGB565) and `NXAsset#raster_poly`
+  (count 3..64; fallback NINA loop below that range). NXCanvas text glyphs
+  and `NXAsset#raster_rect` still use NINA loops. Blit/fill stride validation
+  uses 4 bytes/pixel for RGBA and 2 bytes/pixel for RGB565 (a v0.9
+  unit-test catch). All builtins must be listed in `src/resolve.c`
+  `is_builtin_name` and the table in `src/builtins.c`; they are NINA-level
+  builtins and do **not** change the seven `NINA_GFX_*` host backend calls.
+  The polygon kernel assumes |coords| ≤ 256; host `surface.c` uses int64
+  intermediates (parity holds for the documented target range).
 - **Host `String#to_i` bug (fixed v0.7)**: `SpString.bytes` is not
   NUL-terminated; the old `strtol(s->bytes, ...)` read past the string and
   made `to_i` depend on arena garbage (visible only when running the desktop
@@ -172,7 +180,9 @@ Expected highlights:
   `--bounded 14` reference. Changing desktop visuals (text, colours, layout)
   changes both `tests/run_nexs31.sh` golden PPM `cksum`s and the 8 frame
   hashes in `tests/run_rv32.sh`; update both together.
-- **RV32 assembly kernels** (`target/rv32/rv32_kernels.S`): fill, RGBA blit
+- **RV32 assembly kernels** (`target/rv32/rv32_kernels.S`): RGBA fill, RGB565
+  fill (`sh` halfword stores), RGB565 source->RGB565 surface copy
+  (`rv32_copy_rgb565`, `lhu`/`sh`, used by format-1 present), RGBA blit
   (scaled/clipped/source-over, preserves dst alpha), RGB565 blit, RGBA→RGB565
   pack, polygon scanline rasteriser (even-odd, 1/1024 fixed point, Ruby floor
   division, source-over composite). Struct offsets in `target/rv32/rv32.h`
@@ -191,10 +201,9 @@ Expected highlights:
 
 ## Next steps (roadmap)
 
-1. **Remaining pixel paths**: RGB565-source present kernel (current RGB565
-   present only hashes the NINA Bytes) and, if profiling warrants it, native
-   fast paths for RGB565 `GFXSurface#fill_rect` and NXCanvas text glyphs
-   (still NINA loops; desktop is now 6.27M VM steps).
+1. **Remaining pixel path**: NXCanvas text glyph drawing (and
+   `NXAsset#raster_rect`) still run as NINA loops; add a native text/glyph op
+   only if profiling warrants it (desktop is now 6.27M VM steps).
 2. **ESP32-S31 HAL backend** behind `Rv32Surface`/kernel ABI (fbdev, PPA,
    2D-DMA, LCD panel) when a Linux image or `esp-emu` is available; add
    `esp-emu` scripted CI.

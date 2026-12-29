@@ -789,6 +789,7 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "gfx_error",
                                                /* NeXS31 native surface ops */
                                                "surface_fill_rgba",
+                                               "surface_fill_rgb565",
                                                "surface_blit_rgba",
                                                "surface_blit_rgb565",
                                                "surface_raster_poly",

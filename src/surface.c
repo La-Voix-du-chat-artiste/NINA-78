@@ -93,6 +93,34 @@ bool sp_surface_fill_rgba(uint8_t *pixels, size_t pixels_len, int32_t stride,
     return true;
 }
 
+bool sp_surface_fill_rgb565(uint8_t *pixels, size_t pixels_len, int32_t stride,
+                            int32_t width, int32_t height, int32_t x, int32_t y,
+                            int32_t w, int32_t h, uint32_t rgb565)
+{
+    int64_t row, col;
+    uint8_t lo = (uint8_t)(rgb565 & 0xFFu);
+    uint8_t hi = (uint8_t)((rgb565 >> 8) & 0xFFu);
+
+    if (pixels == NULL || width <= 0 || height <= 0 ||
+        (int64_t)stride < (int64_t)width * 2 || x < 0 || y < 0 || w < 0 ||
+        h < 0 || (int64_t)x + (int64_t)w > (int64_t)width ||
+        (int64_t)y + (int64_t)h > (int64_t)height ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)pixels_len) {
+        return false;
+    }
+    for (row = y; row < (int64_t)y + h; row++) {
+        uint8_t *p = pixels + (size_t)row * (size_t)stride +
+                     (size_t)x * 2u;
+
+        for (col = 0; col < w; col++) {
+            p[0] = lo;
+            p[1] = hi;
+            p += 2;
+        }
+    }
+    return true;
+}
+
 static bool surface_blit_common(uint8_t *dst, size_t dst_len, int32_t stride,
                                 int32_t dst_width, int32_t dst_height,
                                 int32_t clip_x, int32_t clip_y, int32_t clip_w,

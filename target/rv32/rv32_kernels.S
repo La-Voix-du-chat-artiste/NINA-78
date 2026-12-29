@@ -1,7 +1,10 @@
 # rv32_kernels.S — hand-written RV32IMA assembly kernels for NeXS31.
 #
-# Four hot paths ported from lib/nexs31.nina:
+# Hot paths ported from lib/nexs31.nina / lib/nexs31_assets.nina:
 #   rv32_fill_rect        — clipped opaque RGBA8888 rectangle fill
+#   rv32_fill_rgb565      — clipped opaque RGB565 rectangle fill
+#   rv32_copy_rgb565      — clipped RGB565 source -> RGB565 surface copy
+#                           (target present upload for format-1 sessions)
 #   rv32_blit_rgba        — RGBA8888 bitmap -> RGBA8888 surface, integer
 #                           scale, clip, source-over blend (sa==255 fast copy,
 #                           partial alpha blends RGB and keeps dst alpha)
@@ -102,6 +105,196 @@ rv32_fill_rect:
 .Lfill_ret:
     ret
     .size rv32_fill_rect, .-rv32_fill_rect
+
+# ---------------------------------------------------------------------------
+# void rv32_fill_rgb565(const Rv32Surface *s, int32_t x, int32_t y,
+#                       int32_t w, int32_t h, uint32_t rgb565)
+# a0=s, a1=x, a2=y, a3=w, a4=h, a5=rgb565 (low 16 bits stored little-endian)
+# ---------------------------------------------------------------------------
+    .globl rv32_fill_rgb565
+    .type rv32_fill_rgb565, @function
+rv32_fill_rgb565:
+    beqz a0, .Lfill565_ret
+    blez a3, .Lfill565_ret
+    blez a4, .Lfill565_ret
+    lw t0, 24(a0)              # clip_w
+    blez t0, .Lfill565_ret
+    lw t1, 28(a0)              # clip_h
+    blez t1, .Lfill565_ret
+
+    add t4, a1, a3             # x1 = x + w
+    lw t2, 16(a0)              # clip_x
+    add t5, t2, t0             # clip_x + clip_w
+    bgt t4, t5, .Lfill565_x1a
+    j .Lfill565_x1b
+.Lfill565_x1a:
+    mv t4, t5
+.Lfill565_x1b:
+    lw t5, 8(a0)               # surface width
+    ble t4, t5, .Lfill565_x0
+    mv t4, t5
+.Lfill565_x0:
+    bge a1, t2, .Lfill565_x0z
+    mv a1, t2
+.Lfill565_x0z:
+    bge a1, zero, .Lfill565_xcheck
+    mv a1, zero
+.Lfill565_xcheck:
+    ble t4, a1, .Lfill565_ret
+
+    add t5, a2, a4             # y1 = y + h
+    lw t2, 20(a0)              # clip_y
+    lw t6, 28(a0)              # clip_h
+    add t3, t2, t6
+    ble t5, t3, .Lfill565_y1b
+    mv t5, t3
+.Lfill565_y1b:
+    lw t3, 12(a0)              # surface height
+    ble t5, t3, .Lfill565_y0
+    mv t5, t3
+.Lfill565_y0:
+    bge a2, t2, .Lfill565_y0z
+    mv a2, t2
+.Lfill565_y0z:
+    bge a2, zero, .Lfill565_ysetup
+    mv a2, zero
+.Lfill565_ysetup:
+    ble t5, a2, .Lfill565_ret
+
+    sub t2, t4, a1             # count_x
+    sub t3, t5, a2             # count_y
+    lw t1, 4(a0)               # pitch
+    lw t0, 0(a0)               # pixels
+    mul t4, a2, t1
+    add t0, t0, t4             # + y0 * pitch
+    slli t4, a1, 1
+    add t0, t0, t4             # + x0 * 2
+
+.Lfill565_row:
+    mv t4, t0                  # column pointer
+    mv t5, t2                  # column count
+.Lfill565_col:
+    sh a5, 0(t4)
+    addi t4, t4, 2
+    addi t5, t5, -1
+    bnez t5, .Lfill565_col
+    add t0, t0, t1
+    addi t3, t3, -1
+    bnez t3, .Lfill565_row
+.Lfill565_ret:
+    ret
+    .size rv32_fill_rgb565, .-rv32_fill_rgb565
+
+# ---------------------------------------------------------------------------
+# void rv32_copy_rgb565(const Rv32Surface *s, const uint8_t *src,
+#                       int32_t src_pitch, int32_t x, int32_t y,
+#                       int32_t w, int32_t h)
+# a0=s, a1=src, a2=src_pitch, a3=x, a4=y, a5=w, a6=h
+# ---------------------------------------------------------------------------
+    .globl rv32_copy_rgb565
+    .type rv32_copy_rgb565, @function
+rv32_copy_rgb565:
+    addi sp, sp, -32
+    sw s0, 0(sp)
+    sw s1, 4(sp)
+    sw s2, 8(sp)
+    sw s3, 12(sp)
+    sw s4, 16(sp)
+    sw s5, 20(sp)
+    sw s6, 24(sp)
+    sw s7, 28(sp)
+    beqz a0, .Lcopy565_done
+    beqz a1, .Lcopy565_done
+    blez a5, .Lcopy565_done
+    blez a6, .Lcopy565_done
+    lw t0, 24(a0)              # clip_w
+    blez t0, .Lcopy565_done
+    lw t1, 28(a0)              # clip_h
+    blez t1, .Lcopy565_done
+    mv s5, a3                  # original x
+    mv s6, a4                  # original y
+
+    add t4, a3, a5             # x1 = x + w
+    lw t2, 16(a0)              # clip_x
+    add t5, t2, t0             # clip_x + clip_w
+    bgt t4, t5, .Lcopy565_x1a
+    j .Lcopy565_x1b
+.Lcopy565_x1a:
+    mv t4, t5
+.Lcopy565_x1b:
+    lw t5, 8(a0)               # surface width
+    ble t4, t5, .Lcopy565_x0
+    mv t4, t5
+.Lcopy565_x0:
+    bge a3, t2, .Lcopy565_x0z
+    mv a3, t2
+.Lcopy565_x0z:
+    bge a3, zero, .Lcopy565_xcheck
+    mv a3, zero
+.Lcopy565_xcheck:
+    ble t4, a3, .Lcopy565_done
+
+    add t5, a4, a6             # y1 = y + h
+    lw t2, 20(a0)              # clip_y
+    lw t6, 28(a0)              # clip_h
+    add t3, t2, t6
+    ble t5, t3, .Lcopy565_y1b
+    mv t5, t3
+.Lcopy565_y1b:
+    lw t3, 12(a0)              # surface height
+    ble t5, t3, .Lcopy565_y0
+    mv t5, t3
+.Lcopy565_y0:
+    bge a4, t2, .Lcopy565_y0z
+    mv a4, t2
+.Lcopy565_y0z:
+    bge a4, zero, .Lcopy565_ysetup
+    mv a4, zero
+.Lcopy565_ysetup:
+    ble t5, a4, .Lcopy565_done
+
+    sub s0, t4, a3             # count_x
+    sub s1, t5, a4             # count_y
+    lw s4, 4(a0)               # dst pitch
+    lw t0, 0(a0)               # dst pixels
+    mul t1, a4, s4
+    add t0, t0, t1             # dst + y0 * pitch
+    slli t1, a3, 1
+    add s3, t0, t1             # + x0 * 2
+    # src row = src + (y0 - y) * src_pitch + (x0 - x) * 2
+    sub t1, a4, s6
+    mul t1, t1, a2
+    add s2, a1, t1
+    sub t2, a3, s5
+    slli t2, t2, 1
+    add s2, s2, t2
+.Lcopy565_row:
+    mv t0, s2                  # source column pointer
+    mv t4, s3                  # destination column pointer
+    mv t5, s0                  # column count
+.Lcopy565_col:
+    lhu t6, 0(t0)
+    sh t6, 0(t4)
+    addi t0, t0, 2
+    addi t4, t4, 2
+    addi t5, t5, -1
+    bnez t5, .Lcopy565_col
+    add s2, s2, a2
+    add s3, s3, s4
+    addi s1, s1, -1
+    bnez s1, .Lcopy565_row
+.Lcopy565_done:
+    lw s0, 0(sp)
+    lw s1, 4(sp)
+    lw s2, 8(sp)
+    lw s3, 12(sp)
+    lw s4, 16(sp)
+    lw s5, 20(sp)
+    lw s6, 24(sp)
+    lw s7, 28(sp)
+    addi sp, sp, 32
+    ret
+    .size rv32_copy_rgb565, .-rv32_copy_rgb565
 
 # ---------------------------------------------------------------------------
 # void rv32_blit_rgba(const Rv32Surface *s, const Rv32Bitmap *bmp,

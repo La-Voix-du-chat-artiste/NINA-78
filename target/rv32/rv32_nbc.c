@@ -1,4 +1,4 @@
-/* rv32_nbc.c — NINA-78 bytecode (.nbc) target-profile VM for RV32 (v0.8).
+/* rv32_nbc.c — NINA-78 bytecode (.nbc) target-profile VM for RV32 (v0.10).
  *
  * Loads the same NBC1 container written by the host `NINA-78 compile
  * --bytecode`, validates all tables against the blob length and executes an
@@ -32,10 +32,13 @@
  *              the target profile), `gfx_now_ns`/`gfx_sleep_ns` (virtual
  *              monotonic clock advanced by sleeps), `gfx_close`, `gfx_error`
  *              (nil); `exit(code)` returns code -27; native surface
- *              operations `surface_fill_rgba`, `surface_blit_rgba`,
- *              `surface_blit_rgb565` and `surface_raster_poly` calling the
- *              assembly kernels (rv32_fill_rect / rv32_blit_rgba /
- *              rv32_blit_rgb565 / rv32_raster_poly).
+ *              operations `surface_fill_rgba`, `surface_fill_rgb565`,
+ *              `surface_blit_rgba`, `surface_blit_rgb565` and
+ *              `surface_raster_poly` calling the assembly kernels
+ *              (rv32_fill_rect / rv32_fill_rgb565 / rv32_blit_rgba /
+ *              rv32_blit_rgb565 / rv32_raster_poly); RGB565 presents clear
+ *              the output with rv32_fill_rgb565 and upload with
+ *              rv32_copy_rgb565.
  *   rejected : contracts/old/result opcodes, floats, decimals, hashes,
  *              blocks/SEND_BLOCK, actors, other builtins; heap/stack/
  *              call-depth/locals limits return negative codes.
@@ -780,10 +783,10 @@ static uint32_t gfx_hash_rgb565(const uint8_t *data, uint32_t pitch,
     return hash;
 }
 
-static void gfx_out_surface_init(uint32_t w, uint32_t h)
+static void gfx_out_surface_init(uint32_t w, uint32_t h, uint32_t bpp)
 {
     nbc_gfx_out_surface.pixels = nbc_gfx_out;
-    nbc_gfx_out_surface.pitch = (int32_t)(w * 4u);
+    nbc_gfx_out_surface.pitch = (int32_t)(w * bpp);
     nbc_gfx_out_surface.width = (int32_t)w;
     nbc_gfx_out_surface.height = (int32_t)h;
     nbc_gfx_out_surface.clip_x = 0;
@@ -857,7 +860,7 @@ static int gfx_present_target(const NbcVal *args, uint32_t argc, NbcVal *out)
         bmp.pixels = data;
         bmp.width = (int32_t)nbc_gfx_w;
         bmp.height = (int32_t)nbc_gfx_h;
-        gfx_out_surface_init(nbc_gfx_w, nbc_gfx_h);
+        gfx_out_surface_init(nbc_gfx_w, nbc_gfx_h, 4u);
         rv32_fill_rect(&nbc_gfx_out_surface, 0, 0, (int32_t)nbc_gfx_w,
                        (int32_t)nbc_gfx_h,
                        RV32_RGBA((uint32_t)args[7].i, (uint32_t)args[8].i,
@@ -866,10 +869,21 @@ static int gfx_present_target(const NbcVal *args, uint32_t argc, NbcVal *out)
         hash = gfx_hash_rgba(nbc_gfx_out, nbc_gfx_w * 4u, nbc_gfx_w,
                              nbc_gfx_h);
     } else {
-        /* RGB565 session: the NINA Bytes already hold packed RGB565 pixels;
-         * there is no assembly kernel for RGB565-source upload yet, so the
-         * logical frame is expanded and hashed directly (v0.7 behaviour). */
-        hash = gfx_hash_rgb565(data, (uint32_t)pitch, nbc_gfx_w, nbc_gfx_h);
+        /* RGB565 session: NINA Bytes hold packed RGB565 pixels. Clear the
+         * RGB565 output with rv32_fill_rgb565 (background packed r5/g6/b5),
+         * upload the full frame with rv32_copy_rgb565, then hash the output
+         * expanded to RGB like the host PPM dump. */
+        uint32_t bg = (((uint32_t)args[7].i >> 3) << 11) |
+                      (((uint32_t)args[8].i >> 2) << 5) |
+                      ((uint32_t)args[9].i >> 3);
+
+        gfx_out_surface_init(nbc_gfx_w, nbc_gfx_h, 2u);
+        rv32_fill_rgb565(&nbc_gfx_out_surface, 0, 0, (int32_t)nbc_gfx_w,
+                         (int32_t)nbc_gfx_h, bg);
+        rv32_copy_rgb565(&nbc_gfx_out_surface, data, (int32_t)pitch, 0, 0,
+                         (int32_t)nbc_gfx_w, (int32_t)nbc_gfx_h);
+        hash = gfx_hash_rgb565(nbc_gfx_out, nbc_gfx_w * 2u, nbc_gfx_w,
+                               nbc_gfx_h);
     }
     if (rv32_gfx_frame_count < RV32_GFX_MAX_FRAMES) {
         rv32_gfx_frame_hashes[rv32_gfx_frame_count] = hash;
@@ -943,6 +957,55 @@ static int surface_fill_builtin(const NbcVal *args, uint32_t argc, NbcVal *out)
     surf.clip_w = width;
     surf.clip_h = height;
     rv32_fill_rect(&surf, x, y, w, h, RV32_RGBA(r, g, bcol, a));
+    *out = val_bool(1);
+    return 0;
+}
+
+static int surface_fill565_builtin(const NbcVal *args, uint32_t argc,
+                                   NbcVal *out)
+{
+    NbcBytes *b;
+    int32_t stride, width, height, x, y, w, h, r, g, bcol, a;
+    uint32_t pixel;
+    Rv32Surface surf;
+
+    if (argc != 12u || args[0].tag != NT_BYTES || args[0].ptr == 0) {
+        return -14;
+    }
+    b = (NbcBytes *)args[0].ptr;
+    if (surface_i32(args, 1u, &stride) != 0 ||
+        surface_i32(args, 2u, &width) != 0 ||
+        surface_i32(args, 3u, &height) != 0 ||
+        surface_i32(args, 4u, &x) != 0 ||
+        surface_i32(args, 5u, &y) != 0 ||
+        surface_i32(args, 6u, &w) != 0 ||
+        surface_i32(args, 7u, &h) != 0 ||
+        surface_byte(args, 8u, &r) != 0 ||
+        surface_byte(args, 9u, &g) != 0 ||
+        surface_byte(args, 10u, &bcol) != 0 ||
+        surface_byte(args, 11u, &a) != 0) {
+        return -14;
+    }
+    (void)a;
+    if (b->data == 0 || width <= 0 || height <= 0 ||
+        (int64_t)stride < (int64_t)width * 2 || x < 0 || y < 0 || w < 0 ||
+        h < 0 || (int64_t)x + (int64_t)w > (int64_t)width ||
+        (int64_t)y + (int64_t)h > (int64_t)height ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)b->len) {
+        *out = val_bool(0);
+        return 0;
+    }
+    surf.pixels = b->data;
+    surf.pitch = stride;
+    surf.width = width;
+    surf.height = height;
+    surf.clip_x = 0;
+    surf.clip_y = 0;
+    surf.clip_w = width;
+    surf.clip_h = height;
+    pixel = ((uint32_t)r >> 3) << 11 | ((uint32_t)g >> 2) << 5 |
+            ((uint32_t)bcol >> 3);
+    rv32_fill_rgb565(&surf, x, y, w, h, pixel);
     *out = val_bool(1);
     return 0;
 }
@@ -1294,7 +1357,7 @@ static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
             nbc_gfx_format = fmt;
             nbc_gfx_clock_ns = 0u;
             rv32_gfx_frame_count = 0u;
-            gfx_out_surface_init(gw, gh);
+            gfx_out_surface_init(gw, gh, (fmt == 1u) ? 2u : 4u);
             info = arr_new(8u);
             res = arr_new(2u);
             if (info == 0 || res == 0) {
@@ -1352,6 +1415,9 @@ static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
         }
         if (name_is(vm, sym, "surface_fill_rgba", 17)) {
             return surface_fill_builtin(args, argc, out);
+        }
+        if (name_is(vm, sym, "surface_fill_rgb565", 19)) {
+            return surface_fill565_builtin(args, argc, out);
         }
         if (name_is(vm, sym, "surface_blit_rgba", 17)) {
             return surface_blit_builtin(args, argc, out, 0);

@@ -24,6 +24,7 @@ static uint8_t surf_a[W * H * 4];
 static uint8_t surf_b[W * H * 4];
 static uint8_t surf565_a[W * H * 2];
 static uint8_t surf565_b[W * H * 2];
+static uint8_t src565[W * H * 2];
 static uint8_t bmp_pixels[BW * BH * 4];
 static uint8_t poly_a[32 * 32 * 4];
 static uint8_t poly_b[32 * 32 * 4];
@@ -153,6 +154,49 @@ static void test_blit_rgba_case(const char *name, int32_t clip_x, int32_t clip_y
     rv32_blit_rgba(&sa, &bmp, x, y, scale);
     ref_h = fnv1a(surf_b, sizeof(surf_b));
     asm_h = fnv1a(surf_a, sizeof(surf_a));
+    print_hash_line(name, ref_h, asm_h);
+}
+
+static void test_fill565_case(const char *name, int32_t clip_x,
+                              int32_t clip_y, int32_t clip_w, int32_t clip_h,
+                              int32_t x, int32_t y, int32_t w, int32_t h,
+                              uint32_t rgb565)
+{
+    Rv32Surface sa, sb;
+    uint32_t ref_h, asm_h;
+
+    lcg_state = 0x12845678u;
+    fill_pattern(surf565_a, sizeof(surf565_a));
+    lcg_state = 0x12845678u;
+    fill_pattern(surf565_b, sizeof(surf565_b));
+    make_surface(&sa, surf565_a, 2, clip_x, clip_y, clip_w, clip_h);
+    make_surface(&sb, surf565_b, 2, clip_x, clip_y, clip_w, clip_h);
+    rv32_ref_fill_rgb565(&sb, x, y, w, h, rgb565);
+    rv32_fill_rgb565(&sa, x, y, w, h, rgb565);
+    ref_h = fnv1a(surf565_b, sizeof(surf565_b));
+    asm_h = fnv1a(surf565_a, sizeof(surf565_a));
+    print_hash_line(name, ref_h, asm_h);
+}
+
+static void test_copy565_case(const char *name, int32_t clip_x,
+                              int32_t clip_y, int32_t clip_w, int32_t clip_h,
+                              int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    Rv32Surface sa, sb;
+    uint32_t ref_h, asm_h;
+
+    lcg_state = 0x56565656u;
+    fill_pattern(src565, sizeof(src565));
+    lcg_state = 0x33334444u;
+    fill_pattern(surf565_a, sizeof(surf565_a));
+    lcg_state = 0x33334444u;
+    fill_pattern(surf565_b, sizeof(surf565_b));
+    make_surface(&sa, surf565_a, 2, clip_x, clip_y, clip_w, clip_h);
+    make_surface(&sb, surf565_b, 2, clip_x, clip_y, clip_w, clip_h);
+    rv32_ref_copy_rgb565(&sb, src565, W * 2, x, y, w, h);
+    rv32_copy_rgb565(&sa, src565, W * 2, x, y, w, h);
+    ref_h = fnv1a(surf565_b, sizeof(surf565_b));
+    asm_h = fnv1a(surf565_a, sizeof(surf565_a));
     print_hash_line(name, ref_h, asm_h);
 }
 
@@ -443,6 +487,12 @@ int rv32_main(void)
     test_fill_case("fill.empty", 0, 0, W, H, 200, 10, 5, 5,
                    RV32_RGBA(0xff, 0xff, 0xff, 0xff));
 
+    test_fill565_case("fill565.inside", 0, 0, W, H, 10, 8, 20, 12, 0xF81Fu);
+    test_fill565_case("fill565.clip", 16, 12, 40, 30, 8, 6, 60, 50,
+                      0x07E0u);
+    test_copy565_case("copy565.inside", 0, 0, W, H, 5, 4, 30, 20);
+    test_copy565_case("copy565.clip", 10, 8, 30, 20, 6, 5, 40, 30);
+
     test_blit_rgba_case("blit_rgba.s1", 0, 0, W, H, 7, 5, 1);
     test_blit_rgba_case("blit_rgba.s2clip", 12, 4, 60, 40, 10, 8, 2);
     test_blit_rgba_case("blit_rgba.s3edge", 0, 0, W, H, 80, 50, 3);
@@ -490,6 +540,10 @@ int rv32_main(void)
                     nexs31_transport_nbc_len);
     run_nbc_section("gfx", rv32_gfx_nbc, rv32_gfx_nbc_len);
     print_gfx_frames("gfx");
+    run_nbc_section("gfx565", rv32_gfx565_nbc, rv32_gfx565_nbc_len);
+    print_gfx_frames("gfx565");
+    run_nbc_section("surf565", rv32_surface565_nbc,
+                    rv32_surface565_nbc_len);
     {
         static const char *const desktop_args[2] = { "--bounded", "14" };
 

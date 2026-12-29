@@ -1638,3 +1638,42 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   en NINA, polygone natif limité à 3..64 sommets et |coords| ≤ 256 sur
   cible, QEMU `virt` seulement, pas de matériel S31/`esp-emu`/HAL LCD/PPA/
   2D-DMA.
+
+## NeXS31 — chemins RGB565 natifs : fill, copie et présent (v0.10, 2026-12-29)
+
+- Deux nouveaux noyaux assembleur RV32IMA dans `target/rv32/rv32_kernels.S` :
+  `rv32_fill_rgb565` (remplissage rectangulaire RGB565 clippé, stockage
+  demi-mot little-endian) et `rv32_copy_rgb565` (copie clippée d'un rectangle
+  RGB565 depuis une source pitchée vers une `Rv32Surface` RGB565), avec
+  références C bit-exactes `rv32_ref_fill_rgb565`/`rv32_ref_copy_rgb565`
+  (`rv32_ref.c`, macros `rv32.h`) et 4 nouveaux cas de parité dans le
+  harnais : `fill565.inside`, `fill565.clip`, `copy565.inside`,
+  `copy565.clip` (23 cas noyaux au total, tous `ok=1`).
+- Builtin NINA `surface_fill_rgb565(bytes, stride, width, height, x, y, w,
+  h, r, g, b, a)` (pixel `(r>>3)<<11 | (g>>2)<<5 | (b>>3)` little-endian,
+  `a` ignoré) : hôte dans `src/surface.c` (`sp_surface_fill_rgb565`), VM
+  cible dans `target/rv32/rv32_nbc.c` appelant `rv32_fill_rgb565` ; ajouté à
+  la whitelist `src/resolve.c` et à la table `src/builtins.c`.
+  `GFXSurface#fill_rect` (bpp 2) passe désormais par ce builtin (le bpp 4
+  utilisait déjà `surface_fill_rgba`), la boucle NINA reste en repli.
+- Présent RV32 format 1 (RGB565) : `gfx_open` initialise la `Rv32Surface` de
+  sortie avec le bon bpp ; `gfx_present` efface le fond RGB565 avec
+  `rv32_fill_rgb565`, charge la frame pleine avec `rv32_copy_rgb565`, puis
+  hache la sortie RGB565 expansée en RGB comme le dump PPM hôte. Les deux
+  formats passent donc par le buffer de sortie et les noyaux (le cas
+  « RGB565 haché directement » disparaît).
+- Exemples/tests : `examples/rv32_gfx565.nina` (frame 2×2 RGB565, 7 lignes,
+  121 pas VM, hachage `1ef86d63` vérifié par expansion Python indépendante)
+  et `examples/rv32_surface565.nina` (`GFXSurface.new(4,4,8,2,32)` +
+  `fill_rect` bpp 2, 10 lignes, 433 pas VM) ; `tests/unit/surface_test.c`
+  couvre `sp_surface_fill_rgb565` (octets, rejets stride/bornes). Section
+  `nbc gfx565` + `gfx565 frames=1` dans `rv32_main.c`, blobs
+  `gfx565_blob.c`/`surf565_blob.c` dans `tests/run_rv32.sh` : transcript
+  hôte/cible 146 lignes sur `rv32ima/ilp32` et `rv32imafc/ilp32f` ; desktop
+  inchangé (6 271 869 pas, 8 hachages identiques), transport 53 773 pas,
+  `rv32_gfx` 1213 pas/`22c8a912` inchangés. ELF test ≈ 517 Kio texte /
+  ≈ 2.67 Mio BSS.
+- Docs : `docs/grammar.md` (cinq builtins de surface), `docs/nexs31.md`,
+  `docs/rv32_target.md`, `docs/nexs31_agent_notes.md`, `README.md` en v0.10.
+  Non-claims : texte NXCanvas et `NXAsset#raster_rect` encore en NINA, pas de
+  HAL S31/`esp-emu`, QEMU `virt` seulement.

@@ -59,6 +59,117 @@ void rv32_ref_fill_rect(const Rv32Surface *s, int32_t x, int32_t y, int32_t w,
     }
 }
 
+void rv32_ref_fill_rgb565(const Rv32Surface *s, int32_t x, int32_t y,
+                          int32_t w, int32_t h, uint32_t rgb565)
+{
+    int32_t x0, y0, x1, y1;
+    int32_t row, col;
+
+    if (s == NULL || s->pixels == NULL || w <= 0 || h <= 0 ||
+        s->clip_w <= 0 || s->clip_h <= 0) {
+        return;
+    }
+    x0 = x;
+    if (x0 < s->clip_x) {
+        x0 = s->clip_x;
+    }
+    if (x0 < 0) {
+        x0 = 0;
+    }
+    x1 = x + w;
+    if (x1 > s->clip_x + s->clip_w) {
+        x1 = s->clip_x + s->clip_w;
+    }
+    if (x1 > s->width) {
+        x1 = s->width;
+    }
+    y0 = y;
+    if (y0 < s->clip_y) {
+        y0 = s->clip_y;
+    }
+    if (y0 < 0) {
+        y0 = 0;
+    }
+    y1 = y + h;
+    if (y1 > s->clip_y + s->clip_h) {
+        y1 = s->clip_y + s->clip_h;
+    }
+    if (y1 > s->height) {
+        y1 = s->height;
+    }
+    if (x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    for (row = y0; row < y1; row++) {
+        uint8_t *p = s->pixels + (int32_t)row * s->pitch + (int32_t)x0 * 2;
+
+        for (col = x0; col < x1; col++) {
+            p[0] = (uint8_t)(rgb565 & 0xFFu);
+            p[1] = (uint8_t)((rgb565 >> 8) & 0xFFu);
+            p += 2;
+        }
+    }
+}
+
+/* Copy an RGB565 rectangle from a tightly/pitch-strided source to an RGB565
+ * surface (clipped to the surface clip rect + bounds). Used by the target
+ * headless present path for format-1 (RGB565) sessions. */
+void rv32_ref_copy_rgb565(const Rv32Surface *s, const uint8_t *src,
+                          int32_t src_pitch, int32_t x, int32_t y, int32_t w,
+                          int32_t h)
+{
+    int32_t x0, y0, x1, y1;
+    int32_t row, col;
+
+    if (s == NULL || s->pixels == NULL || src == NULL || w <= 0 || h <= 0 ||
+        s->clip_w <= 0 || s->clip_h <= 0) {
+        return;
+    }
+    x0 = x;
+    if (x0 < s->clip_x) {
+        x0 = s->clip_x;
+    }
+    if (x0 < 0) {
+        x0 = 0;
+    }
+    x1 = x + w;
+    if (x1 > s->clip_x + s->clip_w) {
+        x1 = s->clip_x + s->clip_w;
+    }
+    if (x1 > s->width) {
+        x1 = s->width;
+    }
+    y0 = y;
+    if (y0 < s->clip_y) {
+        y0 = s->clip_y;
+    }
+    if (y0 < 0) {
+        y0 = 0;
+    }
+    y1 = y + h;
+    if (y1 > s->clip_y + s->clip_h) {
+        y1 = s->clip_y + s->clip_h;
+    }
+    if (y1 > s->height) {
+        y1 = s->height;
+    }
+    if (x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    for (row = y0; row < y1; row++) {
+        const uint8_t *sp = src + (int32_t)(row - y) * src_pitch +
+                            (int32_t)(x0 - x) * 2;
+        uint8_t *dp = s->pixels + (int32_t)row * s->pitch + (int32_t)x0 * 2;
+
+        for (col = x0; col < x1; col++) {
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            sp += 2;
+            dp += 2;
+        }
+    }
+}
+
 void rv32_ref_blit_rgba(const Rv32Surface *s, const Rv32Bitmap *bmp,
                         int32_t x, int32_t y, int32_t scale)
 {

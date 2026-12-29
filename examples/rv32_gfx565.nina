@@ -1,0 +1,25 @@
+# RV32 target-profile GFX present sample for RGB565 sessions (v0.10): 2x2
+# packed RGB565 frame (red, green / blue, mid-gray) presented over a
+# background through rv32_fill_rgb565 + rv32_copy_rgb565 on target
+# (rv32_ref_* on the host reference build). The frame hash covers the
+# RGB565 output expanded to RGB like the host SDL PPM dump.
+frame = Bytes.new(8)
+frame[0] = 0
+frame[1] = 248
+frame[2] = 224
+frame[3] = 7
+frame[4] = 31
+frame[5] = 0
+frame[6] = 16
+frame[7] = 132
+
+opened = gfx_open(2, 2, 1, 2, "gfx565")
+session = opened[0]
+info = opened[1]
+puts(info[0])
+puts(info[1])
+puts(info[2])
+puts(info[3])
+puts(info[4])
+puts(gfx_present(session, frame, 4, 0, 0, 2, 2, 1, 2, 3, 255))
+puts(gfx_close(session))

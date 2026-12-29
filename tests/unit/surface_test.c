@@ -33,6 +33,27 @@ static void test_fill(void)
                                       0u));
 }
 
+static void test_fill_rgb565(void)
+{
+    uint8_t buf[4 * 4 * 2];
+    uint32_t i;
+
+    for (i = 0; i < sizeof(buf); i++) {
+        buf[i] = 0xEE;
+    }
+    ASSERT_TRUE(sp_surface_fill_rgb565(buf, sizeof(buf), 8, 4, 4, 1, 1, 2, 2,
+                                       0xF81Fu));
+    ASSERT_EQ(buf[(1 * 8 + 1 * 2) + 0], 0x1Fu);
+    ASSERT_EQ(buf[(1 * 8 + 1 * 2) + 1], 0xF8u);
+    ASSERT_EQ(buf[(2 * 8 + 2 * 2) + 1], 0xF8u);
+    ASSERT_EQ(buf[0], 0xEE);
+    ASSERT_EQ(buf[sizeof(buf) - 1], 0xEE);
+    ASSERT_FALSE(sp_surface_fill_rgb565(buf, sizeof(buf), 4, 4, 4, 0, 0, 1,
+                                        1, 0));
+    ASSERT_FALSE(sp_surface_fill_rgb565(buf, sizeof(buf), 8, 4, 4, 3, 3, 2, 2,
+                                        0));
+}
+
 static void test_blit_rgba(void)
 {
     uint8_t dst[3 * 3 * 4];
@@ -140,6 +161,7 @@ int main(void)
 {
     SP_TEST_BEGIN_RUN("surface_test");
     test_fill();
+    test_fill_rgb565();
     test_blit_rgba();
     test_blit_rgb565();
     test_raster_poly();
