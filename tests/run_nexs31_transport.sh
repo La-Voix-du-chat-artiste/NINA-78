@@ -180,6 +180,51 @@ if [ "$status" -ne 0 ] || ! cmp -s "$W/window_ops.expected" "$W/window_ops.out";
     failures=$((failures + 1))
 fi
 
+# Cross-process Mach adapter: server and client are separate NINA-78
+# processes sharing the mapped table through NINA78_MACH_SHM.
+cat >"$W/mach_ipc_server.expected" <<'EOF'
+0
+1
+true
+4
+112
+105
+110
+103
+true
+EOF
+cat >"$W/mach_ipc_client.expected" <<'EOF'
+0
+true
+4
+112
+111
+110
+103
+true
+EOF
+
+rm -f "$W/mach_ipc.shm"
+NINA78_MACH_SHM="$W/mach_ipc.shm" "$B" examples/nexs31_mach_ipc.nina server \
+    >"$W/mach_ipc_server.out" 2>"$W/mach_ipc_server.err" &
+ipc_server_pid=$!
+sleep 0.5
+NINA78_MACH_SHM="$W/mach_ipc.shm" "$B" examples/nexs31_mach_ipc.nina client \
+    >"$W/mach_ipc_client.out" 2>"$W/mach_ipc_client.err"
+ipc_client_status=$?
+wait "$ipc_server_pid"
+ipc_server_status=$?
+rm -f "$W/mach_ipc.shm"
+if [ "$ipc_client_status" -ne 0 ] || [ "$ipc_server_status" -ne 0 ] || \
+   ! cmp -s "$W/mach_ipc_server.expected" "$W/mach_ipc_server.out" || \
+   ! cmp -s "$W/mach_ipc_client.expected" "$W/mach_ipc_client.out"; then
+    echo "FAIL: NeXS31 cross-process Mach IPC probe (server $ipc_server_status, client $ipc_client_status)"
+    diff "$W/mach_ipc_server.expected" "$W/mach_ipc_server.out" | head -20
+    diff "$W/mach_ipc_client.expected" "$W/mach_ipc_client.out" | head -20
+    cat "$W/mach_ipc_server.err" "$W/mach_ipc_client.err"
+    failures=$((failures + 1))
+fi
+
 if [ -x "./$BUILD_DIR/mach_test" ]; then
     if ! "./$BUILD_DIR/mach_test" >"$W/mach_test.out" 2>&1; then
         echo "FAIL: mach_test"
@@ -188,9 +233,17 @@ if [ -x "./$BUILD_DIR/mach_test" ]; then
     fi
 fi
 
+if [ -x "./$BUILD_DIR/mach_ipc_test" ]; then
+    if ! "./$BUILD_DIR/mach_ipc_test" >"$W/mach_ipc_test.out" 2>&1; then
+        echo "FAIL: mach_ipc_test"
+        cat "$W/mach_ipc_test.out"
+        failures=$((failures + 1))
+    fi
+fi
+
 if [ "$failures" -ne 0 ]; then
     echo "NeXS31 transport checks: $failures failure(s)"
     exit 1
 fi
-echo "NeXS31 transport checks: OK (109 probe lines, window ops, host Mach adapter)"
+echo "NeXS31 transport checks: OK (109 probe lines, window ops, cross-process ipc, host Mach adapter)"
 exit 0

@@ -89,7 +89,7 @@ python3 tools/files2blob.py "$O/assets_blob.c" assets/nxv/manifest.txt \
 
 # 2. Host reference build of the same transcript program (kernels aliased
 #    to rv32_ref.c).
-if ! cc -O2 -std=c17 -DRV32_HOST_TEST -I src -I target/rv32 -I "$O" \
+if ! cc -O2 -std=c17 -DRV32_HOST_TEST -DSP_MACH_FREESTANDING -I src -I target/rv32 -I "$O" \
         target/rv32/rv32_main.c target/rv32/host_io.c target/rv32/rv32_ref.c \
         target/rv32/rv32_int64.c target/rv32/rv32_nbc.c src/mach.c \
         "$O/fixture_blob.c" "$O/nbc_blob.c" "$O/objs_blob.c" \
@@ -115,7 +115,7 @@ if ! ZIG_LOCAL_CACHE_DIR="$O/zig-local-cache" \
      zig cc -target riscv32-freestanding-none -mcpu=baseline_rv32+m+a+c \
         -mabi=ilp32 -O2 -ffreestanding -fno-builtin -fno-pic -nostdlib \
         -Wl,-T,target/rv32/link.ld \
-        -I src -I target/rv32 -I target/rv32/compat -I "$O" \
+        -DSP_MACH_FREESTANDING -I src -I target/rv32 -I target/rv32/compat -I "$O" \
         target/rv32/start.S target/rv32/uart.c target/rv32/string.c \
         target/rv32/rv32_kernels.S target/rv32/rv32_ref.c \
         target/rv32/rv32_int64.c target/rv32/rv32_nbc.c \
@@ -148,7 +148,7 @@ if ! ZIG_LOCAL_CACHE_DIR="$O/zig-local-cache" \
      zig cc -target riscv32-freestanding-none -mcpu=baseline_rv32+m+a+f+c \
         -mabi=ilp32f -O2 -ffreestanding -fno-builtin -fno-pic -nostdlib \
         -Wl,-T,target/rv32/link.ld \
-        -I src -I target/rv32 -I target/rv32/compat -I "$O" \
+        -DSP_MACH_FREESTANDING -I src -I target/rv32 -I target/rv32/compat -I "$O" \
         target/rv32/start.S target/rv32/uart.c target/rv32/string.c \
         target/rv32/rv32_kernels.S target/rv32/rv32_ref.c \
         target/rv32/rv32_int64.c target/rv32/rv32_nbc.c \

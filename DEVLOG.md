@@ -1899,3 +1899,41 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   Non-claims : damage ack protocolaire seulement (pas de backing store
   client), pas de transport inter-processus, pas de HAL S31/`esp-emu`,
   QEMU `virt` seulement.
+
+## NeXS31 — adaptateur Mach inter-processus POSIX par mémoire partagée (v0.17, 2026-12-29)
+
+- `src/mach.c` conserve son backend par défaut en table statique intra-processus
+  (16 ports, 16 services, 64 messages, 32/port) mais gagne, sur hôte POSIX
+  uniquement (`!SP_MACH_FREESTANDING`), un backend fichier : si
+  `NINA78_MACH_SHM` pointe un chemin, la première utilisation ouvre/crée le
+  fichier, prend `flock(LOCK_EX)`, vérifie ou allonge sa taille à
+  `sizeof(SpMachShared)`, mappe `MAP_SHARED` et initialise un en-tête magique
+  `NXM1` sur espace nul ; les opérations sont sérialisées par un spinlock
+  atomique (`__atomic_exchange_n`/`__atomic_store_n`) dans la zone partagée.
+  Les 8 builtins (`mach_port_*`, `mach_msg_*`) ne changent pas d'ABI ; le
+  fichier n'est pas supprimé par l'adaptateur (les scripts/tests unlink un
+  chemin neuf). Aucun `malloc` (`make check-alloc` reste vert).
+- Les builds RV32 et la référence hôte `rv32_host_ref` compilent désormais
+  `src/mach.c` avec `-DSP_MACH_FREESTANDING` (flags ajoutés dans
+  `tests/run_rv32.sh`) pour garder le backend statique ; le transcript RV32
+  reste **221 lignes** et les pas inchangés (transport 156 043, desktop
+  **342 047**, surf565 890, `rv32_gfx` 1213/`22c8a912`, `gfx565`
+  121/`1ef86d63`, 8 hachages de frames inchangés). ELF ≈ 724 Kio texte /
+  ≈ 2.75 Mio BSS.
+- Nouveau test unitaire `tests/unit/mach_ipc_test.c` (ajouté à `UTESTS`) :
+  le parent initialise le fichier partagé, enregistre le service, puis
+  `fork`+`execv` un enfant frais qui s'attache au même chemin via
+  `NINA78_MACH_SHM`, cherche `"ipc.test"`, envoie `"ping"` sur le port 0 et
+  attend `"pong"` sur le port réponse 1 ; le parent reçoit, répond et vérifie
+  le code de sortie. Nouveau démo deux processus NINA
+  `examples/nexs31_mach_ipc.nina` (rôles `server`/`client` via `args()` :
+  serveur alloue ports 0/1, enregistre `nexs31.ipc`, échange 4 octets
+  `112,105,110,103` / `112,111,110,103` ; client cherche le service, envoie
+  et reçoit) ; `tests/run_nexs31_transport.sh` le lance en arrière-plan
+  (`NINA78_MACH_SHM`, sleep 0.5) et compare les deux sorties, ainsi que
+  `mach_ipc_test` si présent. Message du gate :
+  `OK (109 probe lines, window ops, cross-process ipc, host Mach adapter)`.
+- Docs : `docs/nexs31.md` (backend POSIX, hôte seulement, non-claims :
+  pas AF_UNIX/SCM_RIGHTS, pas de cross-process RV32), `docs/rv32_target.md`
+  (titre v0.17, `-DSP_MACH_FREESTANDING`, nombres inchangés),
+  `docs/nexs31_agent_notes.md`, `README.md`, `DEVLOG.md` en v0.17.

@@ -1,6 +1,6 @@
 # NeXS31 v0 — typed display lists + window server + Mach transport in NINA-78
 
-Status: v0.16 — host gates pass on the macOS host (SDL3 backend, dummy and
+Status: v0.17 — host gates pass on the macOS host (SDL3 backend, dummy and
 cocoa drivers; headless transport probe) and an RV32 bare-metal target profile
 passes under QEMU `riscv32` (see `docs/rv32_target.md`), including the
 transport probe, the bounded desktop render with host-identical frame hashes,
@@ -8,16 +8,18 @@ RGBA8888 and RGB565 present paths routed through the assembly fill/blit/copy
 kernels and native NINA-visible surface operations (fill/blit/polygon/text for
 both RGBA8888 and RGB565, plus opaque asset rectangles) backed by the assembly
 kernels on target and by `src/surface.c` on host. The window server now tracks
-multiple concurrent clients, routes each request reply/event to its sender
+multiple concurrent clients, routes each request reply/event to its sender,
 unregisters disconnected clients, supports window resize/scroll and sends
-opt-in damage notifications with acknowledgement (v0.13–v0.16).
+opt-in damage notifications with acknowledgement (v0.13–v0.16); on POSIX
+hosts the 8 Mach builtins can also run across two processes through a shared
+memory file (`NINA78_MACH_SHM`, v0.17).
 This is the NeXS31 increment inside NINA-78: the DPS replacement from
 `../discovery.md` §11 and `../coding_plan.md` (M2/M3) in the language itself.
 Desktop icons and the About logo come from **SVG → .nxv → rasterised picture
 cache** assets (v0.2), the window server is driven by a **libdraw-style
 client over a Mach-shaped port/message adapter** (v0.3, see "Transport
 split" below), and the hot display paths, Mach adapter and a NINA bytecode
-subset now run on RV32 (v0.4–v0.16). Handoff notes for future agents are in
+subset now run on RV32 (v0.4–v0.17). Handoff notes for future agents are in
 `docs/nexs31_agent_notes.md`; the combined discovery + coding-plan archive
 is `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md`.
 
@@ -106,8 +108,18 @@ when dirty and presents through `GFX#fit`/`present`.
   ≤ 1024 octets; oversize raises `SP_ERR_LIMIT`); `mach_msg_receive(port)` →
   `Bytes` or `nil` (FIFO); `mach_msg_pending(port)` → count. Operations on
   unknown/dead ports return `false`/`nil`/`-1`; wrong argument types raise
-  normal NINA type errors. This is an in-process subset with a single linear
-  port-name space, not a kernel ABI.
+  normal NINA type errors. Default backend is an in-process static table with
+  a single linear port-name space, not a kernel ABI. On POSIX hosts (macOS /
+  Linux) setting `NINA78_MACH_SHM` to a file path makes the same 8 builtins
+  attach a `MAP_SHARED` mapping of the table (`SpMachShared`: atomic spinlock
+  + magic + space) guarded by `flock` during first attach; independent NINA
+  processes using the same path share port names, bootstrap services and
+  message queues. The mapping file is initialized on first attach and is not
+  unlinked by the adapter (tests/demos unlink a fresh path before use). The
+  RV32 target and host-reference builds compile `src/mach.c` with
+  `-DSP_MACH_FREESTANDING`, so they keep the static in-process backend. There
+  is still no AF_UNIX `SOCK_SEQPACKET`/`SCM_RIGHTS` transport and no
+  cross-process transport on RV32.
 - **Wire protocol** (`lib/nexs31_wire.nina`, documented in its header):
   header `NX` magic + u16 msg id + u32 seq, fields = i32 LE / u32-len string.
   Client→server: `hello`, `create_window` (id, title, geometry, visible,
@@ -195,7 +207,12 @@ when dirty and presents through `GFX#fit`/`present`.
   red row, body background, green row), clamp at 0, and body growth at y=80
   after resize to 100×80. The C unit test `tests/unit/mach_test.c` covers the
   adapter directly (FIFO, queue/pool limits, oversize rejection,
-  service/unregister, send-ref accounting).
+  service/unregister, send-ref accounting). `tests/unit/mach_ipc_test.c`
+  spawns a fresh child process (`fork` + `execv`) that attaches the same
+  `NINA78_MACH_SHM` file, looks up the parent's service, sends `"ping"` and
+  waits for `"pong"`; the script also runs `examples/nexs31_mach_ipc.nina`
+  as two separate NINA-78 processes (server allocates ports 0/1 and exchanges
+  the 4-byte messages; client looks up port 0 and receives on reply port 1).
 
 ## Vector asset pipeline (v0.2)
 
@@ -278,7 +295,7 @@ true      screen.close
 - **Host test aid.** `NINA_SDL_DUMP_PREFIX=tmp/frame` makes the SDL presenter
   write each presented logical frame as `frame-NNNN.ppm` (see sdl_contracts.md).
 
-## RV32 target profile (v0.16)
+## RV32 target profile (v0.17)
 
 `target/rv32/` holds the RV32/S31 target profile, verified bare-metal under
 QEMU `riscv32` (`virt`) with `zig cc` on both `rv32ima`/`ilp32` and
@@ -335,14 +352,17 @@ non-claims are in `docs/rv32_target.md`. `tests/run_rv32.sh` /
 
 ## Non-claims and next steps
 
-v0.16 host + QEMU RV32 target profile. Not yet implemented: ThorVG or binary
+v0.17 host + QEMU RV32 target profile. Not yet implemented: ThorVG or binary
 HVIF icons (the `.nxv` pipeline is our own text vector format with host-side
 SVG compilation; strokes, gradients and runtime SVG parsing are out of
-scope), cross-process/out-of-process Mach transport (`src/mach.c` is an
-in-process port table with static pools, no threads or sockets, single linear
-port-name space, copy-free only inside one arena), crash cleanup without a
-`disconnect` message (windows of a vanished client are only hidden when the
-server drains a disconnect), per-window backing store / client-side redraw
+scope), socket/SCM_RIGHTS or kernel Mach transport and cross-process Mach on
+RV32 (the host POSIX backend is a `MAP_SHARED` file behind the same 8 builtins,
+while target/host-reference builds compile `src/mach.c` with
+`-DSP_MACH_FREESTANDING` and keep the static in-process table; no threads, one
+linear port-name space, payloads copied inside the shared/arena space), crash
+cleanup without a `disconnect` message (windows of a vanished client are only
+hidden when the server drains a disconnect), per-window backing store /
+client-side redraw
 (damage ack is protocol-level: the server still paints itself; the target VM
 object table now allows 40 ivars per object because NXDesktop uses 34),
 a full NINA runtime on RV32 (the target VM
@@ -370,11 +390,12 @@ Planned continuation, in order:
    (v0.14: id 17 unregisters, hides owned windows, restores focus/fallback;
    `close` sends it automatically); window resize/scroll done (v0.15);
    opt-in damage notification/ack done (v0.16: ids 23/40/41, pending tracking,
-   disconnect cleanup, protocol-level only); remaining: cross-process
-   transport (e.g. AF_UNIX SOCK_SEQPACKET + SCM_RIGHTS or the ESP32-S31 Linux
-   `libmach`) behind the same 8 builtins, per-window backing store/client
-   redraw.
-3. **Target** — RV32 bare-metal profile done (v0.16: asm fill/blit/copy/pack/
+   disconnect cleanup, protocol-level only); POSIX shared-memory cross-process
+   host backend done (v0.17: `NINA78_MACH_SHM`, same 8 builtins, two-process
+   NINA demo + `mach_ipc_test`); remaining: AF_UNIX SOCK_SEQPACKET +
+   SCM_RIGHTS or the ESP32-S31 Linux `libmach` behind the same 8 builtins,
+   per-window backing store/client redraw.
+3. **Target** — RV32 bare-metal profile done (v0.17: asm fill/blit/copy/pack/
    polygon kernels, Mach adapter on RV32, `.nbc` VM with objects/arrays/
    strings/Bytes/embedded assets/Mach/headless GFX/native surface ops
    running the real NeXS31 transport probe, RGBA8888 and RGB565 present

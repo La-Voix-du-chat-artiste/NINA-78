@@ -102,7 +102,7 @@ UTESTS    := $(BUILD)/vm_test $(BUILD)/checked_test $(BUILD)/arena_test \
              $(BUILD)/contract_test $(BUILD)/mailbox_test \
              $(BUILD)/actor_test $(BUILD)/value_copy_test \
              $(BUILD)/scheduler_test $(BUILD)/bytes_test $(BUILD)/gfx_test \
-             $(BUILD)/mach_test $(BUILD)/surface_test
+             $(BUILD)/mach_test $(BUILD)/mach_ipc_test $(BUILD)/surface_test
 SAFETY    := $(BUILD)/safety_checked_boundaries $(BUILD)/safety_oom \
              $(BUILD)/safety_bounds $(BUILD)/safety_fuzz_lexer \
              $(BUILD)/safety_fuzz_parser $(BUILD)/safety_flow \

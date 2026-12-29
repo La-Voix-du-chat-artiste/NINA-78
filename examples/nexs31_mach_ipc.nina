@@ -1,0 +1,73 @@
+# NeXS31 v0.17 cross-process Mach adapter probe (host, two processes).
+#
+# Run both roles with NINA78_MACH_SHM pointing at the same file path:
+#   NINA78_MACH_SHM=tmp/ipc.shm ./build-sdl/NINA-78 examples/nexs31_mach_ipc.nina server &
+#   sleep 0.5
+#   NINA78_MACH_SHM=tmp/ipc.shm ./build-sdl/NINA-78 examples/nexs31_mach_ipc.nina client
+# The server allocates port 0 (service) and port 1 (reply), then blocks in a
+# receive poll for a 4-byte "ping" (112,105,110,103) and sends "pong"
+# (112,111,110,103) to port 1. The client looks up the service, sends ping and
+# polls its reply port for pong; both print the observed values.
+arguments = args()
+role = ""
+if arguments.length > 0
+  role = arguments[0]
+end
+if role == "server"
+  port = mach_port_allocate()
+  reply_port = mach_port_allocate()
+  puts(port)
+  puts(reply_port)
+  puts(mach_port_bootstrap_register("nexs31.ipc", port))
+  msg = nil
+  attempts = 0
+  while msg == nil && attempts < 20000000
+    msg = mach_msg_receive(port)
+    attempts += 1
+  end
+  if msg == nil
+    puts("timeout")
+    exit(1)
+  end
+  puts(msg.length)
+  puts(msg[0])
+  puts(msg[1])
+  puts(msg[2])
+  puts(msg[3])
+  out = Bytes.new(4)
+  out[0] = 112
+  out[1] = 111
+  out[2] = 110
+  out[3] = 103
+  puts(mach_msg_send(reply_port, out))
+else
+  svc = -1
+  attempts = 0
+  while svc < 0 && attempts < 20000000
+    svc = mach_port_bootstrap_lookup("nexs31.ipc")
+    attempts += 1
+  end
+  puts(svc)
+  req = Bytes.new(4)
+  req[0] = 112
+  req[1] = 105
+  req[2] = 110
+  req[3] = 103
+  puts(mach_msg_send(svc, req))
+  msg = nil
+  attempts = 0
+  while msg == nil && attempts < 20000000
+    msg = mach_msg_receive(1)
+    attempts += 1
+  end
+  if msg == nil
+    puts("timeout")
+    exit(1)
+  end
+  puts(msg.length)
+  puts(msg[0])
+  puts(msg[1])
+  puts(msg[2])
+  puts(msg[3])
+  puts(mach_port_deallocate(svc))
+end

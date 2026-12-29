@@ -1,13 +1,14 @@
-# NeXS31 — notes for future agents (v0.16 handoff)
+# NeXS31 — notes for future agents (v0.17 handoff)
 
 Status snapshot: `NeXS31` branch on top of NINA-78 master. Host implementation
 is complete through v0.3 (SDL3 window server + vector asset cache + Mach-shaped
 client/server transport); RV32 bare-metal target profile is complete through
-v0.16 (assembly kernels, Mach adapter, multi-client window server with
-disconnect cleanup + resize/scroll + opt-in damage ack, NINA `.nbc` VM running
-the real NeXS31 transport probe and the bounded desktop render in 342,047 VM
-steps with host-identical frame hashes under QEMU; both RGBA8888 and RGB565
-present paths
+v0.17 (assembly kernels, Mach adapter with host POSIX shared-memory
+cross-process backend + multi-client window server with disconnect cleanup +
+resize/scroll + opt-in damage ack, NINA `.nbc` VM running the real NeXS31
+transport probe and the bounded desktop render in 342,047 VM steps with
+host-identical frame hashes under QEMU; both RGBA8888 and RGB565 present
+paths
 are routed through an `Rv32Surface` and the fill/blit/copy kernels; native
 NINA-visible surface builtins `surface_fill_rgba`/`surface_fill_rgb565`/
 `surface_blit_rgba`/`surface_blit_rgb565`/`surface_raster_poly`/
@@ -23,13 +24,13 @@ plan archive) for the *what/why*.
 |---|---|
 | Host window server / display lists | `lib/nexs31.nina` (`NXCanvas`, `NXDList`, `NXWindow`, `NXDesktop`) |
 | Vector assets (host, SVG → `.nxv`) | `assets/svg/*.svg`, `tools/svg2nxv.py`, `assets/nxv/*.nxv` + `manifest.txt`, `lib/nexs31_assets.nina` (`NXBitmap`, `NXAsset`, `NXAssetCache`) |
-| Transport (host) | `src/mach.h`, `src/mach.c`, `lib/nexs31_wire.nina` (`NXMsg`, `NXWireWriter`, `NXWireReader`), `lib/nexs31_client.nina` (`NXClient`), `lib/nexs31_apps.nina` (`NXApps`), `lib/nexs31.nina` (server handlers) |
-| Demo / examples | `examples/nexs31_desktop.nina` (interactive + `--bounded 14`), `examples/nexs31_transport.nina` (headless 109-line probe, two clients + disconnect + resize/scroll + damage ack), `examples/nexs31_window_ops.nina` (30-line host headless resize/scroll paint probe), `examples/nexs31_wire_fixture.nina` (82-byte `create_window` payload) |
+| Transport (host) | `src/mach.h`, `src/mach.c` (static in-process table; POSIX `NINA78_MACH_SHM` shared-memory backend), `lib/nexs31_wire.nina` (`NXMsg`, `NXWireWriter`, `NXWireReader`), `lib/nexs31_client.nina` (`NXClient`), `lib/nexs31_apps.nina` (`NXApps`), `lib/nexs31.nina` (server handlers) |
+| Demo / examples | `examples/nexs31_desktop.nina` (interactive + `--bounded 14`), `examples/nexs31_transport.nina` (headless 109-line probe, two clients + disconnect + resize/scroll + damage ack), `examples/nexs31_window_ops.nina` (30-line host headless resize/scroll paint probe), `examples/nexs31_mach_ipc.nina` (two-process `NINA78_MACH_SHM` ping/pong demo), `examples/nexs31_wire_fixture.nina` (82-byte `create_window` payload) |
 | SDL3 host backend | `src/gfx_sdl.c`, `tests/native_gfx_sdl.c`, `docs/sdl_contracts.md` |
 | Native surface ops (host fallback) | `src/surface.h`, `src/surface.c`, `tests/unit/surface_test.c` (builtins in `src/builtins.c`, whitelist in `src/resolve.c`) |
 | RV32 target | `target/rv32/` (`start.S`, `link.ld`, `uart.c`, `string.c`, `compat/string.h`, `rv32_kernels.S`, `rv32_ref.c`, `rv32_int64.c`, `rv32_nbc.c`, `rv32_main.c`, `host_io.c`, `rv32.h`) |
 | RV32 examples/blobs | `examples/rv32_sum.nina`, `examples/rv32_objects.nina`, `examples/rv32_gfx.nina`, `examples/rv32_gfx565.nina`, `examples/rv32_surface565.nina`, `tools/bin2blob.py`, `tools/files2blob.py` |
-| Gates | `tests/run_graphics_sdl.sh`, `tests/run_nexs31.sh`, `tests/run_nexs31_transport.sh`, `tests/run_rv32.sh`, `tests/unit/mach_test.c`, `tests/unit/surface_test.c` |
+| Gates | `tests/run_graphics_sdl.sh`, `tests/run_nexs31.sh`, `tests/run_nexs31_transport.sh`, `tests/run_rv32.sh`, `tests/unit/mach_test.c`, `tests/unit/mach_ipc_test.c`, `tests/unit/surface_test.c` |
 | Marketing image | `assets/NeXS31.png` (referenced at the top of `README.md`) |
 | Plan archive | `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md` |
 
@@ -39,8 +40,8 @@ Run from `NINA-78/`:
 
 ```sh
 # Default headless build (must stay dependency-free)
-make -j2 build/NINA-78 build/mach_test
-./build/mach_test
+make -j2 build/NINA-78 build/mach_test build/mach_ipc_test
+./build/mach_test && ./build/mach_ipc_test
 sh tests/run_graphics.sh && sh tests/run_pong.sh && make check-alloc
 
 # SDL3 host build (optional host dependency: Homebrew SDL3)
@@ -51,7 +52,7 @@ sh tests/run_graphics_sdl.sh                    # dummy driver
 NINA_SDL_DRIVER=cocoa sh tests/run_graphics_sdl.sh   # real macOS window
 sh tests/run_nexs31.sh                          # golden frames + asset regen
 NINA_SDL_DRIVER=cocoa sh tests/run_nexs31.sh
-sh tests/run_nexs31_transport.sh                # 109-line transport probe + window ops + mach_test
+sh tests/run_nexs31_transport.sh                # 109-line transport probe + window ops + cross-process ipc + mach_test
 
 # RV32 target profile (requires zig, qemu-system-riscv32, python3, cc)
 sh tests/run_rv32.sh                            # or: make test-rv32
@@ -64,10 +65,12 @@ Expected highlights:
   ok, true, true`), 8 PPM dumps, golden `cksum`s `frame-0000.ppm` =
   `3165068560`, `frame-0007.ppm` = `27881232` (230415 bytes each), and
   `assets/nxv` reproducible from `assets/svg` via `svg2nxv.py --batch`.
-- `run_nexs31_transport.sh`: 109 probe lines; server 32 rx / 28 tx, client1
-  15 tx / 14 rx, client2 15 tx / 14 rx; also runs the 30-line
-  `examples/nexs31_window_ops.nina` headless paint probe and `mach_test` when
-  present.
+- `run_nexs31_transport.sh`: output `OK (109 probe lines, window ops,
+  cross-process ipc, host Mach adapter)`; server 32 rx / 28 tx, client1 15 tx
+  / 14 rx, client2 15 tx / 14 rx; also runs the 30-line
+  `examples/nexs31_window_ops.nina` headless paint probe, the two-process
+  `examples/nexs31_mach_ipc.nina` ping/pong demo (`NINA78_MACH_SHM`), and
+  `mach_test`/`mach_ipc_test` when present.
 - `run_rv32.sh`: `RV32 target checks: OK (rv32ima/ilp32 + rv32imafc/ilp32f
   ELFs, 221 transcript lines, parity with host)`; builds and runs both ABIs
   under QEMU `virt`; compares target transcript bit-for-bit with host
@@ -149,9 +152,18 @@ Expected highlights:
   incrementing `damage_sent_count`; id 41 `damage_ack` (int damage_id +
   trailer) removes the matching pending entry; `remove_client` also drops that
   port's pending entries. This is protocol-level only (server still paints
-  everything; no per-window backing store). Host `src/mach.c` is in-process
-  (16 ports, 16 services, 64 msgs, 32/port); target reuses the same file with
-  `target/rv32/compat/string.h`.
+  everything; no per-window backing store). `src/mach.c` is an in-process
+  static table (16 ports, 16 services, 64 msgs, 32/port) by default; on POSIX
+  hosts setting `NINA78_MACH_SHM` to a file path makes it mmap that file
+  `MAP_SHARED` (`SpMachShared` header magic + atomic spinlock + space;
+  `flock` around first attach/init) so independent processes share
+  ports/services/queues. The file is created/initialized by the first process
+  and not unlinked by the adapter; tests unlink a fresh path. RV32 and
+  `rv32_host_ref` compile `src/mach.c` with `-DSP_MACH_FREESTANDING` (no POSIX
+  branch; target also uses `target/rv32/compat/string.h`).
+  `tests/unit/mach_ipc_test.c` runs a fresh child via `fork`+`execv` against
+  the shared file and checks ping/pong; `examples/nexs31_mach_ipc.nina` runs
+  server/client as two NINA processes.
 - **RV32 VM** (`target/rv32/rv32_nbc.c`): executes the host `NBC1` `.nbc`
   format; static VM state + 1 MiB heap reset per run (no GC); limits: 1024
   names / 64 classes / 512 methods / 40 locals per frame / call depth 32 /
@@ -253,7 +265,8 @@ Expected highlights:
 - **No hardware claims**: QEMU `virt` bare-metal is not an ESP32-S31 image;
   no ESP32-S31 hardware/`esp-emu`, no LCD/PPA/2D-DMA HAL, no FP kernels
   (the `rv32imafc`/`ilp32f` build validates ABI/transcript only), no
-  cross-process Mach transport. State this honestly in docs/commits.
+  cross-process Mach on RV32 (the host POSIX shared-memory backend is
+  host-only in `src/mach.c`). State this honestly in docs/commits.
 
 ## Next steps (roadmap)
 
@@ -268,7 +281,9 @@ Expected highlights:
    GC/reusable heap) and on-hardware benchmark numbers (do not quote QEMU
    cycle counts as S31 performance). Native window/input paths of GFX are
    still absent on target (`gfx_poll` nil, virtual clock only).
-4. **Transport hardening**: cross-process Mach adapter behind the same 8
-   builtins (e.g. AF_UNIX SOCK_SEQPACKET + SCM_RIGHTS or target `libmach`),
-   crash cleanup without disconnect, per-window backing store/client redraw;
-   keep the 8-builtin transport ABI and legacy wire-message compatibility.
+4. **Transport hardening**: host POSIX shared-memory cross-process backend
+   done (v0.17, `NINA78_MACH_SHM`, same 8 builtins); remaining AF_UNIX
+   SOCK_SEQPACKET + SCM_RIGHTS or target `libmach`, cross-process Mach on
+   RV32, crash cleanup without disconnect, per-window backing store/client
+   redraw; keep the 8-builtin transport ABI and legacy wire-message
+   compatibility.

@@ -1,4 +1,4 @@
-# NeXS31 RV32 target profile — bare-metal bring-up (v0.16)
+# NeXS31 RV32 target profile — bare-metal bring-up (v0.17)
 
 Status: RV32IMA/ILP32 **and** RV32IMAFC/ILP32F target profiles implemented
 and verified under QEMU `virt` (`qemu-system-riscv32`) on the macOS host.
@@ -31,8 +31,8 @@ data expanded to clipped glyph blocks through `rv32_fill_rect` /
 `NXAsset#raster_rect` rectangles use the native `surface_fill_rgba` (the
 source-over NINA loop stays for `0 < a < 255`). The bounded desktop render
 dropped from 56.2M (v0.8) to 6.27M (v0.9), 624,987 (v0.11) and now
-**342,047 VM steps** (v0.16, damage subscription/ack) with identical frame
-hashes. ESP32-S31
+**342,047 VM steps** (v0.17, cross-process host adapter keeps target
+in-process) with identical frame hashes. ESP32-S31
 hardware/`esp-emu` and the LCD/PPA/2D-DMA HAL are **not** part of this
 increment (see Non-claims).
 
@@ -195,12 +195,14 @@ identical to the host reference transcript.
 
 ## Mach adapter and wire protocol on RV32
 
-`src/mach.c` (the exact host file, unmodified) is compiled for
+`src/mach.c` (the same host file, compiled with `-DSP_MACH_FREESTANDING` so
+the v0.17 POSIX shared-memory backend is excluded) is compiled for
 `riscv32-freestanding-none` using the minimal `target/rv32/compat/string.h`
-and `string.c` (`memcpy`/`memset`/`memchr`/`memcmp` only). On QEMU the
-transcript verifies:
+and `string.c` (`memcpy`/`memset`/`memchr`/`memcmp` only). The host reference
+build also passes `-DSP_MACH_FREESTANDING`, keeping in-process semantics so
+host/target transcripts match. On QEMU the transcript verifies:
 
-- `mach_port_allocate()` → 0, `mach_port_bootstrap_register("com.nexs31.window", 17, 0)`,
+- `mach_port_allocate()` → 0, `mach_port_bootstrap_register("com.nexs31.window", 0)`,
   `mach_port_bootstrap_lookup(...)` → 0;
 - `mach_msg_send(0, fixture, 82)` → pending `0->1`,
   `mach_msg_receive` returns 82 bytes identical to the NINA-produced fixture;
@@ -219,7 +221,7 @@ wire op=1 fill=0,0,10,10,255,0,0,255
 This proves the host NINA client's wire bytes reach and parse unchanged on
 the RV32 target; no protocol change was needed.
 
-## NINA bytecode on RV32 (target-profile subset, v0.16)
+## NINA bytecode on RV32 (target-profile subset, v0.17)
 
 `target/rv32/rv32_nbc.c` loads the same `NBC1` container written by
 `src/bcfile.c` (validates magic/version and all tables against the blob
@@ -597,5 +599,6 @@ implemented:
 Next target steps: (1) add an ESP32-S31 HAL backend behind the same
 `Rv32Surface`/kernel ABI (fbdev/PPA/DMA when a Linux image or `esp-emu` is
 available), (2) benchmark and tune the kernels on hardware, (3) full runtime
-contracts/blocks and a reusable heap/GC on RV32, (4) cross-process Mach
-transport / multiple clients keeping the wire protocol unchanged.
+contracts/blocks and a reusable heap/GC on RV32, (4) cross-process Mach on
+RV32 (e.g. target `libmach`) keeping the wire protocol unchanged; the host
+POSIX shared-memory backend is host-only (`SP_MACH_FREESTANDING` on target).
