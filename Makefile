@@ -77,7 +77,7 @@ LIB_SRC   := src/vm.c src/checked.c src/arena.c src/diag.c src/lexer.c \
              src/mailbox.c src/actor.c src/scheduler.c src/embed.c \
              src/codegen.c src/bcvm.c src/bcfile.c src/decimal.c src/hash.c \
              src/graph.c src/masgpack.c src/property.c src/vector.c \
-             src/bytes.c src/gfx.c src/mach.c $(GFX_SDL_SRC) \
+             src/bytes.c src/gfx.c src/mach.c src/surface.c $(GFX_SDL_SRC) \
              src/aot.c \
              src/tls.c \
              src/native_arm64.c \
@@ -102,7 +102,7 @@ UTESTS    := $(BUILD)/vm_test $(BUILD)/checked_test $(BUILD)/arena_test \
              $(BUILD)/contract_test $(BUILD)/mailbox_test \
              $(BUILD)/actor_test $(BUILD)/value_copy_test \
              $(BUILD)/scheduler_test $(BUILD)/bytes_test $(BUILD)/gfx_test \
-             $(BUILD)/mach_test
+             $(BUILD)/mach_test $(BUILD)/surface_test
 SAFETY    := $(BUILD)/safety_checked_boundaries $(BUILD)/safety_oom \
              $(BUILD)/safety_bounds $(BUILD)/safety_fuzz_lexer \
              $(BUILD)/safety_fuzz_parser $(BUILD)/safety_flow \

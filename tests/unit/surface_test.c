@@ -1,0 +1,147 @@
+/* surface_test.c — NeXS31 native surface operations (src/surface.c). */
+#include "test.h"
+
+#include "surface.h"
+
+int sp_test_failures = 0;
+
+static void test_fill(void)
+{
+    uint8_t buf[4 * 4 * 4];
+    uint32_t i;
+
+    for (i = 0; i < sizeof(buf); i++) {
+        buf[i] = 0xEE;
+    }
+    ASSERT_TRUE(sp_surface_fill_rgba(buf, sizeof(buf), 16, 4, 4, 1, 1, 2, 2,
+                                     10u | (20u << 8) | (30u << 16) |
+                                         (40u << 24)));
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 0], 10);
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 1], 20);
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 2], 30);
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 3], 40);
+    ASSERT_EQ(buf[(2 * 4 + 2) * 4 + 3], 40);
+    ASSERT_EQ(buf[0], 0xEE);
+    ASSERT_EQ(buf[(3 * 4 + 3) * 4 + 3], 0xEE);
+    ASSERT_TRUE(sp_surface_fill_rgba(buf, sizeof(buf), 16, 4, 4, 0, 0, 0, 0,
+                                     1u | (2u << 8) | (3u << 16) |
+                                         (4u << 24)));
+    /* Invalid geometry reports false and writes nothing. */
+    ASSERT_FALSE(sp_surface_fill_rgba(buf, sizeof(buf), 16, 4, 4, 3, 3, 2, 2,
+                                      0u));
+    ASSERT_FALSE(sp_surface_fill_rgba(buf, sizeof(buf), 8, 4, 4, 0, 0, 1, 1,
+                                      0u));
+}
+
+static void test_blit_rgba(void)
+{
+    uint8_t dst[3 * 3 * 4];
+    uint8_t src[2 * 2 * 4];
+    uint32_t i;
+
+    for (i = 0; i < sizeof(dst); i += 4) {
+        dst[i] = 10;
+        dst[i + 1] = 20;
+        dst[i + 2] = 30;
+        dst[i + 3] = 40;
+    }
+    /* src: (0,0) opaque, (1,0) half-alpha, (0,1) transparent, (1,1) opaque. */
+    src[0] = 200; src[1] = 100; src[2] = 50; src[3] = 255;
+    src[4] = 100; src[5] = 0;   src[6] = 200; src[7] = 128;
+    src[8] = 1;   src[9] = 2;   src[10] = 3;  src[11] = 0;
+    src[12] = 7;  src[13] = 8;  src[14] = 9;  src[15] = 255;
+    /* Clip excludes column 3 (out of surface) and row 0? clip 0,0,3,2 with
+     * destination at (1,1), scale 1: src (0,0) -> dst (1,1), etc. */
+    ASSERT_TRUE(sp_surface_blit_rgba(dst, sizeof(dst), 12, 3, 3, 0, 0, 3, 2,
+                                     src, sizeof(src), 2, 2, 1, 1, 1));
+    /* (1,1): opaque copy */
+    ASSERT_EQ(dst[(1 * 3 + 1) * 4 + 0], 200);
+    ASSERT_EQ(dst[(1 * 3 + 1) * 4 + 3], 255);
+    /* (2,1): half-alpha (100,0,200,128) over (10,20,30,40); alpha kept 40 */
+    ASSERT_EQ(dst[(1 * 3 + 2) * 4 + 0], (100 * 128 + 10 * 127) / 255);
+    ASSERT_EQ(dst[(1 * 3 + 2) * 4 + 1], (0 * 128 + 20 * 127) / 255);
+    ASSERT_EQ(dst[(1 * 3 + 2) * 4 + 2], (200 * 128 + 30 * 127) / 255);
+    ASSERT_EQ(dst[(1 * 3 + 2) * 4 + 3], 40);
+    /* (1,2): transparent source leaves the destination untouched */
+    ASSERT_EQ(dst[(2 * 3 + 1) * 4 + 0], 10);
+    ASSERT_EQ(dst[(2 * 3 + 1) * 4 + 3], 40);
+    /* (2,2) is clipped out (clip_h=2), untouched. */
+    ASSERT_EQ(dst[(2 * 3 + 2) * 4 + 0], 10);
+    /* (0,0) outside destination, untouched. */
+    ASSERT_EQ(dst[0], 10);
+    /* Scale 2 into a 4x4 surface at (0,0): pixel (3,3) copies src (1,1). */
+    for (i = 0; i < sizeof(dst); i += 4) {
+        dst[i] = 10; dst[i + 1] = 20; dst[i + 2] = 30; dst[i + 3] = 40;
+    }
+    ASSERT_TRUE(sp_surface_blit_rgba(dst, sizeof(dst), 12, 3, 3, 0, 0, 3, 3,
+                                     src, sizeof(src), 2, 2, 0, 0, 2));
+    ASSERT_EQ(dst[(0 * 3 + 0) * 4 + 0], 200);
+    ASSERT_EQ(dst[(1 * 3 + 1) * 4 + 0], 200);
+    ASSERT_EQ(dst[(2 * 3 + 2) * 4 + 0], 7);
+    ASSERT_FALSE(sp_surface_blit_rgba(dst, sizeof(dst), 12, 3, 3, 0, 0, 3, 3,
+                                      src, 4, 2, 2, 0, 0, 1));
+}
+
+static void test_blit_rgb565(void)
+{
+    uint8_t dst[2 * 2 * 2];
+    uint8_t src[2 * 1 * 4];
+    uint32_t i;
+    uint32_t pixel = (200u >> 3) << 11 | (100u >> 2) << 5 | (50u >> 3);
+
+    for (i = 0; i < sizeof(dst); i++) {
+        dst[i] = 0xAA;
+    }
+    src[0] = 200; src[1] = 100; src[2] = 50; src[3] = 255;
+    src[4] = 1;   src[5] = 2;   src[6] = 3;  src[7] = 0;
+    ASSERT_TRUE(sp_surface_blit_rgb565(dst, sizeof(dst), 4, 2, 2, 0, 0, 2, 2,
+                                       src, sizeof(src), 2, 1, 0, 0, 1));
+    ASSERT_EQ(dst[0], pixel & 0xFFu);
+    ASSERT_EQ(dst[1], (pixel >> 8) & 0xFFu);
+    ASSERT_EQ(dst[2], 0xAA);
+    ASSERT_EQ(dst[3], 0xAA);
+}
+
+static void test_raster_poly(void)
+{
+    uint8_t buf[4 * 4 * 4];
+    const int32_t xs[4] = { 1, 3, 3, 1 };
+    const int32_t ys[4] = { 1, 1, 3, 3 };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(buf); i++) {
+        buf[i] = 0;
+    }
+    ASSERT_TRUE(sp_surface_raster_poly(buf, sizeof(buf), 4, 4, xs, ys, 4,
+                                       200u | (100u << 8) | (50u << 16) |
+                                           (255u << 24)));
+    /* Pixel centres inside [1,3) x [1,3): (1,1), (2,1), (1,2), (2,2). */
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 0], 200);
+    ASSERT_EQ(buf[(2 * 4 + 2) * 4 + 1], 100);
+    ASSERT_EQ(buf[(1 * 4 + 2) * 4 + 3], 255);
+    ASSERT_EQ(buf[0], 0);
+    ASSERT_EQ(buf[(0 * 4 + 3) * 4 + 3], 0);
+    ASSERT_EQ(buf[(3 * 4 + 1) * 4 + 3], 0);
+    /* Partial alpha over the opaque pixels blends RGB and keeps alpha 255:
+     * (40*128 + 200*127)/255 = 119, (60*128 + 100*127)/255 = 79. */
+    ASSERT_TRUE(sp_surface_raster_poly(buf, sizeof(buf), 4, 4, xs, ys, 4,
+                                       40u | (60u << 8) | (80u << 16) |
+                                           (128u << 24)));
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 0], (40 * 128 + 200 * 127) / 255);
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 1], (60 * 128 + 100 * 127) / 255);
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 3], 255);
+    /* Fewer than 3 vertices or a short bitmap buffer is rejected. */
+    ASSERT_FALSE(sp_surface_raster_poly(buf, sizeof(buf), 4, 4, xs, ys, 2,
+                                        0xFFFFFFFFu));
+    ASSERT_FALSE(sp_surface_raster_poly(buf, 8, 4, 4, xs, ys, 4, 0xFFFFFFFFu));
+}
+
+int main(void)
+{
+    SP_TEST_BEGIN_RUN("surface_test");
+    test_fill();
+    test_blit_rgba();
+    test_blit_rgb565();
+    test_raster_poly();
+    SP_TEST_END_RUN();
+}

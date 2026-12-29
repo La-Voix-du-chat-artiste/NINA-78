@@ -31,7 +31,11 @@
  *              hashed directly), `gfx_poll` (always nil: no native input on
  *              the target profile), `gfx_now_ns`/`gfx_sleep_ns` (virtual
  *              monotonic clock advanced by sleeps), `gfx_close`, `gfx_error`
- *              (nil); `exit(code)` returns code -27.
+ *              (nil); `exit(code)` returns code -27; native surface
+ *              operations `surface_fill_rgba`, `surface_blit_rgba`,
+ *              `surface_blit_rgb565` and `surface_raster_poly` calling the
+ *              assembly kernels (rv32_fill_rect / rv32_blit_rgba /
+ *              rv32_blit_rgb565 / rv32_raster_poly).
  *   rejected : contracts/old/result opcodes, floats, decimals, hashes,
  *              blocks/SEND_BLOCK, actors, other builtins; heap/stack/
  *              call-depth/locals limits return negative codes.
@@ -105,6 +109,7 @@ enum {
 #define NBC_IVAR_MAX 32u
 #define NBC_ARG_MAX 16u
 #define NBC_ARRAY_MAX 2048u
+#define NBC_SURFACE_POLY_MAX 64u
 #define NBC_MAX_STEPS 200000000u
 
 enum { NT_NIL = 0, NT_BOOL, NT_INT, NT_STR, NT_ARR, NT_OBJ, NT_BYTES };
@@ -874,6 +879,206 @@ static int gfx_present_target(const NbcVal *args, uint32_t argc, NbcVal *out)
     return 0;
 }
 
+/* NeXS31 v0.9 native surface operations: NINA builtins surface_fill_rgba,
+ * surface_blit_rgba, surface_blit_rgb565 and surface_raster_poly bound to the
+ * RV32 kernels (rv32_ref_* macro aliases on the host reference build). The
+ * argument checks mirror src/surface.c so both sides return the same bool
+ * for the same inputs. */
+static int surface_i32(const NbcVal *args, uint32_t idx, int32_t *out)
+{
+    if (args[idx].tag != NT_INT || args[idx].i < -2147483648LL ||
+        args[idx].i > 2147483647LL) {
+        return -14;
+    }
+    *out = (int32_t)args[idx].i;
+    return 0;
+}
+
+static int surface_byte(const NbcVal *args, uint32_t idx, int32_t *out)
+{
+    if (args[idx].tag != NT_INT || args[idx].i < 0 || args[idx].i > 255) {
+        return -14;
+    }
+    *out = (int32_t)args[idx].i;
+    return 0;
+}
+
+static int surface_fill_builtin(const NbcVal *args, uint32_t argc, NbcVal *out)
+{
+    NbcBytes *b;
+    int32_t stride, width, height, x, y, w, h, r, g, bcol, a;
+    Rv32Surface surf;
+
+    if (argc != 12u || args[0].tag != NT_BYTES || args[0].ptr == 0) {
+        return -14;
+    }
+    b = (NbcBytes *)args[0].ptr;
+    if (surface_i32(args, 1u, &stride) != 0 ||
+        surface_i32(args, 2u, &width) != 0 ||
+        surface_i32(args, 3u, &height) != 0 ||
+        surface_i32(args, 4u, &x) != 0 ||
+        surface_i32(args, 5u, &y) != 0 ||
+        surface_i32(args, 6u, &w) != 0 ||
+        surface_i32(args, 7u, &h) != 0 ||
+        surface_byte(args, 8u, &r) != 0 ||
+        surface_byte(args, 9u, &g) != 0 ||
+        surface_byte(args, 10u, &bcol) != 0 ||
+        surface_byte(args, 11u, &a) != 0) {
+        return -14;
+    }
+    if (b->data == 0 || width <= 0 || height <= 0 ||
+        (int64_t)stride < (int64_t)width * 4 || x < 0 || y < 0 || w < 0 ||
+        h < 0 || (int64_t)x + (int64_t)w > (int64_t)width ||
+        (int64_t)y + (int64_t)h > (int64_t)height ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)b->len) {
+        *out = val_bool(0);
+        return 0;
+    }
+    surf.pixels = b->data;
+    surf.pitch = stride;
+    surf.width = width;
+    surf.height = height;
+    surf.clip_x = 0;
+    surf.clip_y = 0;
+    surf.clip_w = width;
+    surf.clip_h = height;
+    rv32_fill_rect(&surf, x, y, w, h, RV32_RGBA(r, g, bcol, a));
+    *out = val_bool(1);
+    return 0;
+}
+
+static int surface_blit_builtin(const NbcVal *args, uint32_t argc,
+                                NbcVal *out, int rgb565)
+{
+    NbcBytes *dst;
+    NbcBytes *src;
+    int32_t stride, dw, dh, cx, cy, cw, ch, sw, sh, x, y, scale;
+    Rv32Surface surf;
+    Rv32Bitmap bmp;
+
+    if (argc != 14u || args[0].tag != NT_BYTES || args[0].ptr == 0 ||
+        args[8].tag != NT_BYTES || args[8].ptr == 0) {
+        return -14;
+    }
+    dst = (NbcBytes *)args[0].ptr;
+    src = (NbcBytes *)args[8].ptr;
+    if (surface_i32(args, 1u, &stride) != 0 ||
+        surface_i32(args, 2u, &dw) != 0 ||
+        surface_i32(args, 3u, &dh) != 0 ||
+        surface_i32(args, 4u, &cx) != 0 ||
+        surface_i32(args, 5u, &cy) != 0 ||
+        surface_i32(args, 6u, &cw) != 0 ||
+        surface_i32(args, 7u, &ch) != 0 ||
+        surface_i32(args, 9u, &sw) != 0 ||
+        surface_i32(args, 10u, &sh) != 0 ||
+        surface_i32(args, 11u, &x) != 0 ||
+        surface_i32(args, 12u, &y) != 0 ||
+        surface_i32(args, 13u, &scale) != 0) {
+        return -14;
+    }
+    if (dst->data == 0 || dw <= 0 || dh <= 0 || scale <= 0 ||
+        (int64_t)stride < (int64_t)dw * (rgb565 ? 2 : 4) ||
+        (uint64_t)stride * (uint64_t)dh > (uint64_t)dst->len ||
+        (int64_t)sw * (int64_t)scale > 2147483647LL ||
+        (int64_t)sh * (int64_t)scale > 2147483647LL ||
+        (int64_t)cx + (int64_t)cw > 2147483647LL ||
+        (int64_t)cy + (int64_t)ch > 2147483647LL) {
+        *out = val_bool(0);
+        return 0;
+    }
+    if (cw <= 0 || ch <= 0 || sw <= 0 || sh <= 0) {
+        *out = val_bool(1);
+        return 0;
+    }
+    if (src->data == 0 ||
+        (uint64_t)sw * (uint64_t)sh * 4u > (uint64_t)src->len) {
+        *out = val_bool(0);
+        return 0;
+    }
+    surf.pixels = dst->data;
+    surf.pitch = stride;
+    surf.width = dw;
+    surf.height = dh;
+    surf.clip_x = cx;
+    surf.clip_y = cy;
+    surf.clip_w = cw;
+    surf.clip_h = ch;
+    bmp.pixels = src->data;
+    bmp.width = sw;
+    bmp.height = sh;
+    if (rgb565) {
+        rv32_blit_rgb565(&surf, &bmp, x, y, scale);
+    } else {
+        rv32_blit_rgba(&surf, &bmp, x, y, scale);
+    }
+    *out = val_bool(1);
+    return 0;
+}
+
+static int surface_raster_poly_builtin(const NbcVal *args, uint32_t argc,
+                                       NbcVal *out)
+{
+    NbcBytes *b;
+    NbcArr *xs_arr;
+    NbcArr *ys_arr;
+    int32_t width, height, r, g, bcol, a;
+    int32_t xs[NBC_SURFACE_POLY_MAX];
+    int32_t ys[NBC_SURFACE_POLY_MAX];
+    int32_t scratch[NBC_SURFACE_POLY_MAX * 2];
+    Rv32PolyArgs pa;
+    uint32_t n, i;
+
+    if (argc != 9u || args[0].tag != NT_BYTES || args[0].ptr == 0 ||
+        args[3].tag != NT_ARR || args[3].ptr == 0 ||
+        args[4].tag != NT_ARR || args[4].ptr == 0) {
+        return -14;
+    }
+    b = (NbcBytes *)args[0].ptr;
+    xs_arr = (NbcArr *)args[3].ptr;
+    ys_arr = (NbcArr *)args[4].ptr;
+    if (surface_i32(args, 1u, &width) != 0 ||
+        surface_i32(args, 2u, &height) != 0 ||
+        surface_byte(args, 5u, &r) != 0 ||
+        surface_byte(args, 6u, &g) != 0 ||
+        surface_byte(args, 7u, &bcol) != 0 ||
+        surface_byte(args, 8u, &a) != 0) {
+        return -14;
+    }
+    n = xs_arr->len;
+    if (n != ys_arr->len || n < 3u || n > NBC_SURFACE_POLY_MAX) {
+        *out = val_bool(0);
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        int32_t vx, vy;
+
+        if (surface_i32(xs_arr->items + i, 0u, &vx) != 0 ||
+            surface_i32(ys_arr->items + i, 0u, &vy) != 0) {
+            return -14;
+        }
+        xs[i] = vx;
+        ys[i] = vy;
+    }
+    if (b->data == 0 || width <= 0 || height <= 0 ||
+        (uint64_t)width * (uint64_t)height * 4u > (uint64_t)b->len) {
+        *out = val_bool(0);
+        return 0;
+    }
+    pa.pixels = b->data;
+    pa.pitch = width * 4;
+    pa.width = width;
+    pa.height = height;
+    pa.xs = xs;
+    pa.ys = ys;
+    pa.count = (int32_t)n;
+    pa.rgba = RV32_RGBA(r, g, bcol, a);
+    pa.scratch = scratch;
+    pa.scratch_cap = (int32_t)(NBC_SURFACE_POLY_MAX * 2u);
+    rv32_raster_poly(&pa);
+    *out = val_bool(1);
+    return 0;
+}
+
 static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
                             const NbcVal *args, uint32_t argc, NbcVal *out)
 {
@@ -1144,6 +1349,18 @@ static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
         }
         if (name_is(vm, sym, "exit", 4)) {
             return -27;
+        }
+        if (name_is(vm, sym, "surface_fill_rgba", 17)) {
+            return surface_fill_builtin(args, argc, out);
+        }
+        if (name_is(vm, sym, "surface_blit_rgba", 17)) {
+            return surface_blit_builtin(args, argc, out, 0);
+        }
+        if (name_is(vm, sym, "surface_blit_rgb565", 19)) {
+            return surface_blit_builtin(args, argc, out, 1);
+        }
+        if (name_is(vm, sym, "surface_raster_poly", 19)) {
+            return surface_raster_poly_builtin(args, argc, out);
         }
         return -14;
     }

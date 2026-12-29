@@ -233,64 +233,18 @@ class NXCanvas
   end
 
   # Blit a cached RGBA88 picture (NXBitmap) at logical (x, y), integer scale.
-  # Pixels are written straight into the surface Bytes; alpha-blended where
-  # 0 < alpha < 255 (RGBA8888 surfaces; RGB565 takes the opaque copy path).
+  # The native surface_blit_rgba / surface_blit_rgb565 operations mirror the
+  # original loop (clipped to the canvas clip rect, alpha-blended where
+  # 0 < alpha < 255 for RGBA8888; RGB565 packs sa > 0 pixels) and run as
+  # RV32 assembly kernels on target, src/surface.c on host.
   def draw_bitmap(bitmap, x, y, scale)
     if bitmap == nil || scale <= 0
       return false
     end
-    src = bitmap.bytes
-    sw = bitmap.width
-    sh = bitmap.height
-    bytes = @surface.bytes
-    stride = @surface.stride
-    bpp = @surface.bytes_per_pixel
-    surface_h = @surface.height
-    out_w = sw * scale
-    out_h = sh * scale
-    dy = 0
-    while dy < out_h
-      qy = y + dy
-      if qy >= @clip_y && qy < @clip_y + @clip_h && qy >= 0 && qy < surface_h
-        dx = 0
-        while dx < out_w
-          qx = x + dx
-          if qx >= @clip_x && qx < @clip_x + @clip_w && qx >= 0
-            sp = ((dy / scale) * sw + (dx / scale)) * 4
-            sa = src[sp + 3]
-            if sa > 0
-              pos = qy * stride + qx * bpp
-              sr = src[sp]
-              sg = src[sp + 1]
-              sb = src[sp + 2]
-              if bpp == 4
-                if sa == 255
-                  bytes[pos] = sr
-                  bytes[pos + 1] = sg
-                  bytes[pos + 2] = sb
-                  bytes[pos + 3] = 255
-                else
-                  inv = 255 - sa
-                  bytes[pos] = (sr * sa + bytes[pos] * inv) / 255
-                  bytes[pos + 1] = (sg * sa + bytes[pos + 1] * inv) / 255
-                  bytes[pos + 2] = (sb * sa + bytes[pos + 2] * inv) / 255
-                end
-              else
-                red5 = sr / 8
-                green6 = sg / 4
-                blue5 = sb / 8
-                pixel = red5 * 2048 + green6 * 32 + blue5
-                bytes[pos] = pixel % 256
-                bytes[pos + 1] = pixel / 256
-              end
-            end
-          end
-          dx += 1
-        end
-      end
-      dy += 1
+    if @surface.bytes_per_pixel == 4
+      return surface_blit_rgba(@surface.bytes, @surface.stride, @surface.width, @surface.height, @clip_x, @clip_y, @clip_w, @clip_h, bitmap.bytes, bitmap.width, bitmap.height, x, y, scale)
     end
-    true
+    return surface_blit_rgb565(@surface.bytes, @surface.stride, @surface.width, @surface.height, @clip_x, @clip_y, @clip_w, @clip_h, bitmap.bytes, bitmap.width, bitmap.height, x, y, scale)
   end
 
   # Procedural 32x32 vector-style icons (fallback when no .nxv asset exists).

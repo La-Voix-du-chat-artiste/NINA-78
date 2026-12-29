@@ -787,6 +787,11 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "gfx_poll", "gfx_now_ns",
                                                "gfx_sleep_ns", "gfx_close",
                                                "gfx_error",
+                                               /* NeXS31 native surface ops */
+                                               "surface_fill_rgba",
+                                               "surface_blit_rgba",
+                                               "surface_blit_rgb565",
+                                               "surface_raster_poly",
                                                /* Host Mach-shaped transport */
                                                "mach_port_allocate",
                                                "mach_port_destroy",

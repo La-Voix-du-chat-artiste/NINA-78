@@ -12,6 +12,7 @@
 #include "gfx.h"
 #include "hash.h"
 #include "mach.h"
+#include "surface.h"
 #include "masgpack.h"
 #include "tls.h"
 
@@ -920,6 +921,185 @@ static bool fn_gfx_present(SpBuiltinCtx *x)
         return gfx_builtin_fail(x, status, "gfx_present");
     }
     *x->out = sp_value_bool(true);
+    return true;
+}
+
+/* NeXS31 native surface operations (v0.9). These are NINA-level builtins
+ * used by lib/gfx.nina, lib/nexs31.nina and lib/nexs31_assets.nina to leave
+ * the per-pixel NINA loops; the seven NINA_GFX_* host backend calls are
+ * unchanged. Host implementations live in src/surface.c and match the RV32
+ * assembly kernels / target/rv32/rv32_ref.c bit for bit. */
+static bool surface_i32_arg(SpBuiltinCtx *x, int arg, int32_t *out,
+                            const char *what)
+{
+    int64_t v = 0;
+
+    if (!sp_value_as_int(x->args[arg], &v) || v < INT32_MIN ||
+        v > INT32_MAX) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "%s attend un entier 32 bits", what);
+        return false;
+    }
+    *out = (int32_t)v;
+    return true;
+}
+
+static bool surface_byte_arg(SpBuiltinCtx *x, int arg, uint8_t *out,
+                             const char *what)
+{
+    int64_t v = 0;
+
+    if (!sp_value_as_int(x->args[arg], &v) || v < 0 || v > 255) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "%s attend un entier 0..255", what);
+        return false;
+    }
+    *out = (uint8_t)v;
+    return true;
+}
+
+static bool surface_bytes_arg(SpBuiltinCtx *x, int arg, SpBytes **out,
+                              const char *what)
+{
+    if (!sp_value_as_bytes(x->args[arg], out) || *out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "%s attend un Bytes", what);
+        return false;
+    }
+    return true;
+}
+
+static bool fn_surface_fill_rgba(SpBuiltinCtx *x)
+{
+    SpBytes *bytes = NULL;
+    int32_t stride, width, height, px, py, w, h;
+    uint8_t r, g, b, a;
+
+    if (!surface_bytes_arg(x, 0, &bytes, "surface_fill_rgba pixels") ||
+        !surface_i32_arg(x, 1, &stride, "surface_fill_rgba stride") ||
+        !surface_i32_arg(x, 2, &width, "surface_fill_rgba width") ||
+        !surface_i32_arg(x, 3, &height, "surface_fill_rgba height") ||
+        !surface_i32_arg(x, 4, &px, "surface_fill_rgba x") ||
+        !surface_i32_arg(x, 5, &py, "surface_fill_rgba y") ||
+        !surface_i32_arg(x, 6, &w, "surface_fill_rgba w") ||
+        !surface_i32_arg(x, 7, &h, "surface_fill_rgba h") ||
+        !surface_byte_arg(x, 8, &r, "surface_fill_rgba red") ||
+        !surface_byte_arg(x, 9, &g, "surface_fill_rgba green") ||
+        !surface_byte_arg(x, 10, &b, "surface_fill_rgba blue") ||
+        !surface_byte_arg(x, 11, &a, "surface_fill_rgba alpha")) {
+        return false;
+    }
+    *x->out = sp_value_bool(sp_surface_fill_rgba(
+        bytes->data, bytes->len, stride, width, height, px, py, w, h,
+        (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) |
+            ((uint32_t)a << 24)));
+    return true;
+}
+
+static bool surface_blit_builtin(SpBuiltinCtx *x, bool rgb565)
+{
+    SpBytes *dst = NULL;
+    SpBytes *src = NULL;
+    int32_t stride, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h;
+    int32_t src_w, src_h, bx, by, scale;
+    bool ok;
+
+    if (!surface_bytes_arg(x, 0, &dst, "surface_blit dst") ||
+        !surface_i32_arg(x, 1, &stride, "surface_blit stride") ||
+        !surface_i32_arg(x, 2, &dst_w, "surface_blit width") ||
+        !surface_i32_arg(x, 3, &dst_h, "surface_blit height") ||
+        !surface_i32_arg(x, 4, &clip_x, "surface_blit clip_x") ||
+        !surface_i32_arg(x, 5, &clip_y, "surface_blit clip_y") ||
+        !surface_i32_arg(x, 6, &clip_w, "surface_blit clip_w") ||
+        !surface_i32_arg(x, 7, &clip_h, "surface_blit clip_h") ||
+        !surface_bytes_arg(x, 8, &src, "surface_blit src") ||
+        !surface_i32_arg(x, 9, &src_w, "surface_blit src_width") ||
+        !surface_i32_arg(x, 10, &src_h, "surface_blit src_height") ||
+        !surface_i32_arg(x, 11, &bx, "surface_blit x") ||
+        !surface_i32_arg(x, 12, &by, "surface_blit y") ||
+        !surface_i32_arg(x, 13, &scale, "surface_blit scale")) {
+        return false;
+    }
+    if (rgb565) {
+        ok = sp_surface_blit_rgb565(dst->data, dst->len, stride, dst_w, dst_h,
+                                    clip_x, clip_y, clip_w, clip_h, src->data,
+                                    src->len, src_w, src_h, bx, by, scale);
+    } else {
+        ok = sp_surface_blit_rgba(dst->data, dst->len, stride, dst_w, dst_h,
+                                  clip_x, clip_y, clip_w, clip_h, src->data,
+                                  src->len, src_w, src_h, bx, by, scale);
+    }
+    *x->out = sp_value_bool(ok);
+    return true;
+}
+
+static bool fn_surface_blit_rgba(SpBuiltinCtx *x)
+{
+    return surface_blit_builtin(x, false);
+}
+
+static bool fn_surface_blit_rgb565(SpBuiltinCtx *x)
+{
+    return surface_blit_builtin(x, true);
+}
+
+static bool fn_surface_raster_poly(SpBuiltinCtx *x)
+{
+    SpBytes *bytes = NULL;
+    int32_t width, height;
+    SpArray *xs_arr = NULL;
+    SpArray *ys_arr = NULL;
+    int32_t xs[SP_SURFACE_POLY_MAX];
+    int32_t ys[SP_SURFACE_POLY_MAX];
+    size_t n, i;
+    uint8_t r, g, b, a;
+
+    if (!surface_bytes_arg(x, 0, &bytes, "surface_raster_poly pixels") ||
+        !surface_i32_arg(x, 1, &width, "surface_raster_poly width") ||
+        !surface_i32_arg(x, 2, &height, "surface_raster_poly height") ||
+        !sp_value_as_array(x->args[3], &xs_arr) || xs_arr == NULL ||
+        !sp_value_as_array(x->args[4], &ys_arr) || ys_arr == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "surface_raster_poly attend pixels, width, height, xs, ys");
+        return false;
+    }
+    n = sp_array_length(xs_arr);
+    if (n != sp_array_length(ys_arr) || n < 3 ||
+        n > SP_SURFACE_POLY_MAX) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "surface_raster_poly: 3..%d sommets attendus",
+                    SP_SURFACE_POLY_MAX);
+        return false;
+    }
+    for (i = 0; i < n; i++) {
+        SpValue vx, vy;
+        int64_t iv = 0;
+
+        if (sp_array_get(xs_arr, (int64_t)i, &vx) != SP_INDEX_OK ||
+            !sp_value_as_int(vx, &iv) || iv < INT32_MIN || iv > INT32_MAX) {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "surface_raster_poly xs doit etre un tableau d'entiers");
+            return false;
+        }
+        xs[i] = (int32_t)iv;
+        if (sp_array_get(ys_arr, (int64_t)i, &vy) != SP_INDEX_OK ||
+            !sp_value_as_int(vy, &iv) || iv < INT32_MIN || iv > INT32_MAX) {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "surface_raster_poly ys doit etre un tableau d'entiers");
+            return false;
+        }
+        ys[i] = (int32_t)iv;
+    }
+    if (!surface_byte_arg(x, 5, &r, "surface_raster_poly red") ||
+        !surface_byte_arg(x, 6, &g, "surface_raster_poly green") ||
+        !surface_byte_arg(x, 7, &b, "surface_raster_poly blue") ||
+        !surface_byte_arg(x, 8, &a, "surface_raster_poly alpha")) {
+        return false;
+    }
+    *x->out = sp_value_bool(sp_surface_raster_poly(
+        bytes->data, bytes->len, width, height, xs, ys, (int32_t)n,
+        (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) |
+            ((uint32_t)a << 24)));
     return true;
 }
 
@@ -6079,6 +6259,12 @@ static const SpBuiltinInfo k_builtins[] = {
     { "gfx_sleep_ns", 12, SP_RECV_NONE, 2, 2, fn_gfx_sleep_ns, NULL },
     { "gfx_close", 9, SP_RECV_NONE, 1, 1, fn_gfx_close, NULL },
     { "gfx_error", 9, SP_RECV_NONE, 0, 0, fn_gfx_error, NULL },
+    /* NeXS31 native surface operations (src/surface.h; RV32 kernels on
+     * target). Same semantics as the original NINA loops. */
+    { "surface_fill_rgba", 17, SP_RECV_NONE, 12, 12, fn_surface_fill_rgba, NULL },
+    { "surface_blit_rgba", 17, SP_RECV_NONE, 14, 14, fn_surface_blit_rgba, NULL },
+    { "surface_blit_rgb565", 19, SP_RECV_NONE, 14, 14, fn_surface_blit_rgb565, NULL },
+    { "surface_raster_poly", 19, SP_RECV_NONE, 9, 9, fn_surface_raster_poly, NULL },
     /* Host Mach-shaped port/message adapter (src/mach.h). */
     { "mach_port_allocate", 18, SP_RECV_NONE, 0, 0, fn_mach_port_allocate, NULL },
     { "mach_port_destroy", 17, SP_RECV_NONE, 1, 1, fn_mach_port_destroy, NULL },

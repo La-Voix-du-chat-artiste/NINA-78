@@ -159,6 +159,9 @@ class NXAsset
     b = shape[5]
     a = shape[6]
     n = xs.length
+    if n >= 3 && n <= 64
+      return surface_raster_poly(bitmap.bytes, @width, @height, xs, ys, r, g, b, a)
+    end
     y = 0
     while y < @height
       yc2 = 2 * y + 1

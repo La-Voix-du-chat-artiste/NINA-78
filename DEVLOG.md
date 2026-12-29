@@ -1602,3 +1602,39 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   (`fill_rect`/`draw_bitmap`/rastérisation d'assets) toujours en bytecode
   (56.2M pas pour le desktop), pas de fenêtre/entrée native, QEMU `virt`
   seulement, pas de matériel S31/`esp-emu`/HAL LCD/PPA/2D-DMA.
+
+## NeXS31 — opérations de surface natives fill/blit/poly (v0.9, 2026-12-29)
+
+- Quatre builtins NINA sans récepteur (`surface_fill_rgba`,
+  `surface_blit_rgba`, `surface_blit_rgb565`, `surface_raster_poly`)
+  ajoutés à la table `src/builtins.c` et à la whitelist `src/resolve.c` ;
+  les sept opérations `NINA_GFX_*` sont inchangées. Implémentation hôte
+  dans `src/surface.h`/`src/surface.c` (aucune allocation, sémantique
+  bit-exacte avec `target/rv32/rv32_ref.c` et les boucles NINA d'origine) ;
+  sur la VM `.nbc` RV32 ils appellent directement les noyaux assembleur
+  `rv32_fill_rect`, `rv32_blit_rgba`, `rv32_blit_rgb565`,
+  `rv32_raster_poly` (`rv32_ref_*` via macros sur le build hôte de
+  référence).
+- Bibliothèques passées aux opérations natives : `GFXSurface#fill_rect`
+  (RGBA8888 ; RGB565 garde sa boucle), `NXCanvas#draw_bitmap` (RGBA8888 et
+  RGB565) et `NXAsset#raster_poly` (3..64 sommets, sinon repli boucle
+  NINA). `raster_rect`, le texte NXCanvas et `fill_rect` RGB565 restent en
+  NINA.
+- Effet mesuré sur le rendu desktop borné (`--bounded 14`) : 56 165 638 →
+  **6 271 869 pas VM** (~9× moins), résumé 11 lignes et 8 hachages de frames
+  identiques (`f34ac82c … 2352895c`) ; `rv32_gfx` reste à 1213 pas et
+  `22c8a912` ; transport inchangé (53 773 pas). Le gate `run_rv32.sh` passe
+  en ~6 s (contre ~17–25 s). Transcript hôte/cible toujours 119 lignes sur
+  `rv32ima/ilp32` et `rv32imafc/ilp32f`.
+- Tests : nouveau `tests/unit/surface_test.c` (fill, blit RGBA alpha/clip/
+  échelle, blit RGB565, polygone composite alpha, rejets géométrie) ajouté
+  à `UTESTS` ; les CRCs golden `run_nexs31.sh` (dummy + cocoa), la sonde
+  transport, `run_graphics*`, `run_pong.sh`, `make test` et `check-alloc`
+  passent inchangés. `docs/grammar.md` §14 documente les quatre builtins,
+  `docs/nexs31.md`, `docs/rv32_target.md`, `docs/nexs31_agent_notes.md`,
+  `README.md` mis à jour en v0.9.
+- Non-claims maintenus : pas encore de noyau RGB565→source pour `gfx_present`
+  (sessions RGB565 hachées directement), `fill_rect` RGB565 et glyphes texte
+  en NINA, polygone natif limité à 3..64 sommets et |coords| ≤ 256 sur
+  cible, QEMU `virt` seulement, pas de matériel S31/`esp-emu`/HAL LCD/PPA/
+  2D-DMA.

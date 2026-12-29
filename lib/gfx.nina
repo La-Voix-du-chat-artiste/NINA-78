@@ -124,6 +124,12 @@ class GFXSurface
     if x < 0 || y < 0 || w < 0 || h < 0 || r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255 || a < 0 || a > 255 || w > @width || h > @height || x > @width - w || y > @height - h
       return false
     end
+    # RGBA8888 surfaces use the native surface_fill_rgba operation (RV32
+    # rv32_fill_rect kernel on target, src/surface.c on host). RGB565 keeps
+    # the portable loop below.
+    if @bytes_per_pixel == 4
+      return surface_fill_rgba(@bytes, @stride, @width, @height, x, y, w, h, r, g, b, a)
+    end
     # Validate once and write directly. Calling set_pixel for every pixel
     # allocates a method frame per pixel in the monotone hosted arena.
     pixel = 0

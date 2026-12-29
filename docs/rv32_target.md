@@ -1,4 +1,4 @@
-# NeXS31 RV32 target profile — bare-metal bring-up (v0.8)
+# NeXS31 RV32 target profile — bare-metal bring-up (v0.9)
 
 Status: RV32IMA/ILP32 **and** RV32IMAFC/ILP32F target profiles implemented
 and verified under QEMU `virt` (`qemu-system-riscv32`) on the macOS host.
@@ -17,9 +17,14 @@ frames. The RGBA8888 present path goes through an `Rv32Surface` output
 surface and the assembly `rv32_fill_rect` (background clear) +
 `rv32_blit_rgba` (frame upload) kernels, exercised by a dedicated
 `examples/rv32_gfx.nina` compositing case (transparent, partial-alpha and
-opaque pixels over a translucent background). ESP32-S31 hardware/`esp-emu`
-and the LCD/PPA/2D-DMA HAL are **not** part of this increment (see
-Non-claims).
+opaque pixels over a translucent background). RGBA8888 fills, bitmap blits
+and polygon rasterisation in the libraries now call native surface builtins
+(`surface_fill_rgba`, `surface_blit_rgba`, `surface_blit_rgb565`,
+`surface_raster_poly`) bound to the same assembly kernels on target and to
+bit-exact C in `src/surface.c` on host; the bounded desktop render dropped
+from 56.2M to 6.27M VM steps with identical frame hashes. ESP32-S31
+hardware/`esp-emu` and the LCD/PPA/2D-DMA HAL are **not** part of this
+increment (see Non-claims).
 
 ## Run it
 
@@ -215,15 +220,21 @@ length) and executes an expanded subset of the host bytecode VM:
   directly), `gfx_poll` (always `nil`: no native input on the target
   profile), `gfx_now_ns`/`gfx_sleep_ns` (virtual monotonic clock advanced
   only by sleeps), `gfx_close` (returns `true`) and `gfx_error` (`nil`);
-  `exit(code)` returns code `-27`.
+  `exit(code)` returns code `-27`; and the four native surface operations
+  `surface_fill_rgba`, `surface_blit_rgba`, `surface_blit_rgb565`,
+  `surface_raster_poly` (argument checks mirror `src/surface.c`; they call
+  `rv32_fill_rect`, `rv32_blit_rgba`, `rv32_blit_rgb565` and
+  `rv32_raster_poly`, with 3..64 vertices for polygons and the documented
+  |coords| ≤ 256 assumption).
 - **limits**: 1024 names / 64 classes / 512 methods tables, 256-slot value
   stack, 40 locals per frame, call depth 32, 256 objects, 2048-element array
   cap, 1 MiB bump heap reset at each run (no GC), **200M-step budget** (the
-  bounded desktop render uses 56,165,638 steps, mostly the per-pixel
-  `GFXSurface#fill_rect` loop); VM state is static (not on the target stack),
-  target stack 256 KiB, BSS footprint of the test ELF is ~2.66 MiB (1 MiB VM
-  heap + 1.17 MiB GFX output buffer + stack/buffers), text ~462 KiB with the
-  embedded transport + desktop bytecode.
+  bounded desktop render uses **6,271,869 steps** since the RGBA8888
+  fill/blit/polygon loops moved to native surface builtins; it was
+  56,165,638 steps in v0.7/v0.8); VM state is static (not on the target
+  stack), target stack 256 KiB, BSS footprint of the test ELF is ~2.66 MiB
+  (1 MiB VM heap + 1.17 MiB GFX output buffer + stack/buffers), text ~458
+  KiB with the embedded transport + desktop bytecode.
 - **rejected** (`rc < 0`): contracts/`old`/`result` opcodes, floats,
   decimals, hashes, blocks/`SEND_BLOCK`, actors, other builtins; native
   window/event/input paths of GFX (the target profile is headless);
@@ -236,10 +247,11 @@ both match host `NINA-78 run`. The full NeXS31 transport probe compiled to
 (see transcript below), including asset rasterisation from embedded `.nxv`
 files (`NXAssetCache` -> `NXBitmap` -> `Bytes`), wire codec
 (`NXWireWriter`/`NXWireReader`), window server/client and Mach messaging.
-The bounded desktop demo (`--bounded 14`) runs in **56,165,638 VM steps**,
-prints the same 11-line summary as the host (`13, 8, false, 0, 1, 140, 88,
-false, ok, true, true`) and presents 8 frames whose FNV-1a hashes are
-identical to the host SDL logical frames:
+The bounded desktop demo (`--bounded 14`) runs in **6,271,869 VM steps**
+(56,165,638 before the v0.9 native surface builtins), prints the same
+11-line summary as the host (`13, 8, false, 0, 1, 140, 88, false, ok, true,
+true`) and presents 8 frames whose FNV-1a hashes are identical to the host
+SDL logical frames:
 `f34ac82c 07530713 51226575 a243b7bb 727ffcb4 e17e2d2c b2f548be 2352895c`.
 Its RGBA8888 present path now runs through the `Rv32Surface` output buffer:
 each frame is background-cleared by `rv32_fill_rect` and uploaded with
@@ -249,10 +261,16 @@ host↔target transcript diff proves the assembly present path equals the C
 reference on all 8 frames. `examples/rv32_gfx.nina` adds a 4x4 compositing
 case (transparent skipped, partial-alpha blend preserves destination alpha,
 opaque copy, translucent background): 1213 VM steps, hash `22c8a912`,
-identical to an independent Python composite. The RGB565 session path still
-expands/hashes the NINA `Bytes` directly (no assembly kernel for RGB565
-source upload yet), and the NINA drawing loops themselves still run in NINA
-bytecode rather than through native surface fill/blit/poly calls.
+identical to an independent Python composite. Since v0.9, the libraries call
+the native surface builtins `surface_fill_rgba` (RGBA8888
+`GFXSurface#fill_rect`), `surface_blit_rgba`/`surface_blit_rgb565`
+(`NXCanvas#draw_bitmap`) and `surface_raster_poly` (`NXAsset#raster_poly`):
+on target these run the assembly kernels directly from the VM (host reference
+build uses `rv32_ref_*`), so host↔target transcript parity covers fill,
+RGBA/RGB565 blit and polygon compositing inside the desktop render and asset
+rasterisation. The RGB565 session path still expands/hashes the NINA `Bytes`
+directly (no assembly kernel for RGB565 source upload yet); RGB565
+`fill_rect` and NXCanvas text glyph drawing still use NINA loops.
 
 ## Verified transcript (RV32 = host, 119 lines)
 
@@ -378,18 +396,16 @@ implemented:
   or resize path on the target profile (`gfx_poll` always returns `nil`,
   time is a virtual clock advanced by `gfx_sleep_ns`), present is full-frame
   RGBA8888 through an `Rv32Surface` (`rv32_fill_rect` + `rv32_blit_rgba`)
-  while RGB565 sessions are hashed directly, the NINA drawing loops
-  (fill_rect/draw_bitmap/asset rasterisation) still run as NINA bytecode
-  rather than native surface operations, and the assembly polygon kernel
-  documents a |coord| ≤ 256 range assumption.
+  while RGB565 sessions are hashed directly, RGBA8888 fill / RGBA-RGB565 blit
+  / polygon raster go through native surface builtins on host and target
+  while RGB565 fill and text glyph drawing still run in NINA loops, and the
+  assembly polygon kernel documents a |coord| ≤ 256 range assumption.
 - No meaningful cycle benchmark on QEMU (TCG timing is not S31 hardware);
   benchmark numbers must come from a real board or `esp-emu`.
 
-Next target steps: (1) add native NINA-visible surface operations backed by
-the assembly kernels (fill/blit/poly) so the per-pixel NINA `fill_rect` /
-`draw_bitmap` loops leave the VM step budget (host fallback implemented
-bit-exact in C, same 7-op `NINA_GFX_*` ABI untouched), and an RGB565-source
-present kernel, (2) add an ESP32-S31 HAL backend behind the same
-`Rv32Surface`/kernel ABI (fbdev/PPA/DMA when a Linux image or `esp-emu` is
-available), (3) benchmark and tune the kernels on hardware, (4) full runtime
-contracts/blocks and a reusable heap/GC on RV32.
+Next target steps: (1) an RGB565-source present kernel and native fast paths
+for RGB565 fill and text glyph drawing if profiling warrants it, (2) add an
+ESP32-S31 HAL backend behind the same `Rv32Surface`/kernel ABI (fbdev/PPA/
+DMA when a Linux image or `esp-emu` is available), (3) benchmark and tune
+the kernels on hardware, (4) full runtime contracts/blocks and a reusable
+heap/GC on RV32.
