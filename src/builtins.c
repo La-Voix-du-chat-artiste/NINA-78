@@ -1025,6 +1025,52 @@ static bool fn_surface_fill_rgb565(SpBuiltinCtx *x)
     return true;
 }
 
+static bool fn_surface_text_rgba(SpBuiltinCtx *x)
+{
+    SpBytes *bytes = NULL;
+    SpString *text = NULL;
+    SpString *font = NULL;
+    int32_t stride, width, height, clip_x, clip_y, clip_w, clip_h;
+    int32_t px, py, scale;
+    uint8_t r, g, b, a;
+
+    if (!surface_bytes_arg(x, 0, &bytes, "surface_text_rgba pixels") ||
+        !surface_i32_arg(x, 1, &stride, "surface_text_rgba stride") ||
+        !surface_i32_arg(x, 2, &width, "surface_text_rgba width") ||
+        !surface_i32_arg(x, 3, &height, "surface_text_rgba height") ||
+        !surface_i32_arg(x, 4, &clip_x, "surface_text_rgba clip_x") ||
+        !surface_i32_arg(x, 5, &clip_y, "surface_text_rgba clip_y") ||
+        !surface_i32_arg(x, 6, &clip_w, "surface_text_rgba clip_w") ||
+        !surface_i32_arg(x, 7, &clip_h, "surface_text_rgba clip_h") ||
+        !surface_i32_arg(x, 8, &px, "surface_text_rgba x") ||
+        !surface_i32_arg(x, 9, &py, "surface_text_rgba y") ||
+        !sp_value_as_string(x->args[10], &text) || text == NULL ||
+        !sp_value_as_string(x->args[11], &font) || font == NULL) {
+        if (!x->diag->has_error) {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "surface_text_rgba attend Bytes, entiers, texte et font_data");
+        }
+        return false;
+    }
+    if (font->len < 665u) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "surface_text_rgba font_data trop court (665 octets attendus)");
+        return false;
+    }
+    if (!surface_i32_arg(x, 12, &scale, "surface_text_rgba scale") ||
+        !surface_byte_arg(x, 13, &r, "surface_text_rgba red") ||
+        !surface_byte_arg(x, 14, &g, "surface_text_rgba green") ||
+        !surface_byte_arg(x, 15, &b, "surface_text_rgba blue") ||
+        !surface_byte_arg(x, 16, &a, "surface_text_rgba alpha")) {
+        return false;
+    }
+    *x->out = sp_value_bool(sp_surface_text_rgba(
+        bytes->data, bytes->len, stride, width, height, clip_x, clip_y, clip_w,
+        clip_h, px, py, (const uint8_t *)text->bytes, text->len,
+        (const uint8_t *)font->bytes, font->len, scale, r, g, b, a));
+    return true;
+}
+
 static bool surface_blit_builtin(SpBuiltinCtx *x, bool rgb565)
 {
     SpBytes *dst = NULL;
@@ -6292,6 +6338,7 @@ static const SpBuiltinInfo k_builtins[] = {
      * target). Same semantics as the original NINA loops. */
     { "surface_fill_rgba", 17, SP_RECV_NONE, 12, 12, fn_surface_fill_rgba, NULL },
     { "surface_fill_rgb565", 19, SP_RECV_NONE, 12, 12, fn_surface_fill_rgb565, NULL },
+    { "surface_text_rgba", 17, SP_RECV_NONE, 17, 17, fn_surface_text_rgba, NULL },
     { "surface_blit_rgba", 17, SP_RECV_NONE, 14, 14, fn_surface_blit_rgba, NULL },
     { "surface_blit_rgb565", 19, SP_RECV_NONE, 14, 14, fn_surface_blit_rgb565, NULL },
     { "surface_raster_poly", 19, SP_RECV_NONE, 9, 9, fn_surface_raster_poly, NULL },

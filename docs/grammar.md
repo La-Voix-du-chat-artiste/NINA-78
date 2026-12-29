@@ -585,9 +585,9 @@ d'exactement un octet ; il est utilisé par le rendu de glyphes, car
 backend headless et les non-claims macOS/Tab5/cible sont dans
 `docs/graphics.md` et `docs/limitations.md`.
 
-### Opérations de surface natives (NeXS31 v0.10)
+### Opérations de surface natives (NeXS31 v0.11)
 
-Cinq builtins supplémentaires sans récepteur permettent aux bibliothèques
+Six builtins supplémentaires sans récepteur permettent aux bibliothèques
 `lib/gfx.nina`, `lib/nexs31.nina` et `lib/nexs31_assets.nina` de sortir les
 boucles pixel par pixel de NINA. Ils ne changent pas les sept opérations
 `NINA_GFX_*` : sur l'hôte ils sont implémentés en C dans `src/surface.c`
@@ -602,13 +602,16 @@ référence), avec les mêmes sémantiques que les boucles NINA d'origine.
 | `surface_fill_rgb565(bytes, stride, width, height, x, y, w, h, r, g, b, a)` | remplit un rectangle RGB565 (pixel `(r>>3)<<11 \| (g>>2)<<5 \| (b>>3)` stocké little-endian ; `a` ignoré, comme `GFXSurface#fill_rect` bpp 2) ; `false` si la géométrie est invalide |
 | `surface_blit_rgba(dst_bytes, dst_stride, dst_width, dst_height, clip_x, clip_y, clip_w, clip_h, src_bytes, src_width, src_height, x, y, scale)` | copie un bitmap RGBA8888 vers une surface RGBA8888, échelle entière, clip, source-over (alpha destination conservé), `sa == 0` ignoré |
 | `surface_blit_rgb565(...)` | même signature que `surface_blit_rgba` ; packe les pixels `sa > 0` en RGB565 little-endian sans mélange alpha |
+| `surface_text_rgba(bytes, stride, width, height, clip_x, clip_y, clip_w, clip_h, x, y, text, font_data, scale, r, g, b, a)` | dessine du texte ASCII avec les glyphes 5×7 encodés dans `font_data` (665 octets, 95 glyphes `'0'..'O'` = masques 0..31), avance `6*scale`, blocs `scale×scale` clippés, octets `r,g,b,a` écrits tels quels (pas de mélange alpha) ; appelé par `NXCanvas#text` sur surface RGBA8888 |
 | `surface_raster_poly(bytes, width, height, xs, ys, r, g, b, a)` | remplit un polygone even-odd par scanlines (échantillonnage centre pixel, points fixes 1/1024, division plancher Ruby, composite source-over) dans un bitmap RGBA8888 serré `width*height*4` ; 3 à 64 sommets (limite `|coords| ≤ 256` sur cible RV32) |
 
 Ces builtins lèvent `SP_ERR_TYPE` sur un argument mal typé et
-`SP_ERR_LIMIT` pour un nombre de sommets hors 3..64. `GFXSurface#fill_rect`
-utilise `surface_fill_rgba` (bpp 4) ou `surface_fill_rgb565` (bpp 2),
-`NXCanvas#draw_bitmap` utilise `surface_blit_rgba`/`surface_blit_rgb565` et
-`NXAsset#raster_poly` utilise `surface_raster_poly` ; le rendu de texte et
+`SP_ERR_LIMIT` pour un nombre de sommets hors 3..64 ou un `font_data` de
+moins de 665 octets. `GFXSurface#fill_rect` utilise `surface_fill_rgba`
+(bpp 4) ou `surface_fill_rgb565` (bpp 2), `NXCanvas#draw_bitmap` utilise
+`surface_blit_rgba`/`surface_blit_rgb565`, `NXAsset#raster_poly` utilise
+`surface_raster_poly` et `NXCanvas#text` (RGBA8888) utilise
+`surface_text_rgba` (via `GFXFont#data`) ; le texte RGB565 et
 `NXAsset#raster_rect` restent en NINA. Le chemin présent RV32 est décrit dans
 `docs/rv32_target.md`.
 

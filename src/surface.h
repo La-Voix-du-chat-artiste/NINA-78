@@ -46,6 +46,19 @@ bool sp_surface_blit_rgb565(uint8_t *dst, size_t dst_len, int32_t dst_stride,
                             int32_t src_width, int32_t src_height, int32_t x,
                             int32_t y, int32_t scale);
 
+/* Draw ASCII text with the 5x7 glyph bitmaps encoded in font_data (95 glyphs
+ * for codes 32..126, 7 rows each, bytes '0'..'O' = masks 0..31), scaled by
+ * `scale`, advance 6*scale, clipped to [clip_x, clip_x+clip_w) x [clip_y,
+ * clip_y+clip_h) and the surface bounds. Raw r,g,b,a bytes are written (no
+ * alpha blending), matching NXCanvas#text. */
+bool sp_surface_text_rgba(uint8_t *pixels, size_t pixels_len, int32_t stride,
+                          int32_t width, int32_t height, int32_t clip_x,
+                          int32_t clip_y, int32_t clip_w, int32_t clip_h,
+                          int32_t x, int32_t y, const uint8_t *text,
+                          size_t text_len, const uint8_t *font, size_t font_len,
+                          int32_t scale, uint8_t r, uint8_t g, uint8_t b,
+                          uint8_t a);
+
 /* Even-odd polygon scanline fill with pixel-centre sampling, 1/1024 fixed
  * point (Ruby floor division), source-over composite into a tight RGBA8888
  * bitmap (width * height * 4 bytes). */

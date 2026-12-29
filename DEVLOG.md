@@ -1677,3 +1677,34 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `docs/rv32_target.md`, `docs/nexs31_agent_notes.md`, `README.md` en v0.10.
   Non-claims : texte NXCanvas et `NXAsset#raster_rect` encore en NINA, pas de
   HAL S31/`esp-emu`, QEMU `virt` seulement.
+
+## NeXS31 — texte natif RGBA8888 via surface_text_rgba (v0.11, 2026-12-29)
+
+- Nouveau builtin NINA `surface_text_rgba(bytes, stride, width, height,
+  clip_x, clip_y, clip_w, clip_h, x, y, text, font_data, scale, r, g, b, a)`
+  (17 arguments ; `NBC_ARG_MAX` porté à 18 dans `target/rv32/rv32_nbc.c`) :
+  dessine les glyphes ASCII 5×7 encodés dans la chaîne `font_data` de 665
+  octets (`GFXFont#data`, 95 glyphes `'0'..'O'` = masques 0..31), avance
+  `6*scale`, blocs `scale×scale` clippés, octets `r,g,b,a` écrits tels quels
+  sans mélange alpha. Hôte : `sp_surface_text_rgba` dans `src/surface.c`
+  (boucle directe, aucune allocation) ; VM cible : `surface_text_builtin`
+  appelle `rv32_fill_rect` par bloc de pixel de glyphe clippé (alias
+  `rv32_ref_fill_rect` sur le build hôte de référence). Ajouté à la table
+  `src/builtins.c` et à la whitelist `src/resolve.c`.
+- `GFXFont#data` ajouté dans `lib/gfx.nina` ; `NXCanvas#text` utilise le
+  builtin sur les surfaces RGBA8888 (`@surface.bytes_per_pixel == 4` et
+  `@font.data.length == 665`), le texte RGB565 garde la boucle NINA.
+- Effet : rendu desktop borné (`--bounded 14`) 6 271 869 → **624 987 pas VM**
+  (~10× de moins, ~90× moins qu'en v0.8), résumé 11 lignes et 8 hachages de
+  frames inchangés (`f34ac82c … 2352895c`) ; CRCs golden hôte inchangés
+  (dummy + cocoa) ; `rv32_gfx` 1213 pas/`22c8a912`, `gfx565` 121 pas/
+  `1ef86d63` inchangés ; `surf565` 434 pas (433 avant l'ajout de méthode) ;
+  transport 53 773 pas inchangé ; gate `run_rv32.sh` ~4,5 s. Transcript
+  hôte/cible toujours 146 lignes sur `rv32ima/ilp32` et `rv32imafc/ilp32f`.
+  ELF test ≈ 521 Kio texte / ≈ 2.67 Mio BSS.
+- Tests : `tests/unit/surface_test.c` couvre `sp_surface_text_rgba` (glyphe
+  'A' bit row0/row1, scale 1 et 2, clip 1×1, font_data trop court rejeté).
+  Docs : `docs/grammar.md` (six builtins de surface), `docs/nexs31.md`,
+  `docs/rv32_target.md`, `docs/nexs31_agent_notes.md`, `README.md` en v0.11.
+  Non-claims : texte RGB565 et `NXAsset#raster_rect` encore en NINA, pas de
+  HAL S31/`esp-emu`, QEMU `virt` seulement.

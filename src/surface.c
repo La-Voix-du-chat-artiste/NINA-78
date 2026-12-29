@@ -121,6 +121,73 @@ bool sp_surface_fill_rgb565(uint8_t *pixels, size_t pixels_len, int32_t stride,
     return true;
 }
 
+bool sp_surface_text_rgba(uint8_t *pixels, size_t pixels_len, int32_t stride,
+                          int32_t width, int32_t height, int32_t clip_x,
+                          int32_t clip_y, int32_t clip_w, int32_t clip_h,
+                          int32_t x, int32_t y, const uint8_t *text,
+                          size_t text_len, const uint8_t *font, size_t font_len,
+                          int32_t scale, uint8_t r, uint8_t g, uint8_t b,
+                          uint8_t a)
+{
+    size_t i;
+
+    if (pixels == NULL || width <= 0 || height <= 0 ||
+        (int64_t)stride < (int64_t)width * 4 || scale <= 0 || font == NULL ||
+        font_len < 665u || (text == NULL && text_len > 0) ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)pixels_len) {
+        return false;
+    }
+    if (clip_w <= 0 || clip_h <= 0) {
+        return true;
+    }
+    for (i = 0; i < text_len; i++) {
+        int code = (int)text[i];
+        int base;
+        int row;
+
+        if (code < 32 || code > 126) {
+            continue;
+        }
+        base = (code - 32) * 7;
+        for (row = 0; row < 7; row++) {
+            int mask = (int)font[base + row] - 48;
+            int col;
+
+            for (col = 0; col < 5; col++) {
+                int64_t px, py, qx, qy;
+
+                if ((mask / (16 >> col)) % 2 != 1) {
+                    continue;
+                }
+                px = (int64_t)x + (int64_t)i * 6 * scale + col * scale;
+                py = (int64_t)y + (int64_t)row * scale;
+                for (qy = py; qy < py + scale; qy++) {
+                    if (qy < clip_y || qy >= (int64_t)clip_y + clip_h ||
+                        qy < 0 || qy >= height) {
+                        continue;
+                    }
+                    for (qx = px; qx < px + scale; qx++) {
+                        uint8_t *p;
+
+                        if (qx < clip_x ||
+                            qx >= (int64_t)clip_x + clip_w || qx < 0 ||
+                            qx >= width) {
+                            continue;
+                        }
+                        p = pixels + (size_t)qy * (size_t)stride +
+                            (size_t)qx * 4u;
+                        p[0] = r;
+                        p[1] = g;
+                        p[2] = b;
+                        p[3] = a;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static bool surface_blit_common(uint8_t *dst, size_t dst_len, int32_t stride,
                                 int32_t dst_width, int32_t dst_height,
                                 int32_t clip_x, int32_t clip_y, int32_t clip_w,

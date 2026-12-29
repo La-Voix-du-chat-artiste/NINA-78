@@ -531,6 +531,10 @@ class GFXFont
     @glyph_count
   end
 
+  def data
+    @font_data
+  end
+
   def glyph_rows(code)
     offset = (code - 32) * 7
     rows = []

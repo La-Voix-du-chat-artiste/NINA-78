@@ -33,8 +33,9 @@
  *              monotonic clock advanced by sleeps), `gfx_close`, `gfx_error`
  *              (nil); `exit(code)` returns code -27; native surface
  *              operations `surface_fill_rgba`, `surface_fill_rgb565`,
- *              `surface_blit_rgba`, `surface_blit_rgb565` and
- *              `surface_raster_poly` calling the assembly kernels
+ *              `surface_blit_rgba`, `surface_blit_rgb565`,
+ *              `surface_raster_poly` and `surface_text_rgba` (glyph blocks
+ *              via rv32_fill_rect) calling the assembly kernels
  *              (rv32_fill_rect / rv32_fill_rgb565 / rv32_blit_rgba /
  *              rv32_blit_rgb565 / rv32_raster_poly); RGB565 presents clear
  *              the output with rv32_fill_rgb565 and upload with
@@ -110,7 +111,7 @@ enum {
 #define NBC_CALL_DEPTH 32u
 #define NBC_OBJ_MAX 256u
 #define NBC_IVAR_MAX 32u
-#define NBC_ARG_MAX 16u
+#define NBC_ARG_MAX 18u
 #define NBC_ARRAY_MAX 2048u
 #define NBC_SURFACE_POLY_MAX 64u
 #define NBC_MAX_STEPS 200000000u
@@ -1010,6 +1011,120 @@ static int surface_fill565_builtin(const NbcVal *args, uint32_t argc,
     return 0;
 }
 
+static int surface_text_builtin(const NbcVal *args, uint32_t argc,
+                                NbcVal *out)
+{
+    NbcBytes *b;
+    int32_t stride, width, height, clip_x, clip_y, clip_w, clip_h;
+    int32_t x, y, scale, r, g, bcol, a;
+    Rv32Surface surf;
+    uint32_t i;
+
+    if (argc != 17u || args[0].tag != NT_BYTES || args[0].ptr == 0 ||
+        args[10].tag != NT_STR || args[11].tag != NT_STR) {
+        return -14;
+    }
+    b = (NbcBytes *)args[0].ptr;
+    if (surface_i32(args, 1u, &stride) != 0 ||
+        surface_i32(args, 2u, &width) != 0 ||
+        surface_i32(args, 3u, &height) != 0 ||
+        surface_i32(args, 4u, &clip_x) != 0 ||
+        surface_i32(args, 5u, &clip_y) != 0 ||
+        surface_i32(args, 6u, &clip_w) != 0 ||
+        surface_i32(args, 7u, &clip_h) != 0 ||
+        surface_i32(args, 8u, &x) != 0 ||
+        surface_i32(args, 9u, &y) != 0 ||
+        surface_i32(args, 12u, &scale) != 0 ||
+        surface_byte(args, 13u, &r) != 0 ||
+        surface_byte(args, 14u, &g) != 0 ||
+        surface_byte(args, 15u, &bcol) != 0 ||
+        surface_byte(args, 16u, &a) != 0) {
+        return -14;
+    }
+    if (args[11].s == 0 || args[11].slen < 665u ||
+        (args[10].s == 0 && args[10].slen > 0)) {
+        return -14;
+    }
+    if (b->data == 0 || width <= 0 || height <= 0 || scale <= 0 ||
+        (int64_t)stride < (int64_t)width * 4 ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)b->len) {
+        *out = val_bool(0);
+        return 0;
+    }
+    if (clip_w <= 0 || clip_h <= 0) {
+        *out = val_bool(1);
+        return 0;
+    }
+    surf.pixels = b->data;
+    surf.pitch = stride;
+    surf.width = width;
+    surf.height = height;
+    surf.clip_x = 0;
+    surf.clip_y = 0;
+    surf.clip_w = width;
+    surf.clip_h = height;
+    for (i = 0; i < args[10].slen; i++) {
+        int code = (int)(unsigned char)args[10].s[i];
+        int base;
+        int row;
+
+        if (code < 32 || code > 126) {
+            continue;
+        }
+        base = (code - 32) * 7;
+        for (row = 0; row < 7; row++) {
+            int mask = (int)(unsigned char)args[11].s[base + row] - 48;
+            int col;
+
+            for (col = 0; col < 5; col++) {
+                int64_t px, py, x0, y0, x1, y1;
+
+                if ((mask / (16 >> col)) % 2 != 1) {
+                    continue;
+                }
+                px = (int64_t)x + (int64_t)i * 6 * scale + col * scale;
+                py = (int64_t)y + (int64_t)row * scale;
+                x0 = px;
+                y0 = py;
+                x1 = px + scale;
+                y1 = py + scale;
+                if (x0 < clip_x) {
+                    x0 = clip_x;
+                }
+                if (x0 < 0) {
+                    x0 = 0;
+                }
+                if (x1 > (int64_t)clip_x + clip_w) {
+                    x1 = (int64_t)clip_x + clip_w;
+                }
+                if (x1 > width) {
+                    x1 = width;
+                }
+                if (y0 < clip_y) {
+                    y0 = clip_y;
+                }
+                if (y0 < 0) {
+                    y0 = 0;
+                }
+                if (y1 > (int64_t)clip_y + clip_h) {
+                    y1 = (int64_t)clip_y + clip_h;
+                }
+                if (y1 > height) {
+                    y1 = height;
+                }
+                if (x1 <= x0 || y1 <= y0) {
+                    continue;
+                }
+                rv32_fill_rect(&surf, (int32_t)x0, (int32_t)y0,
+                               (int32_t)(x1 - x0), (int32_t)(y1 - y0),
+                               RV32_RGBA(r, g, bcol, a));
+            }
+        }
+    }
+    *out = val_bool(1);
+    return 0;
+}
+
 static int surface_blit_builtin(const NbcVal *args, uint32_t argc,
                                 NbcVal *out, int rgb565)
 {
@@ -1418,6 +1533,9 @@ static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
         }
         if (name_is(vm, sym, "surface_fill_rgb565", 19)) {
             return surface_fill565_builtin(args, argc, out);
+        }
+        if (name_is(vm, sym, "surface_text_rgba", 17)) {
+            return surface_text_builtin(args, argc, out);
         }
         if (name_is(vm, sym, "surface_blit_rgba", 17)) {
             return surface_blit_builtin(args, argc, out, 0);
