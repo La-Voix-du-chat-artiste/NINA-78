@@ -122,50 +122,32 @@ class NXAsset
     g = shape[6]
     b = shape[7]
     a = shape[8]
-    # Opaque rectangles (the common .nxv case) overwrite the bitmap just like
-    # bitmap.put with a == 255, so the native fill does the whole clipped write.
-    # Partially transparent rects keep the source-over loop below.
+    if a <= 0 || rw <= 0 || rh <= 0 || x0 >= @width || y0 >= @height || x0 + rw <= 0 || y0 + rh <= 0
+      return true
+    end
+    cx0 = x0
+    if cx0 < 0
+      cx0 = 0
+    end
+    cy0 = y0
+    if cy0 < 0
+      cy0 = 0
+    end
+    cx1 = x0 + rw
+    if cx1 > @width
+      cx1 = @width
+    end
+    cy1 = y0 + rh
+    if cy1 > @height
+      cy1 = @height
+    end
+    if cx1 <= cx0 || cy1 <= cy0
+      return true
+    end
     if a >= 255
-      if rw <= 0 || rh <= 0 || x0 >= @width || y0 >= @height || x0 + rw <= 0 || y0 + rh <= 0
-        return true
-      end
-      cx0 = x0
-      if cx0 < 0
-        cx0 = 0
-      end
-      cy0 = y0
-      if cy0 < 0
-        cy0 = 0
-      end
-      cx1 = x0 + rw
-      if cx1 > @width
-        cx1 = @width
-      end
-      cy1 = y0 + rh
-      if cy1 > @height
-        cy1 = @height
-      end
-      if cx1 <= cx0 || cy1 <= cy0
-        return true
-      end
       return surface_fill_rgba(bitmap.bytes, @width * 4, @width, @height, cx0, cy0, cx1 - cx0, cy1 - cy0, r, g, b, 255)
     end
-    y = 0
-    while y < rh
-      py = y0 + y
-      if py >= 0 && py < @height
-        x = 0
-        while x < rw
-          px = x0 + x
-          if px >= 0 && px < @width
-            bitmap.put((py * @width + px) * 4, r, g, b, a)
-          end
-          x += 1
-        end
-      end
-      y += 1
-    end
-    true
+    return surface_rect_rgba(bitmap.bytes, @width * 4, @width, @height, cx0, cy0, cx1 - cx0, cy1 - cy0, r, g, b, a)
   end
 
   # ceil(v / 1024) for possibly negative integer v.

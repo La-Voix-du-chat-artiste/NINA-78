@@ -32,7 +32,8 @@
  *              the target profile), `gfx_now_ns`/`gfx_sleep_ns` (virtual
  *              monotonic clock advanced by sleeps), `gfx_close`, `gfx_error`
  *              (nil); `exit(code)` returns code -27; native surface
- *              operations `surface_fill_rgba`, `surface_fill_rgb565`,
+ *              operations `surface_fill_rgba`, `surface_rect_rgba`,
+ *              `surface_fill_rgb565`,
  *              `surface_blit_rgba`, `surface_blit_rgb565`,
  *              `surface_raster_poly`, `surface_text_rgba` and
  *              `surface_text_rgb565` (glyph blocks via rv32_fill_rect /
@@ -1012,6 +1013,49 @@ static int surface_fill565_builtin(const NbcVal *args, uint32_t argc,
     return 0;
 }
 
+static int surface_rect_builtin(const NbcVal *args, uint32_t argc,
+                                NbcVal *out)
+{
+    NbcBytes *b;
+    int32_t stride, width, height, x, y, w, h, r, g, bcol, a;
+    Rv32Surface surf;
+
+    if (argc != 12u || args[0].tag != NT_BYTES || args[0].ptr == 0) {
+        return -14;
+    }
+    b = (NbcBytes *)args[0].ptr;
+    if (surface_i32(args, 1u, &stride) != 0 ||
+        surface_i32(args, 2u, &width) != 0 ||
+        surface_i32(args, 3u, &height) != 0 ||
+        surface_i32(args, 4u, &x) != 0 ||
+        surface_i32(args, 5u, &y) != 0 ||
+        surface_i32(args, 6u, &w) != 0 ||
+        surface_i32(args, 7u, &h) != 0 ||
+        surface_byte(args, 8u, &r) != 0 ||
+        surface_byte(args, 9u, &g) != 0 ||
+        surface_byte(args, 10u, &bcol) != 0 ||
+        surface_byte(args, 11u, &a) != 0) {
+        return -14;
+    }
+    if (b->data == 0 || width <= 0 || height <= 0 ||
+        (int64_t)stride < (int64_t)width * 4 ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)b->len) {
+        *out = val_bool(0);
+        return 0;
+    }
+    surf.pixels = b->data;
+    surf.pitch = stride;
+    surf.width = width;
+    surf.height = height;
+    surf.clip_x = 0;
+    surf.clip_y = 0;
+    surf.clip_w = width;
+    surf.clip_h = height;
+    rv32_fill_rect_blend(&surf, x, y, w, h, RV32_RGBA(r, g, bcol, a));
+    *out = val_bool(1);
+    return 0;
+}
+
 static int surface_text_builtin(const NbcVal *args, uint32_t argc,
                                 NbcVal *out, int rgb565)
 {
@@ -1543,6 +1587,9 @@ static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
         }
         if (name_is(vm, sym, "surface_fill_rgb565", 19)) {
             return surface_fill565_builtin(args, argc, out);
+        }
+        if (name_is(vm, sym, "surface_rect_rgba", 17)) {
+            return surface_rect_builtin(args, argc, out);
         }
         if (name_is(vm, sym, "surface_text_rgba", 17)) {
             return surface_text_builtin(args, argc, out, 0);

@@ -1937,3 +1937,41 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   pas AF_UNIX/SCM_RIGHTS, pas de cross-process RV32), `docs/rv32_target.md`
   (titre v0.17, `-DSP_MACH_FREESTANDING`, nombres inchangés),
   `docs/nexs31_agent_notes.md`, `README.md`, `DEVLOG.md` en v0.17.
+
+## NeXS31 — remplissage rectangulaire RGBA avec mélange source-over natif (v0.18, 2026-12-29)
+
+- Nouveau noyau assembleur RV32IMA `rv32_fill_rect_blend` dans
+  `target/rv32/rv32_kernels.S` : même clipping que `rv32_fill_rect`, puis
+  composite `NXBitmap#put` par pixel (formule de `.Lpoly_put_pixel` :
+  `a == 0` no-op ; `a == 255` ou `da == 0` écrit le mot rgba ; alpha partiel
+  calcule `out_a = (a*255 + da*(255-a))/255`, mélange RGB avec dénominateur
+  `out_a*255`, écrit `out_a`). Référence C `rv32_ref_fill_rect_blend`
+  (`rv32_ref.c`, macro `rv32.h`) ; 4 nouveaux cas de parité
+  `fillblend.inside`, `fillblend.clip`, `fillblend.opaque`,
+  `fillblend.zero` (27 cas noyaux au total, tous `ok=1`, transcript hôte/cible
+  bit-identique).
+- Nouveau builtin NINA `surface_rect_rgba(bytes, stride, width, height, x, y,
+  w, h, r, g, b, a)` (12 args, clippé aux bornes de la surface) : hôte
+  `sp_surface_rect_rgba` dans `src/surface.c` (réutilise `surface_put_pixel`),
+  VM cible `surface_rect_builtin` dans `target/rv32/rv32_nbc.c` appelant
+  `rv32_fill_rect_blend` ; ajouté à la table `src/builtins.c` et à la
+  whitelist `src/resolve.c`. `tests/unit/surface_test.c` ajoute
+  `test_rect_rgba` (opaque, alpha partiel sur opaque, sur alpha 0, alpha 0
+  no-op, stride invalide).
+- `lib/nexs31_assets.nina` : `NXAsset#raster_rect` clip d'abord, puis
+  `surface_fill_rgba` si `a >= 255` ou `surface_rect_rgba` si `0 < a < 255`
+  (a <= 0 no-op) ; la boucle pixel NINA `bitmap.put` disparaît. Le seul
+  chemin pixel NINA restant est le repli défensif `NXCanvas#text` (font data
+  ≠ 665 octets) et `GFXFont#draw` (`GFXSurface#text`/`GFX#text`).
+- Effet RV32 : transcript **225 lignes** sur `rv32ima/ilp32` et
+  `rv32imafc/ilp32f` (+4 cas noyaux) ; transport 156 043 → **156 223 pas** ;
+  desktop borné 342 047 → **342 269 pas** (+222, 11 lignes de résumé et 8
+  hachages de frames inchangés : `f34ac82c … 2352895c`) ; `surf565` 890 pas
+  inchangé ; `rv32_gfx` 1213/`22c8a912`, `gfx565` 121/`1ef86d63`, golden
+  CRCs hôte (dummy + cocoa) inchangés. ELF test ≈ 725 Kio texte / ≈ 2.75 Mio
+  BSS.
+- Docs : `docs/grammar.md` (huit builtins de surface), `docs/nexs31.md`,
+  `docs/rv32_target.md` (transcript régénéré, 27 cas de parité),
+  `docs/nexs31_agent_notes.md`, `README.md`, `DEVLOG.md` en v0.18.
+  Non-claims : pas de transport inter-processus sur RV32, pas de HAL
+  S31/`esp-emu`, QEMU `virt` seulement.

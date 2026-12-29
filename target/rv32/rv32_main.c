@@ -113,6 +113,42 @@ static void test_fill_case(const char *name, int32_t clip_x, int32_t clip_y,
     print_hash_line(name, ref_h, asm_h);
 }
 
+static void test_fill_blend_case(const char *name, int32_t clip_x,
+                                 int32_t clip_y, int32_t clip_w, int32_t clip_h,
+                                 int32_t x, int32_t y, int32_t w, int32_t h,
+                                 uint32_t rgba)
+{
+    Rv32Surface sa, sb;
+    uint32_t ref_h, asm_h;
+
+    lcg_state = 0x22334455u;
+    fill_pattern(surf_a, sizeof(surf_a));
+    lcg_state = 0x22334455u;
+    fill_pattern(surf_b, sizeof(surf_b));
+    /* Force some destination alpha 0 and 255 plus partial values. */
+    {
+        uint32_t i = 0;
+
+        while (i + 3u < sizeof(surf_a)) {
+            if ((i / 4u) % 7u == 0u) {
+                surf_a[i + 3u] = 0u;
+                surf_b[i + 3u] = 0u;
+            } else if ((i / 4u) % 5u == 0u) {
+                surf_a[i + 3u] = 255u;
+                surf_b[i + 3u] = 255u;
+            }
+            i += 4u;
+        }
+    }
+    make_surface(&sa, surf_a, 4, clip_x, clip_y, clip_w, clip_h);
+    make_surface(&sb, surf_b, 4, clip_x, clip_y, clip_w, clip_h);
+    rv32_ref_fill_rect_blend(&sb, x, y, w, h, rgba);
+    rv32_fill_rect_blend(&sa, x, y, w, h, rgba);
+    ref_h = fnv1a(surf_b, sizeof(surf_b));
+    asm_h = fnv1a(surf_a, sizeof(surf_a));
+    print_hash_line(name, ref_h, asm_h);
+}
+
 static void init_bitmap(void)
 {
     uint32_t i;
@@ -486,6 +522,15 @@ int rv32_main(void)
                    RV32_RGBA(0x01, 0x02, 0x03, 0x04));
     test_fill_case("fill.empty", 0, 0, W, H, 200, 10, 5, 5,
                    RV32_RGBA(0xff, 0xff, 0xff, 0xff));
+
+    test_fill_blend_case("fillblend.inside", 0, 0, W, H, 10, 8, 20, 12,
+                         RV32_RGBA(0x40, 0x80, 0xc0, 128));
+    test_fill_blend_case("fillblend.clip", 16, 12, 40, 30, 8, 6, 60, 50,
+                         RV32_RGBA(0xfe, 0x80, 0x11, 64));
+    test_fill_blend_case("fillblend.opaque", 0, 0, W, H, 5, 5, 10, 10,
+                         RV32_RGBA(0x12, 0x34, 0x56, 255));
+    test_fill_blend_case("fillblend.zero", 0, 0, W, H, 5, 5, 10, 10,
+                         RV32_RGBA(0x99, 0x88, 0x77, 0));
 
     test_fill565_case("fill565.inside", 0, 0, W, H, 10, 8, 20, 12, 0xF81Fu);
     test_fill565_case("fill565.clip", 16, 12, 40, 30, 8, 6, 60, 50,

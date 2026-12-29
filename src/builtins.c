@@ -996,6 +996,32 @@ static bool fn_surface_fill_rgba(SpBuiltinCtx *x)
     return true;
 }
 
+static bool fn_surface_rect_rgba(SpBuiltinCtx *x)
+{
+    SpBytes *bytes = NULL;
+    int32_t stride, width, height, px, py, w, h;
+    uint8_t r, g, b, a;
+
+    if (!surface_bytes_arg(x, 0, &bytes, "surface_rect_rgba pixels") ||
+        !surface_i32_arg(x, 1, &stride, "surface_rect_rgba stride") ||
+        !surface_i32_arg(x, 2, &width, "surface_rect_rgba width") ||
+        !surface_i32_arg(x, 3, &height, "surface_rect_rgba height") ||
+        !surface_i32_arg(x, 4, &px, "surface_rect_rgba x") ||
+        !surface_i32_arg(x, 5, &py, "surface_rect_rgba y") ||
+        !surface_i32_arg(x, 6, &w, "surface_rect_rgba w") ||
+        !surface_i32_arg(x, 7, &h, "surface_rect_rgba h") ||
+        !surface_byte_arg(x, 8, &r, "surface_rect_rgba red") ||
+        !surface_byte_arg(x, 9, &g, "surface_rect_rgba green") ||
+        !surface_byte_arg(x, 10, &b, "surface_rect_rgba blue") ||
+        !surface_byte_arg(x, 11, &a, "surface_rect_rgba alpha")) {
+        return false;
+    }
+    *x->out = sp_value_bool(sp_surface_rect_rgba(
+        bytes->data, bytes->len, stride, width, height, px, py, w, h, r, g, b,
+        a));
+    return true;
+}
+
 static bool fn_surface_fill_rgb565(SpBuiltinCtx *x)
 {
     SpBytes *bytes = NULL;
@@ -6357,6 +6383,7 @@ static const SpBuiltinInfo k_builtins[] = {
     /* NeXS31 native surface operations (src/surface.h; RV32 kernels on
      * target). Same semantics as the original NINA loops. */
     { "surface_fill_rgba", 17, SP_RECV_NONE, 12, 12, fn_surface_fill_rgba, NULL },
+    { "surface_rect_rgba", 17, SP_RECV_NONE, 12, 12, fn_surface_rect_rgba, NULL },
     { "surface_fill_rgb565", 19, SP_RECV_NONE, 12, 12, fn_surface_fill_rgb565, NULL },
     { "surface_text_rgba", 17, SP_RECV_NONE, 17, 17, fn_surface_text_rgba, NULL },
     { "surface_text_rgb565", 19, SP_RECV_NONE, 17, 17, fn_surface_text_rgb565, NULL },

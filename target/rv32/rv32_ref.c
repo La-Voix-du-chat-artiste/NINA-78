@@ -328,6 +328,59 @@ static void ref_put_pixel(uint8_t *p, uint32_t rgba)
     p[3] = (uint8_t)out_a;
 }
 
+/* Clipped rectangle fill using NXBitmap#put source-over composite (matches
+ * NXAsset#raster_rect for partially transparent shapes). */
+void rv32_ref_fill_rect_blend(const Rv32Surface *s, int32_t x, int32_t y,
+                              int32_t w, int32_t h, uint32_t rgba)
+{
+    int32_t x0, y0, x1, y1;
+    int32_t row, col;
+
+    if (s == NULL || s->pixels == NULL || w <= 0 || h <= 0 ||
+        s->clip_w <= 0 || s->clip_h <= 0) {
+        return;
+    }
+    x0 = x;
+    if (x0 < s->clip_x) {
+        x0 = s->clip_x;
+    }
+    if (x0 < 0) {
+        x0 = 0;
+    }
+    x1 = x + w;
+    if (x1 > s->clip_x + s->clip_w) {
+        x1 = s->clip_x + s->clip_w;
+    }
+    if (x1 > s->width) {
+        x1 = s->width;
+    }
+    y0 = y;
+    if (y0 < s->clip_y) {
+        y0 = s->clip_y;
+    }
+    if (y0 < 0) {
+        y0 = 0;
+    }
+    y1 = y + h;
+    if (y1 > s->clip_y + s->clip_h) {
+        y1 = s->clip_y + s->clip_h;
+    }
+    if (y1 > s->height) {
+        y1 = s->height;
+    }
+    if (x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    for (row = y0; row < y1; row++) {
+        uint8_t *p = s->pixels + (int32_t)row * s->pitch + (int32_t)x0 * 4;
+
+        for (col = x0; col < x1; col++) {
+            ref_put_pixel(p, rgba);
+            p += 4;
+        }
+    }
+}
+
 /* NINA NXAsset#raster_poly: even-odd scanline fill, pixel-centre sampling,
  * intersections in 1/1024-pixel fixed point, then NXBitmap#put per pixel. */
 void rv32_ref_raster_poly(const Rv32PolyArgs *a)

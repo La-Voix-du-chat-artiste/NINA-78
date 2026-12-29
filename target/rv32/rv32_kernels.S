@@ -2,6 +2,7 @@
 #
 # Hot paths ported from lib/nexs31.nina / lib/nexs31_assets.nina:
 #   rv32_fill_rect        — clipped opaque RGBA8888 rectangle fill
+#   rv32_fill_rect_blend  — clipped RGBA8888 rect with NXBitmap#put blend
 #   rv32_fill_rgb565      — clipped opaque RGB565 rectangle fill
 #   rv32_copy_rgb565      — clipped RGB565 source -> RGB565 surface copy
 #                           (target present upload for format-1 sessions)
@@ -105,6 +106,152 @@ rv32_fill_rect:
 .Lfill_ret:
     ret
     .size rv32_fill_rect, .-rv32_fill_rect
+
+# ---------------------------------------------------------------------------
+# void rv32_fill_rect_blend(const Rv32Surface *s, int32_t x, int32_t y,
+#                           int32_t w, int32_t h, uint32_t rgba)
+# a0=s, a1=x, a2=y, a3=w, a4=h, a5=rgba
+# Clipped RGBA8888 rect using NXBitmap#put source-over composite (same
+# formula as .Lpoly_put_pixel): a==0 no-op; a==255 or da==0 stores rgba;
+# partial alpha computes out_a and blends RGB, writing alpha=out_a.
+# ---------------------------------------------------------------------------
+    .globl rv32_fill_rect_blend
+    .type rv32_fill_rect_blend, @function
+rv32_fill_rect_blend:
+    addi sp, sp, -32
+    sw s0, 0(sp)
+    sw s1, 4(sp)
+    sw s2, 8(sp)
+    sw s3, 12(sp)
+    sw s4, 16(sp)
+    sw s5, 20(sp)
+    sw s6, 24(sp)
+    beqz a0, .Lfb_ret
+    blez a3, .Lfb_ret
+    blez a4, .Lfb_ret
+    lw t0, 24(a0)              # clip_w
+    blez t0, .Lfb_ret
+    lw t1, 28(a0)              # clip_h
+    blez t1, .Lfb_ret
+
+    # x1 = min(x + w, clip_x + clip_w, surface width)
+    add t4, a1, a3
+    lw t2, 16(a0)              # clip_x
+    add t5, t2, t0
+    bgt t4, t5, .Lfb_x1a
+    j .Lfb_x1b
+.Lfb_x1a:
+    mv t4, t5
+.Lfb_x1b:
+    lw t5, 8(a0)               # surface width
+    ble t4, t5, .Lfb_x0
+    mv t4, t5
+.Lfb_x0:
+    bge a1, t2, .Lfb_x0z
+    mv a1, t2
+.Lfb_x0z:
+    bge a1, zero, .Lfb_xcheck
+    mv a1, zero
+.Lfb_xcheck:
+    ble t4, a1, .Lfb_ret
+
+    # y1 = min(y + h, clip_y + clip_h, surface height)
+    add t5, a2, a4
+    lw t2, 20(a0)              # clip_y
+    lw t6, 28(a0)              # clip_h
+    add t3, t2, t6
+    ble t5, t3, .Lfb_y1b
+    mv t5, t3
+.Lfb_y1b:
+    lw t3, 12(a0)              # surface height
+    ble t5, t3, .Lfb_y0
+    mv t5, t3
+.Lfb_y0:
+    bge a2, t2, .Lfb_y0z
+    mv a2, t2
+.Lfb_y0z:
+    bge a2, zero, .Lfb_ysetup
+    mv a2, zero
+.Lfb_ysetup:
+    ble t5, a2, .Lfb_ret
+
+    # s1=count_x, s2=count_y, s3=row ptr, s4=pitch, s0=rgba
+    sub s1, t4, a1
+    sub s2, t5, a2
+    lw s4, 4(a0)               # pitch
+    lw s3, 0(a0)               # pixels
+    mul t4, a2, s4
+    add s3, s3, t4             # + y0 * pitch
+    slli t4, a1, 2
+    add s3, s3, t4             # + x0 * 4
+    mv s0, a5
+
+.Lfb_row:
+    mv s5, s3                  # column pointer
+    mv s6, s1                  # columns left
+.Lfb_col:
+    srli t0, s0, 24            # a
+    beqz t0, .Lfb_px_done
+    li t1, 255
+    beq t0, t1, .Lfb_store_word
+    lbu t2, 3(s5)              # da
+    beqz t2, .Lfb_store_word
+    sub t3, t1, t0             # inv = 255 - a
+    mul t5, t0, t1             # a * 255
+    mul t6, t2, t3             # da * inv
+    add t5, t5, t6
+    divu t5, t5, t1            # out_a
+    beqz t5, .Lfb_px_done
+    mul t6, t5, t1             # denom = out_a * 255
+    mul a6, t2, t3             # da * inv
+    andi a7, s0, 255
+    mul a7, a7, t0
+    mul a7, a7, t1
+    lbu t3, 0(s5)
+    mul t3, t3, a6
+    add a7, a7, t3
+    divu a7, a7, t6
+    sb a7, 0(s5)
+    srli a7, s0, 8
+    andi a7, a7, 255
+    mul a7, a7, t0
+    mul a7, a7, t1
+    lbu t3, 1(s5)
+    mul t3, t3, a6
+    add a7, a7, t3
+    divu a7, a7, t6
+    sb a7, 1(s5)
+    srli a7, s0, 16
+    andi a7, a7, 255
+    mul a7, a7, t0
+    mul a7, a7, t1
+    lbu t3, 2(s5)
+    mul t3, t3, a6
+    add a7, a7, t3
+    divu a7, a7, t6
+    sb a7, 2(s5)
+    sb t5, 3(s5)
+    j .Lfb_px_done
+.Lfb_store_word:
+    sw s0, 0(s5)
+.Lfb_px_done:
+    addi s5, s5, 4
+    addi s6, s6, -1
+    bnez s6, .Lfb_col
+    add s3, s3, s4
+    addi s2, s2, -1
+    bnez s2, .Lfb_row
+.Lfb_ret:
+    lw s0, 0(sp)
+    lw s1, 4(sp)
+    lw s2, 8(sp)
+    lw s3, 12(sp)
+    lw s4, 16(sp)
+    lw s5, 20(sp)
+    lw s6, 24(sp)
+    addi sp, sp, 32
+    ret
+    .size rv32_fill_rect_blend, .-rv32_fill_rect_blend
 
 # ---------------------------------------------------------------------------
 # void rv32_fill_rgb565(const Rv32Surface *s, int32_t x, int32_t y,

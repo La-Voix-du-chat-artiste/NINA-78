@@ -50,6 +50,8 @@ typedef struct Rv32PolyArgs {
 /* Hand-written RV32 assembly kernels (rv32_kernels.S). */
 void rv32_fill_rect(const Rv32Surface *s, int32_t x, int32_t y, int32_t w,
                     int32_t h, uint32_t rgba);
+void rv32_fill_rect_blend(const Rv32Surface *s, int32_t x, int32_t y,
+                          int32_t w, int32_t h, uint32_t rgba);
 void rv32_fill_rgb565(const Rv32Surface *s, int32_t x, int32_t y, int32_t w,
                       int32_t h, uint32_t rgb565);
 void rv32_copy_rgb565(const Rv32Surface *s, const uint8_t *src,
@@ -66,6 +68,8 @@ void rv32_raster_poly(const Rv32PolyArgs *a);
 /* Portable C reference implementations (rv32_ref.c). */
 void rv32_ref_fill_rect(const Rv32Surface *s, int32_t x, int32_t y, int32_t w,
                         int32_t h, uint32_t rgba);
+void rv32_ref_fill_rect_blend(const Rv32Surface *s, int32_t x, int32_t y,
+                              int32_t w, int32_t h, uint32_t rgba);
 void rv32_ref_fill_rgb565(const Rv32Surface *s, int32_t x, int32_t y,
                           int32_t w, int32_t h, uint32_t rgb565);
 void rv32_ref_copy_rgb565(const Rv32Surface *s, const uint8_t *src,
@@ -85,6 +89,7 @@ void rv32_ref_raster_poly(const Rv32PolyArgs *a);
  * assembly symbols so the same test program produces the reference
  * transcript; the RV32/QEMU run executes the real assembly kernels. */
 #define rv32_fill_rect rv32_ref_fill_rect
+#define rv32_fill_rect_blend rv32_ref_fill_rect_blend
 #define rv32_fill_rgb565 rv32_ref_fill_rgb565
 #define rv32_copy_rgb565 rv32_ref_copy_rgb565
 #define rv32_blit_rgba rv32_ref_blit_rgba

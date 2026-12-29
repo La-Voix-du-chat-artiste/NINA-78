@@ -121,6 +121,52 @@ bool sp_surface_fill_rgb565(uint8_t *pixels, size_t pixels_len, int32_t stride,
     return true;
 }
 
+bool sp_surface_rect_rgba(uint8_t *pixels, size_t pixels_len, int32_t stride,
+                          int32_t width, int32_t height, int32_t x, int32_t y,
+                          int32_t w, int32_t h, uint8_t r, uint8_t g, uint8_t b,
+                          uint8_t a)
+{
+    int32_t x0, y0, x1, y1;
+    int32_t row, col;
+    uint32_t rgba = (uint32_t)r | ((uint32_t)g << 8) |
+                    ((uint32_t)b << 16) | ((uint32_t)a << 24);
+
+    if (pixels == NULL || width <= 0 || height <= 0 ||
+        (int64_t)stride < (int64_t)width * 4 || w <= 0 || h <= 0 ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)pixels_len) {
+        return false;
+    }
+    x0 = x;
+    if (x0 < 0) {
+        x0 = 0;
+    }
+    x1 = x + w;
+    if (x1 > width) {
+        x1 = width;
+    }
+    y0 = y;
+    if (y0 < 0) {
+        y0 = 0;
+    }
+    y1 = y + h;
+    if (y1 > height) {
+        y1 = height;
+    }
+    if (x1 <= x0 || y1 <= y0) {
+        return true;
+    }
+    for (row = y0; row < y1; row++) {
+        uint8_t *p = pixels + (size_t)row * (size_t)stride +
+                     (size_t)x0 * 4u;
+
+        for (col = x0; col < x1; col++) {
+            surface_put_pixel(p, rgba);
+            p += 4;
+        }
+    }
+    return true;
+}
+
 bool sp_surface_text_rgba(uint8_t *pixels, size_t pixels_len, int32_t stride,
                           int32_t width, int32_t height, int32_t clip_x,
                           int32_t clip_y, int32_t clip_w, int32_t clip_h,

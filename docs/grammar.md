@@ -585,9 +585,9 @@ d'exactement un octet ; il est utilisé par le rendu de glyphes, car
 backend headless et les non-claims macOS/Tab5/cible sont dans
 `docs/graphics.md` et `docs/limitations.md`.
 
-### Opérations de surface natives (NeXS31 v0.12)
+### Opérations de surface natives (NeXS31 v0.18)
 
-Sept builtins supplémentaires sans récepteur permettent aux bibliothèques
+Huit builtins supplémentaires sans récepteur permettent aux bibliothèques
 `lib/gfx.nina`, `lib/nexs31.nina` et `lib/nexs31_assets.nina` de sortir les
 boucles pixel par pixel de NINA. Ils ne changent pas les sept opérations
 `NINA_GFX_*` : sur l'hôte ils sont implémentés en C dans `src/surface.c`
@@ -599,6 +599,7 @@ référence), avec les mêmes sémantiques que les boucles NINA d'origine.
 | Builtin | Effet |
 |---|---|
 | `surface_fill_rgba(bytes, stride, width, height, x, y, w, h, r, g, b, a)` | remplit un rectangle RGBA8888 opaque (octets `r,g,b,a` écrits tels quels) ; `false` si la géométrie est invalide |
+| `surface_rect_rgba(bytes, stride, width, height, x, y, w, h, r, g, b, a)` | remplit un rectangle RGBA8888 clippé avec le composite source-over de `NXBitmap#put` (`a == 0` no-op, `a >= 255` écrit `r,g,b,255`, `da == 0` copie `r,g,b,a`, sinon `out_a = (a*255 + da*(255-a))/255` et mélange RGB avec dénominateur `out_a*255`, puis écrit `out_a`) ; noyau cible `rv32_fill_rect_blend` ; appelé par `NXAsset#raster_rect` pour `0 < a < 255` |
 | `surface_fill_rgb565(bytes, stride, width, height, x, y, w, h, r, g, b, a)` | remplit un rectangle RGB565 (pixel `(r>>3)<<11 \| (g>>2)<<5 \| (b>>3)` stocké little-endian ; `a` ignoré, comme `GFXSurface#fill_rect` bpp 2) ; `false` si la géométrie est invalide |
 | `surface_blit_rgba(dst_bytes, dst_stride, dst_width, dst_height, clip_x, clip_y, clip_w, clip_h, src_bytes, src_width, src_height, x, y, scale)` | copie un bitmap RGBA8888 vers une surface RGBA8888, échelle entière, clip, source-over (alpha destination conservé), `sa == 0` ignoré |
 | `surface_blit_rgb565(...)` | même signature que `surface_blit_rgba` ; packe les pixels `sa > 0` en RGB565 little-endian sans mélange alpha |
@@ -613,9 +614,9 @@ moins de 665 octets. `GFXSurface#fill_rect` utilise `surface_fill_rgba`
 `surface_blit_rgba`/`surface_blit_rgb565`, `NXAsset#raster_poly` utilise
 `surface_raster_poly`, `NXCanvas#text` utilise `surface_text_rgba` (bpp 4) ou
 `surface_text_rgb565` (bpp 2) via `GFXFont#data`, et `NXAsset#raster_rect`
-utilise `surface_fill_rgba` pour les rectangles opaques (`a >= 255`) tout en
-gardant sa boucle source-over NINA pour `0 < a < 255`. Le chemin présent RV32
-est décrit dans `docs/rv32_target.md`.
+utilise `surface_fill_rgba` pour les rectangles opaques (`a >= 255`) ou
+`surface_rect_rgba` pour `0 < a < 255` (plus de boucle pixel NINA). Le chemin
+présent RV32 est décrit dans `docs/rv32_target.md`.
 
 ### Adaptateur Mach hôte (transport NeXS31)
 

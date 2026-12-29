@@ -46,6 +46,14 @@ bool sp_surface_blit_rgb565(uint8_t *dst, size_t dst_len, int32_t dst_stride,
                             int32_t src_width, int32_t src_height, int32_t x,
                             int32_t y, int32_t scale);
 
+/* Clipped RGBA8888 rectangle filled with NXBitmap#put source-over composite
+ * semantics (a==0 no-op; a==255 writes r,g,b,255; partial alpha computes
+ * out_a and blends RGB over existing pixels; matches NXAsset#raster_rect). */
+bool sp_surface_rect_rgba(uint8_t *pixels, size_t pixels_len, int32_t stride,
+                          int32_t width, int32_t height, int32_t x, int32_t y,
+                          int32_t w, int32_t h, uint8_t r, uint8_t g, uint8_t b,
+                          uint8_t a);
+
 /* Draw ASCII text with the 5x7 glyph bitmaps encoded in font_data (95 glyphs
  * for codes 32..126, 7 rows each, bytes '0'..'O' = masks 0..31), scaled by
  * `scale`, advance 6*scale, clipped to [clip_x, clip_x+clip_w) x [clip_y,

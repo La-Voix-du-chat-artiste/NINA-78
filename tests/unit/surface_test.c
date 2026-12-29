@@ -54,6 +54,42 @@ static void test_fill_rgb565(void)
                                         0));
 }
 
+static void test_rect_rgba(void)
+{
+    uint8_t buf[4 * 4 * 4];
+    uint32_t i;
+
+    for (i = 0; i < sizeof(buf); i++) {
+        buf[i] = 0;
+    }
+    /* Opaque: writes r,g,b,255 and clips. */
+    ASSERT_TRUE(sp_surface_rect_rgba(buf, sizeof(buf), 16, 4, 4, 1, 1, 4, 4,
+                                     10, 20, 30, 255));
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 0], 10);
+    ASSERT_EQ(buf[(3 * 4 + 3) * 4 + 3], 255);
+    ASSERT_EQ(buf[0], 0);
+    /* Partial alpha over opaque: out_a stays 255, rgb = (64*128 + 10*127)/255. */
+    ASSERT_TRUE(sp_surface_rect_rgba(buf, sizeof(buf), 16, 4, 4, 1, 1, 1, 1,
+                                     64, 100, 200, 128));
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 0], (64 * 128 + 10 * 127) / 255);
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 1], (100 * 128 + 20 * 127) / 255);
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 2], (200 * 128 + 30 * 127) / 255);
+    ASSERT_EQ(buf[(1 * 4 + 1) * 4 + 3], 255);
+    /* Partial alpha over alpha 0 copies rgba (alpha becomes 128). */
+    ASSERT_TRUE(sp_surface_rect_rgba(buf, sizeof(buf), 16, 4, 4, 0, 0, 1, 1,
+                                     7, 8, 9, 128));
+    ASSERT_EQ(buf[0], 7);
+    ASSERT_EQ(buf[1], 8);
+    ASSERT_EQ(buf[2], 9);
+    ASSERT_EQ(buf[3], 128);
+    /* Alpha 0 is a no-op; invalid stride rejected. */
+    ASSERT_TRUE(sp_surface_rect_rgba(buf, sizeof(buf), 16, 4, 4, 0, 0, 1, 1,
+                                     1, 2, 3, 0));
+    ASSERT_EQ(buf[0], 7);
+    ASSERT_FALSE(sp_surface_rect_rgba(buf, sizeof(buf), 8, 4, 4, 0, 0, 1, 1,
+                                      1, 2, 3, 128));
+}
+
 static void test_text_rgba(void)
 {
     uint8_t font[665];
@@ -265,6 +301,7 @@ int main(void)
     SP_TEST_BEGIN_RUN("surface_test");
     test_fill();
     test_fill_rgb565();
+    test_rect_rgba();
     test_text_rgba();
     test_text_rgb565();
     test_blit_rgba();
