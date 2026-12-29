@@ -15,6 +15,7 @@
 #include "masgpack.h"
 #include "tls.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -333,24 +334,55 @@ static bool fn_str_index(SpBuiltinCtx *x)
     return true;
 }
 
-/* CP-75 : String#to_i -> Integer (strtol, 0 si non numérique). */
+/* CP-75 : String#to_i -> Integer (0 si non numérique). SpString bytes are
+ * length-bounded and not NUL-terminated, so parse with the same base-10
+ * rules as strtol using s->len only (leading isspace, optional sign, digits;
+ * LONG_MAX/LONG_MIN saturation on overflow). */
 static bool fn_str_to_i(SpBuiltinCtx *x)
 {
     SpString *s = NULL;
+    size_t i = 0;
+    bool negative = false;
+    bool any = false;
+    bool overflow = false;
+    unsigned long limit = 0;
+    unsigned long acc = 0;
 
     if (!sp_value_as_string(x->recv, &s) || s == NULL) {
         sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
                     "to_i appele sur un non-String");
         return false;
     }
-    {
-        char *end = NULL;
-        long v = strtol(s->bytes, &end, 10);
+    while (i < s->len && isspace((unsigned char)s->bytes[i])) {
+        i++;
+    }
+    if (i < s->len && (s->bytes[i] == '+' || s->bytes[i] == '-')) {
+        negative = s->bytes[i] == '-';
+        i++;
+    }
+    limit = negative ? (unsigned long)LONG_MAX + 1UL : (unsigned long)LONG_MAX;
+    while (i < s->len && s->bytes[i] >= '0' && s->bytes[i] <= '9') {
+        unsigned long digit = (unsigned long)(s->bytes[i] - '0');
 
-        if (end == s->bytes) {
-            v = 0;
+        any = true;
+        if (acc > (limit - digit) / 10UL) {
+            overflow = true;
+        } else if (!overflow) {
+            acc = acc * 10UL + digit;
         }
-        *x->out = sp_value_int((int64_t)v);
+        i++;
+    }
+    if (!any) {
+        acc = 0;
+    } else if (overflow) {
+        acc = limit;
+    }
+    if (negative) {
+        *x->out = (acc >= (unsigned long)LONG_MAX + 1UL)
+                      ? sp_value_int((int64_t)LONG_MIN)
+                      : sp_value_int(-(int64_t)acc);
+    } else {
+        *x->out = sp_value_int((int64_t)acc);
     }
     return true;
 }

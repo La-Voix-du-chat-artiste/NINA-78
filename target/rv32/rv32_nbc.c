@@ -1,4 +1,4 @@
-/* rv32_nbc.c — NINA-78 bytecode (.nbc) target-profile VM for RV32 (v0.6).
+/* rv32_nbc.c — NINA-78 bytecode (.nbc) target-profile VM for RV32 (v0.7).
  *
  * Loads the same NBC1 container written by the host `NINA-78 compile
  * --bytecode`, validates all tables against the blob length and executes an
@@ -19,14 +19,24 @@
  *              generated from assets/nxv), mach_port_* / mach_msg_* bound to
  *              the same src/mach.c adapter as the host, string
  *              length/size/split(sep)/to_i/to_s, array length/size/push/pop,
- *              bytes length/size, int to_s.
+ *              bytes length/size, int to_s, `args()` (from
+ *              rv32_nbc_set_args) and the seven headless GFX builtins:
+ *              `gfx_open` (one in-memory RGBA8888/RGB565 session),
+ *              `gfx_present` (validates the surface like fn_gfx_present and
+ *              records the FNV-1a hash of the presented logical RGB frame
+ *              in rv32_gfx_frame_hashes), `gfx_poll` (always nil: no native
+ *              input on the target profile), `gfx_now_ns`/`gfx_sleep_ns`
+ *              (virtual monotonic clock advanced by sleeps), `gfx_close`,
+ *              `gfx_error` (nil); `exit(code)` returns code -27.
  *   rejected : contracts/old/result opcodes, floats, decimals, hashes,
- *              blocks/SEND_BLOCK, actors, GFX, other builtins; heap/stack/
+ *              blocks/SEND_BLOCK, actors, other builtins; heap/stack/
  *              call-depth/locals limits return negative codes.
  *
  * Storage is a fixed static bump heap (1 MiB) + object pool (256) reset on
  * each run; there is no GC (documented target-profile limitation). The VM
- * state is static (not on the 256 KiB target stack).
+ * state is static (not on the 256 KiB target stack). The 200M-step budget
+ * covers the bounded NeXS31 desktop render (56.2M steps, mostly the
+ * per-pixel GFXSurface#fill_rect loop).
  */
 #include "rv32.h"
 
@@ -91,7 +101,7 @@ enum {
 #define NBC_IVAR_MAX 32u
 #define NBC_ARG_MAX 16u
 #define NBC_ARRAY_MAX 2048u
-#define NBC_MAX_STEPS 20000000u
+#define NBC_MAX_STEPS 200000000u
 
 enum { NT_NIL = 0, NT_BOOL, NT_INT, NT_STR, NT_ARR, NT_OBJ, NT_BYTES };
 
@@ -171,6 +181,24 @@ static uint8_t nbc_heap[NBC_HEAP_SIZE];
 static uint32_t nbc_heap_used;
 static NbcObj nbc_objs[NBC_OBJ_MAX];
 static NbcVm nbc_vm_state;
+
+/* Target headless GFX session state (v0.7): one in-memory session, virtual
+ * monotonic clock, present frames hashed into rv32_gfx_frame_hashes. */
+uint32_t rv32_gfx_frame_count;
+uint32_t rv32_gfx_frame_hashes[RV32_GFX_MAX_FRAMES];
+static uint32_t nbc_gfx_open;
+static uint32_t nbc_gfx_w;
+static uint32_t nbc_gfx_h;
+static uint32_t nbc_gfx_format;
+static uint64_t nbc_gfx_clock_ns;
+static const char *const *nbc_arg_vec;
+static uint32_t nbc_arg_count;
+
+void rv32_nbc_set_args(const char *const *argv, uint32_t argc)
+{
+    nbc_arg_vec = argv;
+    nbc_arg_count = argc;
+}
 
 static uint32_t rd32(const uint8_t *p)
 {
@@ -684,9 +712,104 @@ static int read_embedded(NbcVal path, NbcVal *out)
     return -25;
 }
 
+static uint32_t fnv_bytes(uint32_t h, const uint8_t *p, uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int gfx_present_target(const NbcVal *args, uint32_t argc, NbcVal *out)
+{
+    NbcBytes *b;
+    int64_t pitch, px, py, w, h;
+    uint32_t y, x;
+    uint32_t hash;
+    uint32_t bpp;
+    const uint8_t *data;
+
+    if (argc != 11u) {
+        return -14;
+    }
+    if (!nbc_gfx_open || args[0].tag != NT_INT || args[1].tag != NT_BYTES ||
+        args[2].tag != NT_INT || args[3].tag != NT_INT ||
+        args[4].tag != NT_INT || args[5].tag != NT_INT ||
+        args[6].tag != NT_INT || args[7].tag != NT_INT ||
+        args[8].tag != NT_INT || args[9].tag != NT_INT ||
+        args[10].tag != NT_INT) {
+        return -14;
+    }
+    if (args[1].ptr == 0) {
+        return -14;
+    }
+    b = (NbcBytes *)args[1].ptr;
+    pitch = args[2].i;
+    px = args[3].i;
+    py = args[4].i;
+    w = args[5].i;
+    h = args[6].i;
+    /* Same argument checks as fn_gfx_present: positive non-empty
+     * destination inside the session's frozen geometry, pitch/bytes large
+     * enough for the whole source surface, RGBA background bytes in range. */
+    if (px < 0 || py < 0 || w <= 0 || h <= 0 ||
+        px + w > (int64_t)nbc_gfx_w || py + h > (int64_t)nbc_gfx_h ||
+        args[7].i < 0 || args[7].i > 255 ||
+        args[8].i < 0 || args[8].i > 255 ||
+        args[9].i < 0 || args[9].i > 255 ||
+        args[10].i < 0 || args[10].i > 255) {
+        return -26;
+    }
+    bpp = (nbc_gfx_format == 1u) ? 2u : 4u;
+    if (pitch < (int64_t)nbc_gfx_w * (int64_t)bpp ||
+        (uint64_t)pitch * (uint64_t)nbc_gfx_h > (uint64_t)b->len ||
+        b->data == 0) {
+        return -26;
+    }
+    data = b->data;
+    /* FNV-1a over the presented logical frame's RGB bytes (same bytes as
+     * the host SDL PPM dump of frame->pixels: rows py..py+h, columns
+     * px..px+w, RGB565 expanded like GFX_sdl_maybe_dump). */
+    hash = 2166136261u;
+    for (y = 0; y < (uint32_t)h; y++) {
+        const uint8_t *row = data + (size_t)(py + (int64_t)y) * (size_t)pitch;
+
+        for (x = 0; x < (uint32_t)w; x++) {
+            uint32_t sx = (uint32_t)px + x;
+
+            if (nbc_gfx_format == 1u) {
+                uint32_t value = (uint32_t)row[sx * 2u] |
+                                 ((uint32_t)row[sx * 2u + 1u] << 8);
+                uint32_t r5 = (value / 2048u) & 0x1fu;
+                uint32_t g6 = (value / 32u) & 0x3fu;
+                uint32_t b5 = value & 0x1fu;
+                uint8_t rgb[3];
+
+                rgb[0] = (uint8_t)((r5 * 255u) / 31u);
+                rgb[1] = (uint8_t)((g6 * 255u) / 63u);
+                rgb[2] = (uint8_t)((b5 * 255u) / 31u);
+                hash = fnv_bytes(hash, rgb, 3u);
+            } else {
+                hash = fnv_bytes(hash, row + sx * 4u, 3u);
+            }
+        }
+    }
+    if (rv32_gfx_frame_count < RV32_GFX_MAX_FRAMES) {
+        rv32_gfx_frame_hashes[rv32_gfx_frame_count] = hash;
+    }
+    rv32_gfx_frame_count++;
+    *out = val_bool(1);
+    return 0;
+}
+
 static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
                             const NbcVal *args, uint32_t argc, NbcVal *out)
 {
+    uint32_t i_u32;
+
     if (recv.tag == NT_NIL) {
         if (name_is(vm, sym, "puts", 4) || name_is(vm, sym, "print", 5)) {
             int newline = name_is(vm, sym, "puts", 4);
@@ -854,6 +977,101 @@ static int dispatch_builtin(NbcVm *vm, NbcVal recv, uint32_t sym,
             *out = val_int((int64_t)sp_mach_port_pending(
                 (int32_t)args[0].i));
             return 0;
+        }
+        if (name_is(vm, sym, "args", 4) && argc == 0u) {
+            NbcArr *a = arr_new(nbc_arg_count);
+
+            if (a == 0) {
+                return -16;
+            }
+            for (i_u32 = 0; i_u32 < nbc_arg_count; i_u32++) {
+                const char *s = nbc_arg_vec[i_u32];
+                uint32_t n = 0;
+
+                while (s[n] != '\0') {
+                    n++;
+                }
+                if (arr_push(a, val_str(s, n)) != 0) {
+                    return -16;
+                }
+            }
+            *out = val_arr(a);
+            return 0;
+        }
+        if (name_is(vm, sym, "gfx_open", 8) && argc == 5u &&
+            args[0].tag == NT_INT && args[1].tag == NT_INT &&
+            args[2].tag == NT_INT && args[3].tag == NT_INT) {
+            uint32_t gw = (uint32_t)args[0].i;
+            uint32_t gh = (uint32_t)args[1].i;
+            uint32_t fmt = (uint32_t)args[2].i;
+            uint32_t flags = (uint32_t)args[3].i;
+            NbcArr *info;
+            NbcArr *res;
+
+            if (gw == 0u || gh == 0u || gw > 4096u || gh > 4096u ||
+                (fmt != 1u && fmt != 2u) || (flags & ~7u) != 0u) {
+                return -26;
+            }
+            nbc_gfx_open = 1u;
+            nbc_gfx_w = gw;
+            nbc_gfx_h = gh;
+            nbc_gfx_format = fmt;
+            nbc_gfx_clock_ns = 0u;
+            rv32_gfx_frame_count = 0u;
+            info = arr_new(8u);
+            res = arr_new(2u);
+            if (info == 0 || res == 0) {
+                return -16;
+            }
+            if (arr_push(info, val_int((int64_t)gw)) != 0 ||
+                arr_push(info, val_int((int64_t)gh)) != 0 ||
+                arr_push(info, val_int((int64_t)gw)) != 0 ||
+                arr_push(info, val_int((int64_t)gh)) != 0 ||
+                arr_push(info, val_int((int64_t)fmt)) != 0 ||
+                arr_push(info, val_int((int64_t)flags)) != 0 ||
+                arr_push(res, val_int(1)) != 0 ||
+                arr_push(res, val_arr(info)) != 0) {
+                return -16;
+            }
+            *out = val_arr(res);
+            return 0;
+        }
+        if (name_is(vm, sym, "gfx_present", 11)) {
+            return gfx_present_target(args, argc, out);
+        }
+        if (name_is(vm, sym, "gfx_poll", 8) && argc == 1u) {
+            *out = val_nil();
+            return 0;
+        }
+        if (name_is(vm, sym, "gfx_now_ns", 10) && argc == 1u &&
+            args[0].tag == NT_INT) {
+            *out = val_int((int64_t)nbc_gfx_clock_ns);
+            return 0;
+        }
+        if (name_is(vm, sym, "gfx_sleep_ns", 12) && argc == 2u &&
+            args[0].tag == NT_INT && args[1].tag == NT_INT &&
+            args[1].i >= 0) {
+            if (nbc_gfx_clock_ns > (uint64_t)0x7fffffffffffffffULL -
+                                       (uint64_t)args[1].i) {
+                nbc_gfx_clock_ns = (uint64_t)0x7fffffffffffffffULL;
+            } else {
+                nbc_gfx_clock_ns += (uint64_t)args[1].i;
+            }
+            *out = val_bool(1);
+            return 0;
+        }
+        if (name_is(vm, sym, "gfx_close", 9) && argc == 1u &&
+            args[0].tag == NT_INT) {
+            nbc_gfx_open = 0u;
+            *out = val_bool(1);
+            return 0;
+        }
+        if (name_is(vm, sym, "gfx_error", 9) && argc == 0u) {
+            *out = val_nil();
+            return 0;
+        }
+        if (name_is(vm, sym, "exit", 4)) {
+            return -27;
         }
         return -14;
     }
@@ -1545,8 +1763,14 @@ int rv32_nbc_run(const uint8_t *blob, uint32_t len, uint32_t *steps_out)
         blob[3] != '1' || rd32(blob + 4) != 1u) {
         return -2;
     }
-    /* reset VM + heap + object pool */
+    /* reset VM + heap + object pool + target headless GFX state */
     nbc_heap_used = 0;
+    rv32_gfx_frame_count = 0u;
+    nbc_gfx_open = 0u;
+    nbc_gfx_w = 0u;
+    nbc_gfx_h = 0u;
+    nbc_gfx_format = 0u;
+    nbc_gfx_clock_ns = 0u;
     for (i = 0; i < NBC_OBJ_MAX; i++) {
         nbc_objs[i].class_idx = -1;
         nbc_objs[i].ivar_count = 0;

@@ -58,6 +58,17 @@ for ex in rv32_sum rv32_objects nexs31_transport; do
         exit 1
     fi
 done
+# The desktop demo is interactive without `--bounded` args, and `NINA-78 run`
+# does not forward program arguments, so it is compiled for the target VM but
+# not executed through `NINA-78 run`; its bounded host reference is run from
+# source below (when an SDL backend build is available).
+if ! "$B" compile --bytecode examples/nexs31_desktop.nina \
+        -o "$W/nexs31_desktop.nbc" \
+        >"$W/nexs31_desktop_compile.out" 2>"$W/nexs31_desktop_compile.err"; then
+    echo "FAIL: NINA compile --bytecode examples/nexs31_desktop.nina"
+    cat "$W/nexs31_desktop_compile.err"
+    exit 1
+fi
 
 python3 tools/bin2blob.py "$W/fixture.bin" "$O/fixture_blob.c" nexs31_fixture
 python3 tools/bin2blob.py "$W/rv32_sum.nbc" "$O/nbc_blob.c" rv32_sum_nbc
@@ -65,6 +76,8 @@ python3 tools/bin2blob.py "$W/rv32_objects.nbc" "$O/objs_blob.c" \
     rv32_objects_nbc
 python3 tools/bin2blob.py "$W/nexs31_transport.nbc" "$O/transport_blob.c" \
     nexs31_transport_nbc
+python3 tools/bin2blob.py "$W/nexs31_desktop.nbc" "$O/desktop_blob.c" \
+    nexs31_desktop_nbc
 # Embedded asset files for the target VM read_file(path).
 python3 tools/files2blob.py "$O/assets_blob.c" assets/nxv/manifest.txt \
     assets/nxv/*.nxv
@@ -75,7 +88,7 @@ if ! cc -O2 -std=c17 -DRV32_HOST_TEST -I src -I target/rv32 -I "$O" \
         target/rv32/rv32_main.c target/rv32/host_io.c target/rv32/rv32_ref.c \
         target/rv32/rv32_int64.c target/rv32/rv32_nbc.c src/mach.c \
         "$O/fixture_blob.c" "$O/nbc_blob.c" "$O/objs_blob.c" \
-        "$O/transport_blob.c" "$O/assets_blob.c" \
+        "$O/transport_blob.c" "$O/desktop_blob.c" "$O/assets_blob.c" \
         -o "$O/rv32_host_ref" \
         >"$W/host_build.out" 2>"$W/host_build.err"; then
     echo "FAIL: host reference build"
@@ -102,7 +115,7 @@ if ! ZIG_LOCAL_CACHE_DIR="$O/zig-local-cache" \
         target/rv32/rv32_int64.c target/rv32/rv32_nbc.c \
         target/rv32/rv32_main.c src/mach.c \
         "$O/fixture_blob.c" "$O/nbc_blob.c" "$O/objs_blob.c" \
-        "$O/transport_blob.c" "$O/assets_blob.c" \
+        "$O/transport_blob.c" "$O/desktop_blob.c" "$O/assets_blob.c" \
         -o "$O/nexs31_rv32.elf" >"$W/rv32_build.out" 2>"$W/rv32_build.err"; then
     echo "FAIL: RV32 target build"
     cat "$W/rv32_build.err"
@@ -134,7 +147,7 @@ if ! ZIG_LOCAL_CACHE_DIR="$O/zig-local-cache" \
         target/rv32/rv32_int64.c target/rv32/rv32_nbc.c \
         target/rv32/rv32_main.c src/mach.c \
         "$O/fixture_blob.c" "$O/nbc_blob.c" "$O/objs_blob.c" \
-        "$O/transport_blob.c" "$O/assets_blob.c" \
+        "$O/transport_blob.c" "$O/desktop_blob.c" "$O/assets_blob.c" \
         -o "$O/nexs31_rv32_f.elf" >"$W/rv32_f_build.out" 2>"$W/rv32_f_build.err"; then
     echo "FAIL: RV32 hard-float (ilp32f) build"
     cat "$W/rv32_f_build.err"
@@ -181,6 +194,80 @@ for section in sum objects transport; do
         failures=$((failures + 1))
     fi
 done
+
+# 8. Bounded NeXS31 desktop render on the RV32 target VM: the 11-line summary
+#    must match the host test golden and the 8 presented frames must hash to
+#    the same FNV-1a values as the host SDL logical frames (PPM RGB bytes).
+cat >"$W/desktop.expected" <<'EOF'
+13
+8
+false
+0
+1
+140
+88
+false
+ok
+true
+true
+EOF
+awk '/^nbc desktop begin$/{f=1;next} /^nbc desktop status=/{f=0} f' \
+    "$W/target.out" >"$W/desktop.summary"
+if ! cmp -s "$W/desktop.summary" "$W/desktop.expected"; then
+    echo "FAIL: RV32 desktop summary differs from host golden"
+    diff -u "$W/desktop.expected" "$W/desktop.summary" | head -30
+    failures=$((failures + 1))
+fi
+cat >"$W/frames.expected" <<'EOF'
+desktop frames=8
+desktop frame=0 hash=f34ac82c
+desktop frame=1 hash=07530713
+desktop frame=2 hash=51226575
+desktop frame=3 hash=a243b7bb
+desktop frame=4 hash=727ffcb4
+desktop frame=5 hash=e17e2d2c
+desktop frame=6 hash=b2f548be
+desktop frame=7 hash=2352895c
+EOF
+grep -E '^desktop (frames=|frame=)' "$W/target.out" >"$W/frames.got"
+if ! cmp -s "$W/frames.expected" "$W/frames.got"; then
+    echo "FAIL: RV32 desktop frame hashes differ from host golden"
+    diff -u "$W/frames.expected" "$W/frames.got" | head -30
+    failures=$((failures + 1))
+fi
+
+# Optional live cross-check: dump the host SDL logical frames and hash them.
+rm -rf "$W/hostframes"
+mkdir -p "$W/hostframes"
+if SDL_VIDEODRIVER=dummy NINA_SDL_DUMP_PREFIX="$W/hostframes/frame" \
+        "$B" examples/nexs31_desktop.nina --bounded 14 \
+        >"$W/host_desktop.out" 2>"$W/host_desktop.err"; then
+    cat >"$W/frames.py" <<'PYEOF'
+import glob, os, sys
+d = sys.argv[1]
+prefix = sys.argv[2]
+hashes = []
+for p in sorted(glob.glob(os.path.join(d, prefix + "-*.ppm"))):
+    data = open(p, "rb").read()
+    i = data.find(b"\n255\n") + 5
+    h = 2166136261
+    for b in data[i:]:
+        h ^= b
+        h = (h * 16777619) & 0xffffffff
+    hashes.append("%08x" % h)
+print("desktop frames=%d" % len(hashes))
+for idx, h in enumerate(hashes):
+    print("desktop frame=%d hash=%s" % (idx, h))
+PYEOF
+    python3 "$W/frames.py" "$W/hostframes" frame >"$W/frames.live"
+    if ! cmp -s "$W/frames.expected" "$W/frames.live"; then
+        echo "FAIL: live host SDL frame hashes differ from golden list"
+        diff -u "$W/frames.expected" "$W/frames.live" | head -30
+        failures=$((failures + 1))
+    fi
+else
+    echo "NOTE: host SDL desktop run skipped for live frame cross-check"
+fi
 
 if [ "$failures" -ne 0 ]; then
     echo "RV32 target checks: $failures failure(s)"

@@ -1,4 +1,4 @@
-# NeXS31 RV32 target profile — bare-metal bring-up (v0.6)
+# NeXS31 RV32 target profile — bare-metal bring-up (v0.7)
 
 Status: RV32IMA/ILP32 **and** RV32IMAFC/ILP32F target profiles implemented
 and verified under QEMU `virt` (`qemu-system-riscv32`) on the macOS host.
@@ -7,11 +7,14 @@ kernels for the hot display paths (fill, RGBA/RGB565 blits, present pack,
 and the even-odd polygon scanline rasteriser with source-over composite), the
 host Mach adapter compiled unchanged for RV32, and a NINA `.nbc`
 target-profile VM (classes/methods/ivars, arrays, strings, Bytes, embedded
-`read_file`, Mach builtins) that now runs the **actual NeXS31 transport probe
-bytecode** (`examples/nexs31_transport.nina` plus all `lib/nexs31*.nina` /
-`lib/gfx.nina` classes and the embedded `.nxv` assets) with output identical
-to the host. ESP32-S31 hardware/`esp-emu` and the LCD/PPA/2D-DMA HAL are
-**not** part of this increment (see Non-claims).
+`read_file`, Mach builtins, and headless GFX builtins) that now runs the
+**actual NeXS31 transport probe bytecode** (`examples/nexs31_transport.nina`
+plus all `lib/nexs31*.nina` / `lib/gfx.nina` classes and the embedded `.nxv`
+assets) **and the bounded `examples/nexs31_desktop.nina --bounded 14` render**
+with output identical to the host: the same 11-line summary and the same
+FNV-1a hashes for all 8 presented logical frames as the host SDL golden
+frames. ESP32-S31 hardware/`esp-emu` and the LCD/PPA/2D-DMA HAL are **not**
+part of this increment (see Non-claims).
 
 ## Run it
 
@@ -33,7 +36,7 @@ The gate builds:
 
 1. `build-rv32/nexs31_rv32.elf` — bare-metal ELF, `rv32ima`/`ilp32`
    (soft-float, matching the S31 Linux preview profile), loaded at
-   `0x80000000` with a 64 KiB stack, 16550 UART at `0x10000000` and
+   `0x80000000` with a 256 KiB stack, 16550 UART at `0x10000000` and
    `sifive_test` at `0x100000` for pass/fail exit.
 2. `build-rv32/rv32_host_ref` — the same transcript program compiled for the
    host with `-DRV32_HOST_TEST`, where kernel calls are aliased to the C
@@ -41,16 +44,24 @@ The gate builds:
 3. `build-rv32/nexs31_rv32_f.elf` — the same sources for `rv32imafc`/`ilp32f`
    (single-float ABI), run with QEMU `-cpu rv32`, transcript must match too.
 
-It runs both and requires **bit-identical transcripts** (86 lines), then
+It runs both and requires **bit-identical transcripts** (108 lines), then
 checks that the `.nbc` outputs from the RV32 VM equal the host
 `NINA-78 run` outputs for `examples/rv32_sum.nina` (`63`),
 `examples/rv32_objects.nina` (12 lines) and `examples/nexs31_transport.nina`
 (43 lines, the full NeXS31 client/server transport probe), and that the
-NINA-produced wire fixture is 82 bytes. `tools/files2blob.py` embeds
-`assets/nxv/manifest.txt` and the five `.nxv` icon files for the target VM's
-`read_file` builtin. The gate also cross-builds the same sources for the
-S31 hard-float profile (`rv32imafc`/`ilp32f`, single-float ABI) and requires
-the same transcript under QEMU `-cpu rv32`.
+NINA-produced wire fixture is 82 bytes. `examples/nexs31_desktop.nina` is
+compiled to bytecode and embedded, then executed on the target VM with
+`args()` = `["--bounded", "14"]`: its 11-line summary and all 8 presented
+frame hashes are compared with the host golden values, and when an SDL build
+is available the gate also dumps the host logical frames with
+`SDL_VIDEODRIVER=dummy` and re-hashes the PPM bytes live. (`NINA-78 run`
+does not forward program arguments and the desktop demo is interactive
+without `--bounded`, so the desktop `.nbc` is not run through `NINA-78 run`.)
+`tools/files2blob.py` embeds `assets/nxv/manifest.txt` and the five `.nxv`
+icon files for the target VM's `read_file` builtin. The gate also
+cross-builds the same sources for the S31 hard-float profile
+(`rv32imafc`/`ilp32f`, single-float ABI) and requires the same transcript
+under QEMU `-cpu rv32`.
 
 ## Layout
 
@@ -65,7 +76,7 @@ target/rv32/
 ├── rv32_kernels.S    hand-written RV32IMA assembly kernels (4 hot paths)
 ├── rv32_ref.c        bit-exact C reference (same formulas as lib/nexs31.nina)
 ├── rv32_int64.c      __divdi3/__moddi3/__udivdi3/__umoddi3 for RV32
-├── rv32_nbc.c        minimal NINA .nbc target-profile VM
+├── rv32_nbc.c        NINA .nbc target-profile VM (objects/Bytes/Mach/headless GFX)
 ├── rv32_main.c       transcript program (kernels, Mach/wire, bytecode)
 └── host_io.c         stdio shims for the host reference build
 ```
@@ -85,6 +96,11 @@ Host integration:
   ~210 KB: 18 classes, 250 methods, 24k code words) and embedded with
   `tools/bin2blob.py`; `tools/files2blob.py` generates the embedded asset
   file table `assets_blob.c`.
+- `examples/nexs31_desktop.nina` — the real NeXS31 desktop demo (SVG-icon
+  asset cache, window server, Mach transport, typed display lists), compiled
+  to `tmp/rv32/nexs31_desktop.nbc` (~217 KB) and embedded; run on the target
+  VM with `--bounded 14` (scripted pointer/text/key events, virtual clock)
+  and checked against the host summary and 8 golden frame hashes.
 - `examples/nexs31_wire_fixture.nina` — uses `lib/nexs31_wire.nina`
   (`NXMsg`/`NXWireWriter`) to encode a real `create_window` message
   (seq 7, window 42 `"Pi"` at `(1,2)` 80×60, visible, one fill op) into
@@ -144,7 +160,7 @@ wire op=1 fill=0,0,10,10,255,0,0,255
 This proves the host NINA client's wire bytes reach and parse unchanged on
 the RV32 target; no protocol change was needed.
 
-## NINA bytecode on RV32 (target-profile subset, v0.6)
+## NINA bytecode on RV32 (target-profile subset, v0.7)
 
 `target/rv32/rv32_nbc.c` loads the same `NBC1` container written by
 `src/bcfile.c` (validates magic/version and all tables against the blob
@@ -172,15 +188,25 @@ length) and executes an expanded subset of the host bytecode VM:
   bindings calling the same `src/mach.c` adapter as the host; receiver
   methods `length`/`size`/`to_s`/`split(sep)`/`to_i` on strings,
   `length`/`size`/`push`/`pop` on arrays, `length`/`size` on bytes, `to_s`
-  on int.
+  on int; `args()` (from `rv32_nbc_set_args`, used for `--bounded 14`) and
+  the seven **headless GFX builtins**: `gfx_open` (one in-memory
+  RGBA8888/RGB565 session; returns `[session, [w, h, output_w, output_h,
+  format, flags]]`), `gfx_present` (validates pitch/bytes/destination like
+  `fn_gfx_present`, records the FNV-1a hash of the presented logical RGB
+  frame in `rv32_gfx_frame_hashes[]`), `gfx_poll` (always `nil`: no native
+  input on the target profile), `gfx_now_ns`/`gfx_sleep_ns` (virtual
+  monotonic clock advanced only by sleeps), `gfx_close` (returns `true`) and
+  `gfx_error` (`nil`); `exit(code)` returns code `-27`.
 - **limits**: 1024 names / 64 classes / 512 methods tables, 256-slot value
   stack, 40 locals per frame, call depth 32, 256 objects, 2048-element array
-  cap, 1 MiB bump heap reset at each run (no GC), 20M-step budget; VM state
-  is static (not on the target stack), target stack 256 KiB, BSS footprint
-  of the test ELF is ~1.49 MiB (text ~243 KiB).
+  cap, 1 MiB bump heap reset at each run (no GC), **200M-step budget** (the
+  bounded desktop render uses 56,165,638 steps, mostly the per-pixel
+  `GFXSurface#fill_rect` loop); VM state is static (not on the target stack),
+  target stack 256 KiB, BSS footprint of the test ELF is ~1.49 MiB (text
+  ~458 KiB with the embedded transport + desktop bytecode).
 - **rejected** (`rc < 0`): contracts/`old`/`result` opcodes, floats,
-  decimals, hashes, blocks/`SEND_BLOCK`, actors, GFX builtins (`gfx_*`),
-  other builtins.
+  decimals, hashes, blocks/`SEND_BLOCK`, actors, other builtins; native
+  window/event/input paths of GFX (the target profile is headless).
 
 `examples/rv32_sum.nina` runs in **276 VM steps** and prints `63`;
 `examples/rv32_objects.nina` runs in **213 VM steps** and prints 12 lines;
@@ -189,13 +215,21 @@ both match host `NINA-78 run`. The full NeXS31 transport probe compiled to
 (see transcript below), including asset rasterisation from embedded `.nxv`
 files (`NXAssetCache` -> `NXBitmap` -> `Bytes`), wire codec
 (`NXWireWriter`/`NXWireReader`), window server/client and Mach messaging.
+The bounded desktop demo (`--bounded 14`) runs in **56,165,638 VM steps**,
+prints the same 11-line summary as the host (`13, 8, false, 0, 1, 140, 88,
+false, ok, true, true`) and presents 8 frames whose FNV-1a hashes are
+identical to the host SDL logical frames:
+`f34ac82c 07530713 51226575 a243b7bb 727ffcb4 e17e2d2c b2f548be 2352895c`.
+In this increment the GFX builtins operate on the session's NINA `Bytes`
+surface (hashed at present time); they are not yet routed through the
+assembly kernels.
 
-## Verified transcript (RV32 = host, 86 lines)
+## Verified transcript (RV32 = host, 108 lines)
 
-The first 41 lines are the v0.5 kernel/Mach/VM checks (19 kernel parity cases
+The first 59 lines are the kernel/Mach/VM checks (19 kernel parity cases
 including `poly.*`, Mach fixture round-trip and field decode, `nbc sum`,
-`nbc objects`); the last 45 lines are the real NeXS31 transport probe running
-on the target VM:
+`nbc objects`, and the 45 transport lines); the last 49 lines are the
+bounded desktop render on the target VM:
 
 ```
 ...
@@ -244,6 +278,28 @@ true
 13
 13
 nbc transport status=0 steps=53773
+nbc desktop begin
+13
+8
+false
+0
+1
+140
+88
+false
+ok
+true
+true
+nbc desktop status=0 steps=56165638
+desktop frames=8
+desktop frame=0 hash=f34ac82c
+desktop frame=1 hash=07530713
+desktop frame=2 hash=51226575
+desktop frame=3 hash=a243b7bb
+desktop frame=4 hash=727ffcb4
+desktop frame=5 hash=e17e2d2c
+desktop frame=6 hash=b2f548be
+desktop frame=7 hash=2352895c
 failures=0
 ```
 
@@ -252,8 +308,14 @@ The transport section matches `./build-sdl/NINA-78 examples/nexs31_transport.nin
 creation with a 5-op display list, remote move/hide/show/focus/raise/close,
 duplicate-window error 409, typed text/quit events, malformed payload, unknown
 message id 404, pending counts, Mach teardown, and tx/rx counters (server
-15 rx / 13 tx, client 13 tx / 13 rx). The full transcript is produced and
-diffed on both `rv32ima`/`ilp32` and `rv32imafc`/`ilp32f` ELFs.
+15 rx / 13 tx, client 13 tx / 13 rx). The desktop section matches the host
+golden summary and, frame by frame, the host SDL PPM hashes for
+`examples/nexs31_desktop.nina --bounded 14`: scripted icon select/activate,
+window drag, typed text, close box, Workspace raise, quit. Changing desktop
+visuals (text, colours, layout) changes these frame hashes and requires
+updating `tests/run_rv32.sh` together with `tests/run_nexs31.sh`. The full
+transcript is produced and diffed on both `rv32ima`/`ilp32` and
+`rv32imafc`/`ilp32f` ELFs.
 
 ## Non-claims and next steps
 
@@ -267,19 +329,21 @@ implemented:
   PPA/2D-DMA and panel timing are next; the hard-float build uses the
   `ilp32f` ABI but contains no floating-point kernels yet.
 - Full NINA runtime on RV32: the target VM still rejects contracts/blocks,
-  actors, hashes, floats/decimals and GFX builtins, has no GC (fixed 1 MiB
-  bump heap, reset per run) and uses embedded read-only assets rather than a
-  filesystem. The transport probe runs (headless desktop/transport logic),
-  but `examples/nexs31_desktop.nina` cannot run yet because `GFX` calls
-  `gfx_open/present/poll/...` native builtins and the desktop renderer is
-  not wired to the RV32 kernels. The assembly polygon kernel documents a
-  |coord| ≤ 256 range assumption.
+  actors, hashes, floats/decimals and builtins other than the documented
+  set, has no GC (fixed 1 MiB bump heap, reset per run) and uses embedded
+  read-only assets rather than a filesystem. Both the transport probe and a
+  bounded **headless** desktop render run on the target VM with host-identical
+  output and frame hashes; there is no native window, keyboard/pointer input
+  or resize path on the target profile (`gfx_poll` always returns `nil`,
+  time is a virtual clock advanced by `gfx_sleep_ns`), the GFX builtins hash
+  the NINA `Bytes` surface rather than calling the assembly kernels, and the
+  assembly polygon kernel documents a |coord| ≤ 256 range assumption.
 - No meaningful cycle benchmark on QEMU (TCG timing is not S31 hardware);
   benchmark numbers must come from a real board or `esp-emu`.
 
-Next target steps: (1) bind the target VM's `gfx_*` builtins to an in-memory
-`Rv32Surface` framebuffer backed by the assembly kernels (and run a bounded
-`nexs31_desktop` render on RV32 with a golden frame checksum), (2) add an
-ESP32-S31 HAL backend behind the same `Rv32Surface`/kernel ABI (fbdev/PPA/
-DMA when a Linux image or `esp-emu` is available), (3) benchmark and tune
-the kernels on hardware.
+Next target steps: (1) route the target `gfx_present`/surface path through the
+`Rv32Surface` assembly kernels (and add a target-side frame hash parity test
+using the kernels), (2) add an ESP32-S31 HAL backend behind the same
+`Rv32Surface`/kernel ABI (fbdev/PPA/DMA when a Linux image or `esp-emu` is
+available), (3) benchmark and tune the kernels on hardware, (4) full runtime
+contracts/blocks and a reusable heap/GC on RV32.

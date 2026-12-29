@@ -469,6 +469,28 @@ int rv32_main(void)
     run_nbc_section("objects", rv32_objects_nbc, rv32_objects_nbc_len);
     run_nbc_section("transport", nexs31_transport_nbc,
                     nexs31_transport_nbc_len);
+    {
+        static const char *const desktop_args[2] = { "--bounded", "14" };
+
+        rv32_nbc_set_args(desktop_args, 2u);
+        run_nbc_section("desktop", nexs31_desktop_nbc,
+                        nexs31_desktop_nbc_len);
+        rv32_puts("desktop frames=");
+        rv32_put_u32(rv32_gfx_frame_count);
+        rv32_putc('\n');
+        {
+            uint32_t fi;
+
+            for (fi = 0; fi < rv32_gfx_frame_count &&
+                           fi < RV32_GFX_MAX_FRAMES; fi++) {
+                rv32_puts("desktop frame=");
+                rv32_put_u32(fi);
+                rv32_puts(" hash=");
+                rv32_put_hex32(rv32_gfx_frame_hashes[fi]);
+                rv32_putc('\n');
+            }
+        }
+    }
 
     rv32_puts("failures=");
     rv32_put_i32(failures);

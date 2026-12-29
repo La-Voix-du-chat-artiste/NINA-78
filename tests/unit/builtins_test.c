@@ -325,11 +325,30 @@ static void test_puts_print(void)
               "A.new().puts(21) == 42\n");
 }
 
+static void test_to_i(void)
+{
+    expect_true("string to_i basics",
+                "a = \"  +42x\"\nb = \"-7\"\nc = \"x\"\nd = \"\"\n",
+                "a.to_i == 42 && b.to_i == -7 && c.to_i == 0 && d.to_i == 0");
+    /* SpString bytes are not NUL-terminated: bytes of a following arena
+     * string must not leak into to_i. */
+    expect_true("string to_i length-bounded",
+                "a = \"1\"\nb = \"99\"\nc = \"007tail\"\n",
+                "a.to_i == 1 && b.to_i == 99 && c.to_i == 7");
+    expect_true("string to_i saturation",
+                "s = \"999999999999999999999999\"\n"
+                "t = \"-999999999999999999999999\"\n",
+                "s.to_i == 9223372036854775807 && "
+                "t.to_i == 0 - 9223372036854775807 - 1");
+    expect_error("to_i non chaine", "5.to_i", SP_ERR_NAME);
+}
+
 int main(void)
 {
     SP_TEST_BEGIN_RUN("builtins_test");
     test_string_basics();
     test_string_errors();
+    test_to_i();
     test_array_basics();
     test_array_errors();
     test_growth_and_oom();

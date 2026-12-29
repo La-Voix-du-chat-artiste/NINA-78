@@ -1533,3 +1533,41 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   transport inter-processus, pas de `gfx_*` dans la VM RV32 donc
   `nexs31_desktop.nina` pas encore exécutable sur cible).
 - Notes de passation pour agents futurs : `docs/nexs31_agent_notes.md`.
+
+## NeXS31 — GFX headless dans la VM RV32 et rendu desktop borné (v0.7, 2026-12-29)
+
+- VM `.nbc` RV32 (`target/rv32/rv32_nbc.c`) : les 7 builtins GFX headless
+  (`gfx_open` — une session en mémoire RGBA8888/RGB565 ; `gfx_present` —
+  mêmes validations que `fn_gfx_present`, calcule le hachage FNV-1a de la
+  frame logique RGB présentée et l'enregistre dans `rv32_gfx_frame_hashes[]`
+  / `rv32_gfx_frame_count` ; `gfx_poll` — toujours `nil` ; `gfx_now_ns` /
+  `gfx_sleep_ns` — horloge virtuelle monotone avancée par les sleeps ;
+  `gfx_close` ; `gfx_error` — `nil`), plus `args()` alimenté par
+  `rv32_nbc_set_args` (utilisé pour `--bounded 14`) et `exit(code)` → code
+  `-27`. Limite de pas portée de 20M à 200M : le rendu desktop borné en
+  utilise 56 165 638 (surtout `GFXSurface#fill_rect` pixel par pixel).
+- `examples/nexs31_desktop.nina` compilé en `.nbc` (~217 Ko), embarqué par
+  `tools/bin2blob.py` et exécuté sur la VM RV32 avec `--bounded 14` :
+  résumé 11 lignes identique à l'hôte (`13, 8, false, 0, 1, 140, 88, false,
+  ok, true, true`) et 8 frames présentées dont les hachages FNV-1a sont
+  exactement ceux des frames logiques SDL de l'hôte (`f34ac82c 07530713
+  51226575 a243b7bb 727ffcb4 e17e2d2c b2f548be 2352895c`).
+- `tests/run_rv32.sh` : transcript hôte/cible 108 lignes identique sur
+  `rv32ima/ilp32` et `rv32imafc/ilp32f` ; le `.nbc` desktop n'est pas lancé
+  par `NINA-78 run` (pas de passage d'arguments, démo interactive sans
+  `--bounded`) mais son résumé et ses 8 hachages sont comparés aux goldens,
+  et si un build SDL est présent, les frames hôte sont dumpées en PPM avec
+  `SDL_VIDEODRIVER=dummy` puis re-hachées en direct. ELF test ≈ 458 Kio texte
+  / ≈ 1.49 Mio BSS.
+- Correctif interpréteur trouvé au passage : `String#to_i`
+  (`src/builtins.c`, `fn_str_to_i`) appelait `strtol(s->bytes, ...)` sur des
+  `SpString` non terminées par NUL ; la lecture débordait sur l'arène et
+  `to_i` dépendait du contenu résiduel (visible seulement en lançant le
+  `.nbc` desktop avec le pilote cocoa : `canvas 32 32` donnait
+  `32343334`). Le parseur borné par `s->len` (espaces initiaux, signe
+  optionnel, chiffres, saturation `LONG_MAX`/`LONG_MIN`) remplace `strtol`.
+- Docs : `docs/rv32_target.md` (v0.7), `docs/nexs31.md`, `README.md`,
+  `docs/nexs31_agent_notes.md` mis à jour ; non-claims maintenus : GFX cible
+  headless (pas de fenêtre/entrée native, horloge virtuelle), `gfx_present`
+  hache le `Bytes` NINA sans passer par les noyaux assembleur, QEMU `virt`
+  seulement, pas de matériel S31/`esp-emu`/HAL LCD/PPA/2D-DMA.
