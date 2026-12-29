@@ -33,8 +33,11 @@
 #   20 pointer          c->s  int x, int y, int buttons
 #   21 key              c->s  int key, int pressed
 #   22 text             c->s  str s
+#   23 subscribe_damage c->s  (empty body; optional sender port trailer)
 #   30 event_text       s->c  str s
 #   31 event_quit       s->c  (empty body)
+#   40 event_damage     s->c  int x, int y, int w, int h (header seq = damage_id)
+#   41 damage_ack       c->s  int damage_id
 #
 # Display-list ops inside create_window match NXDList:
 #   1 fill     int code, x,y,w,h, r,g,b,a
@@ -115,12 +118,24 @@ class NXMsg
     22
   end
 
+  def subscribe_damage
+    23
+  end
+
   def event_text
     30
   end
 
   def event_quit
     31
+  end
+
+  def event_damage
+    40
+  end
+
+  def damage_ack
+    41
   end
 end
 

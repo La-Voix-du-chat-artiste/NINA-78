@@ -1854,3 +1854,48 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `README.md`, `DEVLOG.md` en v0.15. Non-claims : pas de transport
   inter-processus, pas d'ack de damage, pas de HAL S31/`esp-emu`, QEMU `virt`
   seulement.
+
+## NeXS31 — abonnement damage et acquittement des notifications (v0.16, 2026-12-29)
+
+- Nouveaux messages filaires : id 23 `subscribe_damage` c→s (corps vide +
+  trailer expéditeur, sans réponse), id 40 `event_damage` s→c (int x, y, w, h ;
+  seq d'en-tête = identifiant de damage), id 41 `damage_ack` c→s (int
+  damage_id + trailer, sans réponse). `NXMsg#subscribe_damage`/
+  `#event_damage`/`#damage_ack`, `NXClient#subscribe_damage`/
+  `#ack_damage`, getters `damages`/`damage_count`, réception dans
+  `dispatch_reply` (`[seq, x, y, w, h]` + `events`).
+- `NXDesktop` : les entrées `@clients` deviennent `[port, name, subscribed]`
+  (`register_client` initialise 0, `handle_subscribe_damage` passe à 1) ;
+  nouveaux compteurs/getters `damage_subscriber_count`, `damage_sent_count`,
+  `pending_damage_count` et file `@damage_pending` (`[port, damage_id]`). À la
+  fin de `paint`, avant de remettre les drapeaux dirty à zéro, le serveur
+  capture le rectangle peint (`@dirty_full` → écran entier, sinon le rectangle
+  de damage courant), incrémente `@damage_seq`, envoie id 40 à chaque client
+  abonné via `send_to_port` (succès → `@damage_sent += 1` et ajout à
+  `@damage_pending`). `handle_damage_ack` retire l'entrée `[sender, id]`
+  correspondante ; `remove_client` purge aussi les pending du port déconnecté.
+  Les clients non abonnés ne reçoivent rien. C'est un acquittement de
+  protocole : le serveur peint toujours lui-même, pas de backing store par
+  fenêtre ni de redraw client.
+- `examples/nexs31_transport.nina` étendu (88 → **109 lignes**) : surface
+  GFXSurface 320×240, `client2.subscribe_damage()`, premier `paint()` →
+  damage id 1 (rect 0,0,320,240) reçu par client2 seul (client 0),
+  `damage_sent_count` 1, pending 1, `ack_damage(1)` → pending 0 ; scroll de la
+  fenêtre 21 de 4 → `paint()` → damage id 2 (rect 30,40,90,70), pending 1
+  laissé en attente, puis `disconnect()` de client2 → pending 0. Compteurs
+  finaux : serveur 32 rx / 28 tx, client1 15 tx / 14 rx, client2 15 tx / 14 rx
+  (les deux à 15/14). `tests/run_nexs31_transport.sh` attend 109 lignes.
+- RV32 : NXDesktop passe à 34 ivars > `NBC_IVAR_MAX` 32 → `STORE_IVAR`
+  renvoyait -22 ; `NBC_IVAR_MAX` porté à **40** (`target/rv32/rv32_nbc.c`).
+  Transcript hôte/cible **221 lignes** sur `rv32ima/ilp32` et
+  `rv32imafc/ilp32f` ; transport 108 693 → **156 043 pas VM** (deux peintures
+  320×240) ; desktop borné 340 971 → **342 047 pas VM** (+1 076, résumé et 8
+  hachages de frames inchangés) ; `surf565` 882 → 890 pas ; `rv32_gfx`
+  1213/`22c8a912`, `gfx565` 121/`1ef86d63`, golden CRCs hôte (dummy + cocoa)
+  inchangés. ELF test ≈ 724 Kio texte / ≈ 2.75 Mio BSS.
+- Docs : `lib/nexs31_wire.nina` (ids 23/40/41), `docs/nexs31.md`,
+  `docs/rv32_target.md` (transcript régénéré, 40 ivars), 
+  `docs/nexs31_agent_notes.md`, `README.md`, `DEVLOG.md` en v0.16.
+  Non-claims : damage ack protocolaire seulement (pas de backing store
+  client), pas de transport inter-processus, pas de HAL S31/`esp-emu`,
+  QEMU `virt` seulement.

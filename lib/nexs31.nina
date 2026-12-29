@@ -510,6 +510,9 @@ class NXDesktop
     @client_port = -1
     @client_name = ""
     @window_ports = []
+    @damage_seq = 0
+    @damage_sent = 0
+    @damage_pending = []
     @msg = NXMsg.new
     @rx_count = 0
     @tx_count = 0
@@ -812,6 +815,27 @@ class NXDesktop
     @protocol_errors
   end
 
+  def damage_subscriber_count
+    n = 0
+    i = 0
+    while i < @clients.length
+      entry = @clients[i]
+      if entry.length >= 3 && entry[2] == 1
+        n += 1
+      end
+      i += 1
+    end
+    n
+  end
+
+  def damage_sent_count
+    @damage_sent
+  end
+
+  def pending_damage_count
+    @damage_pending.length
+  end
+
   def send_to_port(port, writer)
     if port < 0
       return false
@@ -871,12 +895,12 @@ class NXDesktop
     i = 0
     while i < @clients.length
       if @clients[i][0] == port
-        @clients[i] = [port, name]
+        @clients[i] = [port, name, 0]
         return true
       end
       i += 1
     end
-    @clients.push([port, name])
+    @clients.push([port, name, 0])
     true
   end
 
@@ -926,6 +950,15 @@ class NXDesktop
       @client_port = -1
       @client_name = ""
     end
+    kept_damage = []
+    i = 0
+    while i < @damage_pending.length
+      if @damage_pending[i][0] != port
+        kept_damage.push(@damage_pending[i])
+      end
+      i += 1
+    end
+    @damage_pending = kept_damage
     true
   end
 
@@ -982,6 +1015,10 @@ class NXDesktop
       return handle_resize_window(r, seq)
     elsif id == @msg.scroll_window
       return handle_scroll_window(r, seq)
+    elsif id == @msg.subscribe_damage
+      return handle_subscribe_damage(r, seq)
+    elsif id == @msg.damage_ack
+      return handle_damage_ack(r, seq)
     elsif id == @msg.pointer
       return handle_pointer_message(r)
     elsif id == @msg.key
@@ -1225,6 +1262,38 @@ class NXDesktop
     end
     mark_window_dirty(win)
     send_ack_to(sender, seq, id, 1)
+    true
+  end
+
+  def handle_subscribe_damage(r, seq)
+    sender = sender_port(r)
+    i = 0
+    while i < @clients.length
+      if @clients[i][0] == sender
+        @clients[i] = [@clients[i][0], @clients[i][1], 1]
+        return true
+      end
+      i += 1
+    end
+    true
+  end
+
+  def handle_damage_ack(r, seq)
+    damage_id = r.read_int()
+    if !check_reader(r, seq)
+      return false
+    end
+    sender = sender_port(r)
+    kept = []
+    i = 0
+    while i < @damage_pending.length
+      entry = @damage_pending[i]
+      if entry[0] != sender || entry[1] != damage_id
+        kept.push(entry)
+      end
+      i += 1
+    end
+    @damage_pending = kept
     true
   end
 
@@ -1581,6 +1650,41 @@ class NXDesktop
     c.fill(0, @height - 14, @width, 14, 18, 18, 22, 255)
     c.fill(0, @height - 14, @width, 1, 90, 104, 116, 255)
     c.text(6, @height - 11, "NeXS31 - drag titlebar, click icon, q quits", 1, 200, 210, 218, 255)
+    dx = 0
+    dy = 0
+    dw = 0
+    dh = 0
+    if @dirty_full
+      dx = 0
+      dy = 0
+      dw = @width
+      dh = @height
+    elsif @dirty_w > 0 && @dirty_h > 0
+      dx = @dirty_x
+      dy = @dirty_y
+      dw = @dirty_w
+      dh = @dirty_h
+    end
+    if dw > 0 && dh > 0
+      i = 0
+      while i < @clients.length
+        entry = @clients[i]
+        if entry.length >= 3 && entry[2] == 1
+          @damage_seq += 1
+          w = NXWireWriter.new
+          w.begin_message(@msg.event_damage, @damage_seq)
+          w.put_int(dx)
+          w.put_int(dy)
+          w.put_int(dw)
+          w.put_int(dh)
+          if send_to_port(entry[0], w)
+            @damage_sent += 1
+            @damage_pending.push([entry[0], @damage_seq])
+          end
+        end
+        i += 1
+      end
+    end
     @dirty_full = false
     @dirty_w = 0
     @dirty_h = 0

@@ -26,6 +26,7 @@ class NXClient
     @server_width = 0
     @server_height = 0
     @events = []
+    @damages = []
     @created = []
     @acks = []
     @errors = []
@@ -112,6 +113,14 @@ class NXClient
 
   def events
     @events
+  end
+
+  def damages
+    @damages
+  end
+
+  def damage_count
+    @damages.length
   end
 
   def created
@@ -311,6 +320,21 @@ class NXClient
     send_writer(wr, seq)
   end
 
+  def subscribe_damage
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.subscribe_damage, seq)
+    send_writer(wr, seq)
+  end
+
+  def ack_damage(damage_id)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.damage_ack, seq)
+    wr.put_int(damage_id)
+    send_writer(wr, seq)
+  end
+
   def drain_replies
     if @reply_port < 0
       return false
@@ -359,6 +383,17 @@ class NXClient
       if r.ok
         @acks.push([seq, wid, status])
         @events.push([@msg.ack, seq, wid, status])
+      else
+        @errors.push([seq, 400])
+      end
+    elsif id == @msg.event_damage
+      dx = r.read_int()
+      dy = r.read_int()
+      dw = r.read_int()
+      dh = r.read_int()
+      if r.ok
+        @damages.push([seq, dx, dy, dw, dh])
+        @events.push([@msg.event_damage, seq, dx, dy, dw, dh])
       else
         @errors.push([seq, 400])
       end

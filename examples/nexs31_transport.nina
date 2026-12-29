@@ -216,12 +216,51 @@ puts(client2.error_count)
 puts(client2.errors[0][1])
 puts(desktop.protocol_errors)
 
+# --- Damage subscription and acknowledgement (v0.16) --------------------
+# A subscribed client receives one event_damage per paint with the painted
+# dirty rect and a server damage id (header seq); damage_ack clears the
+# pending entry. Unsubscribed clients get nothing.
+surface = GFXSurface.new(320, 240, 1280, 4, 307200)
+client2.subscribe_damage()
+desktop.drain_messages()
+puts(desktop.damage_subscriber_count())
+puts(desktop.paint(surface))
+client2.drain_replies()
+client.drain_replies()
+puts(client2.damage_count)
+puts(client.damage_count)
+puts(desktop.damage_sent_count)
+puts(desktop.pending_damage_count)
+d = client2.damages[0]
+puts(d[0])
+puts(d[1])
+puts(d[2])
+puts(d[3])
+puts(d[4])
+client2.ack_damage(d[0])
+desktop.drain_messages()
+puts(desktop.pending_damage_count)
+client2.scroll_window(21, 4)
+desktop.drain_messages()
+client2.drain_replies()
+puts(desktop.paint(surface))
+client2.drain_replies()
+d2 = client2.damages[1]
+puts(client2.damage_count)
+puts(d2[0])
+puts(d2[1])
+puts(d2[2])
+puts(d2[3])
+puts(d2[4])
+puts(desktop.pending_damage_count)
+
 puts(client2.disconnect())
 desktop.drain_messages()
 puts(desktop.client_count)
 puts(desktop.client_port_at(0) == client.reply_port)
 puts(desktop.window_visible(21))
 puts(desktop.window_owner(21))
+puts(desktop.pending_damage_count())
 puts(client2.connected)
 
 # Teardown: a receive right with outstanding send rights cannot be

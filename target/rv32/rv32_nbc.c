@@ -111,7 +111,7 @@ enum {
 #define NBC_LOCALS_MAX 40u
 #define NBC_CALL_DEPTH 32u
 #define NBC_OBJ_MAX 256u
-#define NBC_IVAR_MAX 32u
+#define NBC_IVAR_MAX 40u
 #define NBC_ARG_MAX 18u
 #define NBC_ARRAY_MAX 2048u
 #define NBC_SURFACE_POLY_MAX 64u
