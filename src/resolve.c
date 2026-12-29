@@ -791,6 +791,7 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "surface_fill_rgba",
                                                "surface_fill_rgb565",
                                                "surface_text_rgba",
+                                               "surface_text_rgb565",
                                                "surface_blit_rgba",
                                                "surface_blit_rgb565",
                                                "surface_raster_poly",

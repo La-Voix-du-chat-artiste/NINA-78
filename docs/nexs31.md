@@ -1,20 +1,20 @@
 # NeXS31 v0 — typed display lists + window server + Mach transport in NINA-78
 
-Status: v0.11 — host gates pass on the macOS host (SDL3 backend, dummy and
+Status: v0.12 — host gates pass on the macOS host (SDL3 backend, dummy and
 cocoa drivers; headless transport probe) and an RV32 bare-metal target profile
 passes under QEMU `riscv32` (see `docs/rv32_target.md`), including the
 transport probe, the bounded desktop render with host-identical frame hashes,
 RGBA8888 and RGB565 present paths routed through the assembly fill/blit/copy
-kernels and native NINA-visible surface operations (fill/blit/polygon for both
-pixel formats, plus RGBA8888 text glyphs) backed by the assembly kernels on
-target and by `src/surface.c` on host.
+kernels and native NINA-visible surface operations (fill/blit/polygon/text for
+both RGBA8888 and RGB565, plus opaque asset rectangles) backed by the assembly
+kernels on target and by `src/surface.c` on host.
 This is the NeXS31 increment inside NINA-78: the DPS replacement from
 `../discovery.md` §11 and `../coding_plan.md` (M2/M3) in the language itself.
 Desktop icons and the About logo come from **SVG → .nxv → rasterised picture
 cache** assets (v0.2), the window server is driven by a **libdraw-style
 client over a Mach-shaped port/message adapter** (v0.3, see "Transport
 split" below), and the hot display paths, Mach adapter and a NINA bytecode
-subset now run on RV32 (v0.4–v0.11). Handoff notes for future agents are in
+subset now run on RV32 (v0.4–v0.12). Handoff notes for future agents are in
 `docs/nexs31_agent_notes.md`; the combined discovery + coding-plan archive
 is `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md`.
 
@@ -221,7 +221,7 @@ true      screen.close
 - **Host test aid.** `NINA_SDL_DUMP_PREFIX=tmp/frame` makes the SDL presenter
   write each presented logical frame as `frame-NNNN.ppm` (see sdl_contracts.md).
 
-## RV32 target profile (v0.11)
+## RV32 target profile (v0.12)
 
 `target/rv32/` holds the RV32/S31 target profile, verified bare-metal under
 QEMU `riscv32` (`virt`) with `zig cc` on both `rv32ima`/`ilp32` and
@@ -237,15 +237,16 @@ headless GFX builtins (`gfx_open/present/poll/now_ns/sleep_ns/close/error`,
 `examples/rv32_objects.nina` (213 steps, 12 lines), the **full NeXS31
 transport probe** `examples/nexs31_transport.nina` compiled to 210 KB of
 bytecode with all `lib/nexs31*.nina`/`lib/gfx.nina` classes and embedded
-`.nxv` icons — 53773 VM steps, 43-line output identical to host
+`.nxv` icons — 53774 VM steps, 43-line output identical to host
 `NINA-78 run` — `examples/rv32_gfx.nina` (4x4 RGBA8888 compositing present
 over a translucent background: 1213 steps, frame hash `22c8a912`, identical
 to an independent Python composite and host `NINA-78 run`),
 `examples/rv32_gfx565.nina` (2x2 RGB565 present: 121 steps, hash `1ef86d63`)
-and `examples/rv32_surface565.nina` (RGB565 `GFXSurface#fill_rect`, 434
-steps) and the **bounded desktop render** (`examples/nexs31_desktop.nina
---bounded 14`, **624,987 VM steps**, down from 6.27M in v0.9/v0.10 and 56.2M
-before v0.9): same 11-line summary as the host and 8
+and `examples/rv32_surface565.nina` (RGB565 `GFXSurface#fill_rect` plus
+`NXCanvas#text` -> `surface_text_rgb565`, 19 lines, 860 steps) and the
+**bounded desktop render** (`examples/nexs31_desktop.nina --bounded 14`,
+**335,760 VM steps**, down from 624,987 in v0.11, 6.27M in v0.9/v0.10 and
+56.2M before v0.9): same 11-line summary as the host and 8
 presented frames whose FNV-1a hashes equal the host SDL golden frames
 (`f34ac82c 07530713 51226575 a243b7bb 727ffcb4 e17e2d2c b2f548be 2352895c`).
 Both pixel formats present through an `Rv32Surface` over a static output
@@ -255,20 +256,22 @@ buffer: RGBA8888 clears with `rv32_fill_rect` and uploads with
 host↔target transcript parity proves the assembly present path matches the C
 reference). New NINA-level builtins `surface_fill_rgba`,
 `surface_fill_rgb565`, `surface_blit_rgba`, `surface_blit_rgb565`,
-`surface_raster_poly` and `surface_text_rgba` (`src/surface.c` bit-exact host
-fallback, RV32 assembly kernels on target) back `GFXSurface#fill_rect` (both
-formats), `NXCanvas#draw_bitmap`, `NXAsset#raster_poly` and RGBA8888
-`NXCanvas#text`, so those per-pixel NINA loops left the VM; the seven
-`NINA_GFX_*` operations are unchanged. The target GFX path stays headless: no
-native input (the virtual clock advances by sleeps), full-frame presents
-only, RGB565 text and `NXAsset#raster_rect` still run in NINA, and the
-polygon kernel has the documented `|coords| ≤ 256` assumption. Full details, ABI, subset, transcript
-and non-claims are in `docs/rv32_target.md`. `tests/run_rv32.sh` /
-`make test-rv32` gates host↔RV32 transcript parity (146 lines).
+`surface_raster_poly`, `surface_text_rgba` and `surface_text_rgb565`
+(`src/surface.c` bit-exact host fallback, RV32 assembly kernels on target)
+back `GFXSurface#fill_rect` (both formats), `NXCanvas#draw_bitmap`,
+`NXAsset#raster_poly`, both `NXCanvas#text` pixel formats and opaque
+`NXAsset#raster_rect` rectangles, so those per-pixel NINA loops left the VM;
+the seven `NINA_GFX_*` operations are unchanged. The target GFX path stays
+headless: no native input (the virtual clock advances by sleeps), full-frame
+presents only, partially transparent `NXAsset#raster_rect` and the text
+fallback still run in NINA, and the polygon kernel has the documented
+`|coords| ≤ 256` assumption. Full details, ABI, subset, transcript and
+non-claims are in `docs/rv32_target.md`. `tests/run_rv32.sh` /
+`make test-rv32` gates host↔RV32 transcript parity (155 lines).
 
 ## Non-claims and next steps
 
-v0.11 host + QEMU RV32 target profile. Not yet implemented: ThorVG or binary
+v0.12 host + QEMU RV32 target profile. Not yet implemented: ThorVG or binary
 HVIF icons (the `.nxv` pipeline is our own text vector format with host-side
 SVG compilation; strokes, gradients and runtime SVG parsing are out of
 scope), cross-process/out-of-process Mach transport (`src/mach.c` is an
@@ -282,9 +285,10 @@ hashes, floats/decimals and the rest of the builtins; native window/input
 paths of GFX are not implemented on target, `gfx_present` is full-frame only
 and routes RGBA8888 frames through `rv32_fill_rect` + `rv32_blit_rgba` and
 RGB565 frames through `rv32_fill_rgb565` + `rv32_copy_rgb565`, RGBA8888/RGB565
-fill, blit, polygon raster and RGBA8888 text use native surface builtins on
-both host and target while RGB565 text and `NXAsset#raster_rect` still run in
-NINA loops), any ESP32-S31 hardware/`esp-emu` image, LCD/PPA/2D-DMA HAL, or
+fill, blit, polygon raster and text plus opaque `NXAsset#raster_rect` use
+native surface builtins on both host and target while partially transparent
+`NXAsset#raster_rect` and the text fallback still run in NINA loops), any
+ESP32-S31 hardware/`esp-emu` image, LCD/PPA/2D-DMA HAL, or
 floating-point kernels (the `rv32imafc`/`ilp32f` build is validated for ABI
 and transcript parity but uses no FP instructions).
 
@@ -297,14 +301,14 @@ Planned continuation, in order:
    (v0.3, above); remaining: cross-process transport (e.g. AF_UNIX
    SOCK_SEQPACKET + SCM_RIGHTS or the ESP32-S31 Linux `libmach`) behind the
    same 8 builtins, multiple clients, damage ack.
-3. **Target** — RV32 bare-metal profile done (v0.11: asm fill/blit/copy/pack/
+3. **Target** — RV32 bare-metal profile done (v0.12: asm fill/blit/copy/pack/
    polygon kernels, Mach adapter on RV32, `.nbc` VM with objects/arrays/
    strings/Bytes/embedded assets/Mach/headless GFX/native surface ops
    running the real NeXS31 transport probe, RGBA8888 and RGB565 present
-   samples and the bounded desktop render in 624,987 VM steps with
+   samples and the bounded desktop render in 335,760 VM steps with
    host-identical frame hashes under QEMU virt, soft- and hard-float ABIs;
    both present paths go through `Rv32Surface` and assembly kernels, and
-   fill/blit/polygon/RGBA8888 text go through the `surface_*` builtins on
+   fill/blit/polygon/text/opaque-rect go through the `surface_*` builtins on
    host and target); remaining: ESP32-S31 HAL (fbdev / PPA / 2D-DMA / LCD
    panel) and `esp-emu` CI, full runtime contracts/blocks, reusable heap/GC,
    on-hardware benchmarks, cross-process Mach transport keeping the wire

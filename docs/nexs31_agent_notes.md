@@ -1,16 +1,16 @@
-# NeXS31 — notes for future agents (v0.11 handoff)
+# NeXS31 — notes for future agents (v0.12 handoff)
 
 Status snapshot: `NeXS31` branch on top of NINA-78 master. Host implementation
 is complete through v0.3 (SDL3 window server + vector asset cache + Mach-shaped
 client/server transport); RV32 bare-metal target profile is complete through
-v0.11 (assembly kernels, Mach adapter, NINA `.nbc` VM running the real NeXS31
-transport probe and the bounded desktop render in 624,987 VM steps with
+v0.12 (assembly kernels, Mach adapter, NINA `.nbc` VM running the real NeXS31
+transport probe and the bounded desktop render in 335,760 VM steps with
 host-identical frame hashes under QEMU; both RGBA8888 and RGB565 present paths
 are routed through an `Rv32Surface` and the fill/blit/copy kernels; native
 NINA-visible surface builtins `surface_fill_rgba`/`surface_fill_rgb565`/
 `surface_blit_rgba`/`surface_blit_rgb565`/`surface_raster_poly`/
-`surface_text_rgba` are backed by the same kernels on target and by
-`src/surface.c` on host). Read `docs/nexs31.md` (host),
+`surface_text_rgba`/`surface_text_rgb565` are backed by the same kernels on
+target and by `src/surface.c` on host). Read `docs/nexs31.md` (host),
 `docs/rv32_target.md` (RV32) and
 `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md` (combined discovery + coding
 plan archive) for the *what/why*.
@@ -65,24 +65,25 @@ Expected highlights:
 - `run_nexs31_transport.sh`: 43 probe lines; server 15 rx / 13 tx, client
   13 tx / 13 rx; also runs `mach_test` when present.
 - `run_rv32.sh`: `RV32 target checks: OK (rv32ima/ilp32 + rv32imafc/ilp32f
-  ELFs, 146 transcript lines, parity with host)`; builds and runs both ABIs
+  ELFs, 155 transcript lines, parity with host)`; builds and runs both ABIs
   under QEMU `virt`; compares target transcript bit-for-bit with host
   reference build (so the asm present/surface kernels are diffed against
   `rv32_ref_*`, including the 23 kernel parity cases: `fill.*`, `fill565.*`,
   `copy565.*`, `blit_rgba.*`, `blit_565.*`, `pack`, `poly.*`); checks `.nbc`
   outputs against host `NINA-78 run` for `rv32_sum` (`63`, 276 steps),
-  `rv32_objects` (12 lines, 213 steps), `nexs31_transport` (43 lines, 53773
+  `rv32_objects` (12 lines, 213 steps), `nexs31_transport` (43 lines, 53774
   steps), `rv32_gfx` (7 lines, 1213 steps), `rv32_gfx565` (7 lines, 121
-  steps) and `rv32_surface565` (10 lines, 434 steps); prints `gfx frames=1` /
+  steps) and `rv32_surface565` (19 lines, 860 steps); prints `gfx frames=1` /
   `gfx frame=0 hash=22c8a912` and `gfx565 frames=1` / `gfx565 frame=0
   hash=1ef86d63`; runs the embedded `nexs31_desktop.nbc` with
   `args()` = `["--bounded", "14"]` and requires the 11-line host summary
-  (`13, 8, false, 0, 1, 140, 88, false, ok, true, true`, 624,987 steps)
+  (`13, 8, false, 0, 1, 140, 88, false, ok, true, true`, 335,760 steps)
   plus the 8 frame hashes `f34ac82c 07530713 51226575 a243b7bb 727ffcb4
   e17e2d2c b2f548be 2352895c`; when the SDL build is present, dumps the host
   logical frames with `SDL_VIDEODRIVER=dummy` and re-hashes the PPM bytes
   live. The desktop render dropped from 56,165,638 (v0.8) to 6,271,869
-  (v0.9/v0.10) to 624,987 (v0.11, native text).
+  (v0.9/v0.10) to 624,987 (v0.11, native text) to 335,760 (v0.12, native
+  opaque `NXAsset#raster_rect`).
 
 ## Non-obvious constraints and pitfalls
 
@@ -142,9 +143,10 @@ Expected highlights:
   `Rv32Bitmap`), RGB565 accepts any `pitch >= width*2`. `nbc_heap` and
   `nbc_gfx_out` are 4-byte aligned because the assembly blit uses word
   loads/stores on opaque RGBA pixels. BSS is ~2.67 MiB (1 MiB VM heap +
-  1.17 MiB GFX output buffer + stack/buffers), text ~521 KiB. Add embedded
-  files in `tests/run_rv32.sh` if the VM needs more.
-- **Native surface builtins (v0.9/v0.10/v0.11)**: `surface_fill_rgba` and
+  1.17 MiB GFX output buffer + stack/buffers), text ~648 KiB (the
+  `rv32_surface565` blob now embeds the `nexs31` classes for `NXCanvas#text`).
+  Add embedded files in `tests/run_rv32.sh` if the VM needs more.
+- **Native surface builtins (v0.9–v0.12)**: `surface_fill_rgba` and
   `surface_fill_rgb565` (12 args: bytes, stride, w, h, x, y, w, h, r, g, b,
   a; RGB565 ignores a and packs r5/g6/b5 little-endian), `surface_blit_rgba`/
   `surface_blit_rgb565` (14 args: dst bytes, stride, w, h, clip_x, clip_y,
@@ -169,9 +171,13 @@ Expected highlights:
   `sp_surface_text_rgba` writes bytes directly, target VM calls
   `rv32_fill_rect` per clipped scaled glyph block (host reference aliases to
   `rv32_ref_fill_rect`). `NXCanvas#text` uses it only for RGBA8888 surfaces
-  with `@font.data.length == 665`; RGB565 text keeps the NINA loop. All
-  builtins must be listed in `src/resolve.c` `is_builtin_name` and the table
-  in `src/builtins.c`; they are NINA-level builtins and do **not** change the
+  with `@font.data.length == 665`; since v0.12 RGB565 surfaces call
+  `surface_text_rgb565` (same 17 args, alpha ignored, `rv32_fill_rgb565` per
+  scaled glyph block on target; host `sp_surface_text_rgb565`), and opaque
+  `NXAsset#raster_rect` (`a >= 255`) calls `surface_fill_rgba` after clipping
+  (partially transparent rects keep the source-over NINA loop). All builtins
+  must be listed in `src/resolve.c` `is_builtin_name` and the table in
+  `src/builtins.c`; they are NINA-level builtins and do **not** change the
   seven `NINA_GFX_*` host backend calls. The polygon kernel assumes
   |coords| ≤ 256; host `surface.c` uses int64 intermediates (parity holds
   for the documented target range).
@@ -211,9 +217,10 @@ Expected highlights:
 
 ## Next steps (roadmap)
 
-1. **Remaining NINA pixel path**: RGB565 `NXCanvas#text` and
-   `NXAsset#raster_rect` still run as NINA loops (desktop is now 624,987 VM
-   steps; RGBA8888 text is native since v0.11).
+1. **Remaining NINA pixel path**: partially transparent `NXAsset#raster_rect`
+   (`0 < a < 255`) and the text fallback still run as NINA loops (desktop is
+   now 335,760 VM steps; RGBA8888/RGB565 text and opaque rects are native
+   since v0.11/v0.12).
 2. **ESP32-S31 HAL backend** behind `Rv32Surface`/kernel ABI (fbdev, PPA,
    2D-DMA, LCD panel) when a Linux image or `esp-emu` is available; add
    `esp-emu` scripted CI.

@@ -109,6 +109,54 @@ static void test_text_rgba(void)
                                       6));
 }
 
+static void test_text_rgb565(void)
+{
+    uint8_t font[665];
+    uint8_t buf[6 * 3 * 2];
+    uint8_t big[12 * 6 * 2];
+    uint32_t i;
+    const uint8_t *text = (const uint8_t *)"A";
+    /* 255,128,64 -> r5 31 (0xF800), g6 32 (0x0400), b5 8 -> 0xFC08. */
+    const uint8_t lo = 0x08;
+    const uint8_t hi = 0xFC;
+
+    for (i = 0; i < sizeof(font); i++) {
+        font[i] = (uint8_t)'0';
+    }
+    font[231] = (uint8_t)'@';
+    font[232] = (uint8_t)'1';
+    for (i = 0; i < sizeof(buf); i++) {
+        buf[i] = 0x55;
+    }
+    ASSERT_TRUE(sp_surface_text_rgb565(buf, sizeof(buf), 12, 6, 3, 0, 0, 6, 3,
+                                       0, 0, text, 1, font, sizeof(font), 1,
+                                       255, 128, 64, 255));
+    ASSERT_EQ(buf[(0 * 6 + 0) * 2 + 0], lo);
+    ASSERT_EQ(buf[(0 * 6 + 0) * 2 + 1], hi);
+    ASSERT_EQ(buf[(1 * 6 + 4) * 2 + 0], lo);
+    ASSERT_EQ(buf[(1 * 6 + 4) * 2 + 1], hi);
+    ASSERT_EQ(buf[(0 * 6 + 1) * 2 + 0], 0x55);
+    ASSERT_EQ(buf[(1 * 6 + 0) * 2 + 0], 0x55);
+    /* scale 2 at (1,1): block (1..2,1..2) and block (9..10,3..4). */
+    for (i = 0; i < sizeof(big); i++) {
+        big[i] = 0;
+    }
+    ASSERT_TRUE(sp_surface_text_rgb565(big, sizeof(big), 24, 12, 6, 0, 0, 12,
+                                       6, 1, 1, text, 1, font, sizeof(font), 2,
+                                       255, 128, 64, 255));
+    ASSERT_EQ(big[(1 * 12 + 1) * 2 + 0], lo);
+    ASSERT_EQ(big[(2 * 12 + 2) * 2 + 1], hi);
+    ASSERT_EQ(big[(3 * 12 + 9) * 2 + 0], lo);
+    ASSERT_EQ(big[(4 * 12 + 10) * 2 + 1], hi);
+    ASSERT_EQ(big[(0 * 12 + 0) * 2 + 0], 0);
+    ASSERT_FALSE(sp_surface_text_rgb565(buf, sizeof(buf), 8, 6, 3, 0, 0, 6, 3,
+                                        0, 0, text, 1, font, sizeof(font), 1,
+                                        255, 128, 64, 255));
+    ASSERT_FALSE(sp_surface_text_rgb565(buf, sizeof(buf), 12, 6, 3, 0, 0, 6, 3,
+                                        0, 0, text, 1, font, 664, 1,
+                                        255, 128, 64, 255));
+}
+
 static void test_blit_rgba(void)
 {
     uint8_t dst[3 * 3 * 4];
@@ -218,6 +266,7 @@ int main(void)
     test_fill();
     test_fill_rgb565();
     test_text_rgba();
+    test_text_rgb565();
     test_blit_rgba();
     test_blit_rgb565();
     test_raster_poly();

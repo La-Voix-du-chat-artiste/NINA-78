@@ -172,11 +172,16 @@ class NXCanvas
     if s == nil || scale <= 0
       return false
     end
-    # RGBA8888 surfaces use the native surface_text_rgba operation (5x7 glyph
-    # bitmaps from the font data string, raw colour bytes, clipped). RGB565
-    # keeps the portable loop below.
-    if @surface.bytes_per_pixel == 4 && @font.data != nil && @font.data.length == 665
-      return surface_text_rgba(@surface.bytes, @surface.stride, @surface.width, @surface.height, @clip_x, @clip_y, @clip_w, @clip_h, x, y, s, @font.data, scale, r, g, b, a)
+    # RGBA8888 and RGB565 surfaces use the native surface_text_rgba /
+    # surface_text_rgb565 operations (5x7 glyph bitmaps from the font data
+    # string, raw colour bytes, clipped). The loop below remains the fallback.
+    if @font.data != nil && @font.data.length == 665
+      if @surface.bytes_per_pixel == 4
+        return surface_text_rgba(@surface.bytes, @surface.stride, @surface.width, @surface.height, @clip_x, @clip_y, @clip_w, @clip_h, x, y, s, @font.data, scale, r, g, b, a)
+      end
+      if @surface.bytes_per_pixel == 2
+        return surface_text_rgb565(@surface.bytes, @surface.stride, @surface.width, @surface.height, @clip_x, @clip_y, @clip_w, @clip_h, x, y, s, @font.data, scale, r, g, b, a)
+      end
     end
     bytes = @surface.bytes
     stride = @surface.stride

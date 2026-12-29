@@ -1708,3 +1708,43 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `docs/rv32_target.md`, `docs/nexs31_agent_notes.md`, `README.md` en v0.11.
   Non-claims : texte RGB565 et `NXAsset#raster_rect` encore en NINA, pas de
   HAL S31/`esp-emu`, QEMU `virt` seulement.
+
+## NeXS31 — texte RGB565 natif et rectangles opaques natifs (v0.12, 2026-12-29)
+
+- Nouveau builtin NINA `surface_text_rgb565(bytes, stride, width, height,
+  clip_x, clip_y, clip_w, clip_h, x, y, text, font_data, scale, r, g, b, a)`
+  (17 arguments, `a` ignoré) : même rendu de glyphes 5×7 que
+  `surface_text_rgba` dans une surface RGB565 little-endian (pixel
+  `(r>>3)<<11 | (g>>2)<<5 | (b>>3)`). Hôte : `sp_surface_text_rgb565` dans
+  `src/surface.c` (boucle directe, aucune allocation) ; VM cible :
+  `surface_text_builtin` paramétré `rgb565` appelle `rv32_fill_rgb565` par
+  bloc de pixel de glyphe clippé (`rv32_ref_fill_rgb565` sur le build hôte de
+  référence). Ajouté à la table `src/builtins.c` et à la whitelist
+  `src/resolve.c` ; `fn_surface_text_rgba`/`fn_surface_text_rgb565` partagent
+  un helper C unique. `NXCanvas#text` utilise le builtin sur les surfaces bpp
+  2 (`@font.data.length == 665`), la boucle NINA reste en repli.
+- `NXAsset#raster_rect` : les rectangles opaques (`a >= 255`, cas de tous les
+  `.nxv` livrés) sont clippés aux bornes du bitmap puis écrits par
+  `surface_fill_rgba` (stride serré `@width * 4`) ; les rectangles
+  semi-transparents (`0 < a < 255`) gardent la boucle source-over NINA
+  (`bitmap.put`), donc pas de changement de sémantique.
+- Effet mesuré : rendu desktop borné (`--bounded 14`) 624 987 → **335 760 pas
+  VM** (6 271 869 en v0.9/v0.10, 56 165 638 en v0.7/v0.8), résumé 11 lignes
+  et 8 hachages inchangés (`f34ac82c … 2352895c`) ; CRCs golden hôte
+  inchangés (dummy + cocoa) ; `rv32_gfx` 1213 pas/`22c8a912`, `gfx565` 121
+  pas/`1ef86d63` inchangés ; transport 53 774 pas (+1 depuis v0.11) ; gate
+  `run_rv32.sh` ~4 s.
+- Exemple/transcript : `examples/rv32_surface565.nina` étendu avec un
+  `NXCanvas#text(0, 0, "A", 1, 255, 0, 0, 255)` sur sa surface 4×4 bpp 2
+  (19 lignes, **860 pas VM**) ; le gate `run_rv32.sh` passe à **155 lignes**
+  de transcript identiques hôte/cible sur `rv32ima/ilp32` et
+  `rv32imafc/ilp32f`. Le blob `rv32_surface565.nbc` embarque désormais les
+  classes `nexs31` pour tester la vraie voie bibliothèque, d'où un ELF test
+  ≈ 648 Kio texte / ≈ 2.67 Mio BSS.
+- Tests : `tests/unit/surface_test.c` couvre `sp_surface_text_rgb565`
+  (glyphe 'A' rows 0/1, échelle 1 et 2, octets little-endian `0x08/0xFC`,
+  rejets stride et `font_data` trop court). Docs : `docs/grammar.md` (sept
+  builtins de surface), `docs/nexs31.md`, `docs/rv32_target.md`,
+  `docs/nexs31_agent_notes.md`, `README.md` en v0.12. Non-claims :
+  `NXAsset#raster_rect` semi-transparent et repli texte toujours en NINA,
+  pas de HAL S31/`esp-emu`, QEMU `virt` seulement.

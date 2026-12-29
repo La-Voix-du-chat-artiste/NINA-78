@@ -1,7 +1,11 @@
-# RV32 target-profile surface_fill_rgb565 sample (v0.10): GFXSurface with
-# bytes_per_pixel = 2 (RGB565, stride 8, capacity 32), fill a 2x2 rectangle
-# and print the packed little-endian bytes plus the unpacked pixel.
+# RV32 target-profile RGB565 surface sample (v0.10, extended v0.12):
+# GFXSurface with bytes_per_pixel = 2 (RGB565, stride 8, capacity 32), fill a
+# 2x2 rectangle and print the packed little-endian bytes plus the unpacked
+# pixel, then draw a glyph through NXCanvas#text (surface_text_rgb565).
 require "lib/gfx.nina"
+require "lib/nexs31_assets.nina"
+require "lib/nexs31_wire.nina"
+require "lib/nexs31.nina"
 surface = GFXSurface.new(4, 4, 8, 2, 32)
 puts(surface.fill_rect(1, 1, 2, 2, 255, 128, 64, 255))
 puts(surface.bytes[0])
@@ -14,3 +18,15 @@ pixel = surface.get_pixel(1, 1)
 puts(pixel[0])
 puts(pixel[1])
 puts(pixel[2])
+# v0.12: NXCanvas#text uses surface_text_rgb565 on RGB565 surfaces (glyph 'A',
+# red 255,0,0 -> 0xF800, little-endian bytes 0 and 248).
+canvas = NXCanvas.new(surface)
+puts(canvas.text(0, 0, "A", 1, 255, 0, 0, 255))
+puts(surface.bytes[0])
+puts(surface.bytes[1])
+puts(surface.bytes[2])
+puts(surface.bytes[3])
+puts(surface.bytes[4])
+puts(surface.bytes[5])
+puts(surface.bytes[6])
+puts(surface.bytes[7])
