@@ -1,6 +1,6 @@
 # NeXS31 v0 — typed display lists + window server + Mach transport in NINA-78
 
-Status: v0.19 — host gates pass on the macOS host (SDL3 backend, dummy and
+Status: v0.20 — host gates pass on the macOS host (SDL3 backend, dummy and
 cocoa drivers; headless transport probe) and an RV32 bare-metal target profile
 passes under QEMU `riscv32` (see `docs/rv32_target.md`), including the
 transport probe, the bounded desktop render with host-identical frame hashes,
@@ -10,7 +10,9 @@ both RGBA8888 and RGB565, plus opaque asset rectangles) backed by the assembly
 kernels on target and by `src/surface.c` on host (v0.18 adds
 `surface_rect_rgba` so all `NXAsset#raster_rect` rectangles are native; v0.19
 adds `surface_text_cells_rgba`/`surface_text_cells_rgb565` so `GFXFont#draw`
-uses a native cell renderer). The window server now tracks
+uses a native cell renderer; v0.20 adds per-window RGBA backing stores
+composited by blit and fixes inactive title-bar rendering). The window server
+now tracks
 multiple concurrent clients, routes each request reply/event to its sender,
 unregisters disconnected clients, supports window resize/scroll and sends
 opt-in damage notifications with acknowledgement (v0.13–v0.16); on POSIX
@@ -22,7 +24,7 @@ Desktop icons and the About logo come from **SVG → .nxv → rasterised picture
 cache** assets (v0.2), the window server is driven by a **libdraw-style
 client over a Mach-shaped port/message adapter** (v0.3, see "Transport
 split" below), and the hot display paths, Mach adapter and a NINA bytecode
-subset now run on RV32 (v0.4–v0.19). Handoff notes for future agents are in
+subset now run on RV32 (v0.4–v0.20). Handoff notes for future agents are in
 `docs/nexs31_agent_notes.md`; the combined discovery + coding-plan archive
 is `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md`.
 
@@ -179,15 +181,26 @@ when dirty and presents through `GFX#fit`/`present`.
   receive nothing. `damage_ack` removes the matching `[sender, damage_id]`
   pending entry (idempotent, no reply); `disconnect` drops all pending entries
   for that client. This is protocol-level acknowledgement: the server still
-  paints every frame itself and the client does not redraw, so there is no
-  per-window backing store or client-side damage loop yet; damage rects are
-  the existing single union bounding rectangle.
+  paints every frame itself and the client does not redraw; damage rects are
+  the existing single union bounding rectangle. Since v0.20 each visible
+  window owns an RGBA8888 `NXBitmap` backing store in local coordinates
+  (`NXWindow#backing`, `backing_dirty`, `backing_active`): `paint_window`
+  renders chrome + body into the backing only when missing/resized/scrolled
+  or when the active flag changes, then composites it with
+  `NXCanvas#draw_bitmap` at the window position clipped by the desktop dirty
+  rect. Moving a window or repainting the desktop reuses the cached backing;
+  `backing_build_count`/`backing_blit_count` expose the counters.
+  `examples/nexs31_backing.nina` (38-line host probe) checks build/blit
+  counts, move reuse, scroll/resize invalidation and active/inactive title
+  colours. v0.20 also fixes `if active` truthiness (in NINA `0` is truthy), so
+  inactive windows now actually render their grey 176 title bar and dark
+  text; this changed the golden frames/hashes (see below).
 - **Teardown:** `NXClient#close` deallocates the send right and destroys the
   reply port; `mach_port_destroy(server_port)` then succeeds. The desktop demo
-  prints the same 11 summary lines and produces the **same golden frames**
-  (`frame-0000.ppm` `3165068560`, `frame-0007.ppm` `27881232`) as v0.2:
-  moving window creation and input through the transport is byte-identical
-  on screen.
+  prints the same 11 summary lines. Golden frames (`frame-0000.ppm`
+  `437008832`, `frame-0007.ppm` `521754660` since v0.20, when inactive title
+  bars started using their intended inactive colours; v0.2–v0.19 were
+  `3165068560`/`27881232`) are checked by `tests/run_nexs31.sh`.
 - **Headless probe:** `examples/nexs31_transport.nina` (109 deterministic
   lines, checked by `tests/run_nexs31_transport.sh`) exercises bootstrap
   hello/ack, a 5-op display-list window, move/hide/show/focus/raise/close,
@@ -253,8 +266,10 @@ assets/svg/*.svg  ──(tools/svg2nxv.py, host Python 3)──►  assets/nxv/*
   adds about 0.1 s to the NINA AST interpreter run on the host; the per-frame
   cost is the same cached-bitmap blit.
 - **Golden frames:** `tests/run_nexs31.sh` checks the POSIX `cksum` of
-  `frame-0000.ppm` (`3165068560`) and `frame-0007.ppm` (`27881232`) in addition
+  `frame-0000.ppm` (`437008832`) and `frame-0007.ppm` (`521754660`) in addition
   to the 11 summary lines, so a rasteriser or asset regression fails the gate.
+  The v0.20 backing-store refactor keeps the pixels identical to a direct
+  paint; the checksum change from v0.19 is the inactive-title-bar fix.
 
 The scripted bounded scenario: select the Pong icon → activate it (window opens
 and gets focus) → drag its title bar from `(240,136)` to `(196,96)` (window lands
@@ -298,7 +313,7 @@ true      screen.close
 - **Host test aid.** `NINA_SDL_DUMP_PREFIX=tmp/frame` makes the SDL presenter
   write each presented logical frame as `frame-NNNN.ppm` (see sdl_contracts.md).
 
-## RV32 target profile (v0.19)
+## RV32 target profile (v0.20)
 
 `target/rv32/` holds the RV32/S31 target profile, verified bare-metal under
 QEMU `riscv32` (`virt`) with `zig cc` on both `rv32ima`/`ilp32` and
@@ -315,20 +330,21 @@ headless GFX builtins (`gfx_open/present/poll/now_ns/sleep_ns/close/error`,
 `examples/rv32_objects.nina` (213 steps, 12 lines), the **full NeXS31
 transport probe** `examples/nexs31_transport.nina` compiled to ~240 KB of
 bytecode with all `lib/nexs31*.nina`/`lib/gfx.nina` classes and embedded
-`.nxv` icons — 156223 VM steps, 109-line output identical to host
+`.nxv` icons — 155047 VM steps, 109-line output identical to host
 `NINA-78 run` — `examples/rv32_gfx.nina` (4x4 RGBA8888 compositing present
 over a translucent background: 1213 steps, frame hash `22c8a912`, identical
 to an independent Python composite and host `NINA-78 run`),
 `examples/rv32_gfx565.nina` (2x2 RGB565 present: 121 steps, hash `1ef86d63`)
 and `examples/rv32_surface565.nina` (RGB565 `GFXSurface#fill_rect` plus
 `NXCanvas#text` -> `surface_text_rgb565` and `GFXFont#draw` ->
-`surface_text_cells_rgb565`/`surface_text_cells_rgba`, 29 lines, 1987 steps)
+`surface_text_cells_rgb565`/`surface_text_cells_rgba`, 29 lines, 2000 steps)
 and the
 **bounded desktop render** (`examples/nexs31_desktop.nina --bounded 14`,
-**342,269 VM steps**, down from 624,987 in v0.11, 6.27M in v0.9/v0.10 and
-56.2M before v0.9): same 11-line summary as the host and 8
+**295,341 VM steps**, down from 342,269 in v0.18/v0.19, 624,987 in v0.11,
+6.27M in v0.9/v0.10 and 56.2M before v0.9): same 11-line summary as the host
+and 8
 presented frames whose FNV-1a hashes equal the host SDL golden frames
-(`f34ac82c 07530713 51226575 a243b7bb 727ffcb4 e17e2d2c b2f548be 2352895c`).
+(`88a53cec 6c10f253 c8621c49 96a78c13 70d2b22c 2f3c91ec 99070e42 6023f32a`).
 Both pixel formats present through an `Rv32Surface` over a static output
 buffer: RGBA8888 clears with `rv32_fill_rect` and uploads with
 `rv32_blit_rgba`; RGB565 clears with `rv32_fill_rgb565` and uploads with
@@ -364,7 +380,7 @@ subset, transcript and non-claims are in `docs/rv32_target.md`.
 
 ## Non-claims and next steps
 
-v0.19 host + QEMU RV32 target profile. Not yet implemented: ThorVG or binary
+v0.20 host + QEMU RV32 target profile. Not yet implemented: ThorVG or binary
 HVIF icons (the `.nxv` pipeline is our own text vector format with host-side
 SVG compilation; strokes, gradients and runtime SVG parsing are out of
 scope), socket/SCM_RIGHTS or kernel Mach transport and cross-process Mach on
@@ -373,10 +389,10 @@ while target/host-reference builds compile `src/mach.c` with
 `-DSP_MACH_FREESTANDING` and keep the static in-process table; no threads, one
 linear port-name space, payloads copied inside the shared/arena space), crash
 cleanup without a `disconnect` message (windows of a vanished client are only
-hidden when the server drains a disconnect), per-window backing store /
-client-side redraw
-(damage ack is protocol-level: the server still paints itself; the target VM
-object table now allows 40 ivars per object because NXDesktop uses 34),
+hidden when the server drains a disconnect), client-side redraw loop (damage
+ack is protocol-level and the server still paints itself; per-window backing
+stores exist server-side since v0.20 and the target VM object table allows 40
+ivars per object because NXDesktop uses 34),
 a full NINA runtime on RV32 (the target VM
 runs the class-based NeXS31 transport probe and bounded desktop render with
 Bytes/embedded assets/Mach, but still rejects contracts/blocks, actors,
@@ -406,12 +422,12 @@ Planned continuation, in order:
    host backend done (v0.17: `NINA78_MACH_SHM`, same 8 builtins, two-process
    NINA demo + `mach_ipc_test`); remaining: AF_UNIX SOCK_SEQPACKET +
    SCM_RIGHTS or the ESP32-S31 Linux `libmach` behind the same 8 builtins,
-   per-window backing store/client redraw.
-3. **Target** — RV32 bare-metal profile done (v0.19: asm fill/blit/copy/pack/
+   client-side redraw loop (server per-window backing stores done in v0.20).
+3. **Target** — RV32 bare-metal profile done (v0.20: asm fill/blit/copy/pack/
    polygon kernels, Mach adapter on RV32, `.nbc` VM with objects/arrays/
    strings/Bytes/embedded assets/Mach/headless GFX/native surface ops
    running the real NeXS31 transport probe, RGBA8888 and RGB565 present
-   samples and the bounded desktop render in 342,269 VM steps with
+   samples and the bounded desktop render in 295,341 VM steps with
    host-identical frame hashes under QEMU virt, soft- and hard-float ABIs;
    both present paths go through `Rv32Surface` and assembly kernels, and
    fill/blit/polygon/text/rects/GFXFont cells go through the `surface_*`

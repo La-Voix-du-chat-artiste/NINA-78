@@ -78,7 +78,7 @@ else
     fi
     # Golden frame CRCs (POSIX cksum): initial desktop and final Workspace-raised
     # frame with vector assets, dragged/closed Pong window and typed echo.
-    for pair in "0000:3165068560" "0007:27881232"; do
+    for pair in "0000:437008832" "0007:521754660"; do
         idx=${pair%%:*}
         want=${pair##*:}
         set -- $(cksum "$W/frame-$idx.ppm")

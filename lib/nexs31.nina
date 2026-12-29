@@ -391,6 +391,9 @@ class NXWindow
     @visible = visible
     @body = body
     @scroll_y = 0
+    @backing = nil
+    @backing_active = -1
+    @backing_dirty = true
   end
 
   def id
@@ -423,6 +426,35 @@ class NXWindow
 
   def body
     @body
+  end
+
+  # v0.20: per-window RGBA backing store (NXBitmap, local coordinates).
+  def backing
+    @backing
+  end
+
+  def backing_dirty
+    @backing_dirty
+  end
+
+  def backing_active
+    @backing_active
+  end
+
+  def set_backing(bitmap)
+    @backing = bitmap
+    true
+  end
+
+  def mark_backing_clean(active)
+    @backing_active = active
+    @backing_dirty = false
+    true
+  end
+
+  def invalidate_backing
+    @backing_dirty = true
+    true
   end
 
   def set_position(nx, ny)
@@ -513,6 +545,8 @@ class NXDesktop
     @damage_seq = 0
     @damage_sent = 0
     @damage_pending = []
+    @backing_builds = 0
+    @backing_blits = 0
     @msg = NXMsg.new
     @rx_count = 0
     @tx_count = 0
@@ -834,6 +868,14 @@ class NXDesktop
 
   def pending_damage_count
     @damage_pending.length
+  end
+
+  def backing_build_count
+    @backing_builds
+  end
+
+  def backing_blit_count
+    @backing_blits
   end
 
   def send_to_port(port, writer)
@@ -1320,6 +1362,7 @@ class NXDesktop
     win = @windows[idx]
     mark_window_dirty(win)
     win.set_size(w, h)
+    win.invalidate_backing()
     mark_window_dirty(win)
     send_ack_to(sender, seq, id, 1)
     true
@@ -1340,6 +1383,7 @@ class NXDesktop
     win = @windows[idx]
     mark_window_dirty(win)
     win.scroll_by(dy)
+    win.invalidate_backing()
     mark_window_dirty(win)
     send_ack_to(sender, seq, id, 1)
     true
@@ -1548,37 +1592,61 @@ class NXDesktop
     true
   end
 
-  def paint_window(c, win, active)
-    x = win.x
-    y = win.y
+  # v0.20: render the window chrome + body into its local-coordinate backing
+  # store. Called only when the backing is missing, resized, scrolled or the
+  # active flag changed.
+  def render_window_backing(c, win, active)
     w = win.w
     h = win.h
-    c.push_clip(x, y, w, h)
-    c.bevel(x, y, w, h, 1)
-    if active
-      c.fill(x + 2, y + 2, w - 4, 14, 222, 222, 222, 255)
-      c.fill(x + w - 22, y + 4, 1, 10, 130, 130, 130, 255)
-      c.fill(x + w - 19, y + 4, 1, 10, 130, 130, 130, 255)
-      c.fill(x + w - 16, y + 4, 1, 10, 130, 130, 130, 255)
+    c.bevel(0, 0, w, h, 1)
+    if active == 1
+      c.fill(2, 2, w - 4, 14, 222, 222, 222, 255)
+      c.fill(w - 22, 4, 1, 10, 130, 130, 130, 255)
+      c.fill(w - 19, 4, 1, 10, 130, 130, 130, 255)
+      c.fill(w - 16, 4, 1, 10, 130, 130, 130, 255)
     else
-      c.fill(x + 2, y + 2, w - 4, 14, 176, 176, 176, 255)
+      c.fill(2, 2, w - 4, 14, 176, 176, 176, 255)
     end
-    c.bevel(x + 4, y + 4, 10, 10, 1)
-    c.fill(x + 7, y + 7, 4, 4, 40, 40, 40, 255)
+    c.bevel(4, 4, 10, 10, 1)
+    c.fill(7, 7, 4, 4, 40, 40, 40, 255)
     title_w = win.title.length * 6 - 1
-    tx = x + (w - title_w) / 2
-    if active
-      c.text(tx, y + 6, win.title, 1, 10, 10, 10, 255)
+    tx = (w - title_w) / 2
+    if active == 1
+      c.text(tx, 6, win.title, 1, 10, 10, 10, 255)
     else
-      c.text(tx, y + 6, win.title, 1, 70, 70, 70, 255)
+      c.text(tx, 6, win.title, 1, 70, 70, 70, 255)
     end
-    c.fill(x + 2, y + 16, w - 4, 1, 78, 78, 78, 255)
-    c.fill(x + 2, y + 17, w - 4, 1, 255, 255, 255, 255)
-    c.fill(x + 2, y + 18, w - 4, h - 20, 212, 212, 212, 255)
-    c.push_clip(x + 2, y + 18, w - 4, h - 20)
-    win.body.paint(c, @assets, x + 2, y + 18 - win.scroll_y)
+    c.fill(2, 16, w - 4, 1, 78, 78, 78, 255)
+    c.fill(2, 17, w - 4, 1, 255, 255, 255, 255)
+    c.fill(2, 18, w - 4, h - 20, 212, 212, 212, 255)
+    c.push_clip(2, 18, w - 4, h - 20)
+    win.body.paint(c, @assets, 2, 18 - win.scroll_y)
     c.pop_clip
-    c.pop_clip
+    true
+  end
+
+  def ensure_window_backing(win, active)
+    backing = win.backing
+    if backing == nil || backing.width != win.w || backing.height != win.h
+      backing = NXBitmap.new(win.w, win.h)
+      win.set_backing(backing)
+      win.invalidate_backing()
+    end
+    if win.backing_dirty || win.backing_active != active
+      bc = NXCanvas.new(backing)
+      render_window_backing(bc, win, active)
+      win.mark_backing_clean(active)
+      @backing_builds += 1
+    end
+    true
+  end
+
+  # Composite the cached backing store at the window position, clipped by the
+  # desktop canvas clip (the dirty rect). Position changes reuse the backing.
+  def paint_window(c, win, active)
+    ensure_window_backing(win, active)
+    c.draw_bitmap(win.backing, win.x, win.y, 1)
+    @backing_blits += 1
     true
   end
 

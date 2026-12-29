@@ -180,6 +180,56 @@ if [ "$status" -ne 0 ] || ! cmp -s "$W/window_ops.expected" "$W/window_ops.out";
     failures=$((failures + 1))
 fi
 
+cat >"$W/backing.expected" <<'EOF'
+true
+1
+1
+255
+0
+0
+true
+1
+2
+true
+1
+3
+255
+0
+0
+34
+54
+66
+true
+2
+4
+255
+true
+3
+5
+212
+212
+212
+true
+4
+7
+true
+6
+9
+176
+222
+true
+true
+EOF
+
+"$B" examples/nexs31_backing.nina >"$W/backing.out" 2>"$W/backing.err"
+status=$?
+if [ "$status" -ne 0 ] || ! cmp -s "$W/backing.expected" "$W/backing.out"; then
+    echo "FAIL: NeXS31 window backing probe (status $status)"
+    diff "$W/backing.expected" "$W/backing.out" | head -20
+    cat "$W/backing.err"
+    failures=$((failures + 1))
+fi
+
 # Cross-process Mach adapter: server and client are separate NINA-78
 # processes sharing the mapped table through NINA78_MACH_SHM.
 cat >"$W/mach_ipc_server.expected" <<'EOF'
@@ -245,5 +295,5 @@ if [ "$failures" -ne 0 ]; then
     echo "NeXS31 transport checks: $failures failure(s)"
     exit 1
 fi
-echo "NeXS31 transport checks: OK (109 probe lines, window ops, cross-process ipc, host Mach adapter)"
+echo "NeXS31 transport checks: OK (109 probe lines, window ops, backing store, cross-process ipc, host Mach adapter)"
 exit 0

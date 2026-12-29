@@ -2009,3 +2009,44 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `README.md`, `DEVLOG.md` en v0.19. Non-claims inchangés : pas de HAL
   ESP32-S31/`esp-emu`, QEMU `virt` seulement, pas de transport
   inter-processus RV32.
+
+## NeXS31 — backing store par fenêtre et titre inactif corrigé (v0.20, 2026-12-29)
+
+- **Backing store par fenêtre** : `NXWindow` possède désormais un `NXBitmap`
+  RGBA8888 en coordonnées locales (`@backing`, `@backing_active`,
+  `@backing_dirty` ; `backing`, `set_backing`, `mark_backing_clean`,
+  `invalidate_backing`). `NXBitmap` expose une vue compatible surface
+  (`stride`, `bytes_per_pixel`, `fill_rect` via `surface_fill_rgba`) pour que
+  `NXCanvas.new(backing)` fonctionne sans changement. `paint_window` rend le
+  chrome + le corps dans le backing uniquement s'il est absent, redimensionné,
+  scrollé ou si l'état actif change (`render_window_backing`), puis le
+  composite avec `NXCanvas#draw_bitmap` à la position de la fenêtre, clippé
+  par le rectangle sale du bureau. Déplacement, raise et repaint sale
+  réutilisent le backing ; `scroll_window` et `resize_window` l'invalident.
+  Nouveaux compteurs `backing_build_count` / `backing_blit_count` (NXDesktop
+  passe à 36 ivars, toujours ≤ 40 sur la VM RV32).
+- **Bug corrigé** : `if active` en NINA teste la véracité Ruby, où `0` est
+  vrai ; les fenêtres inactives étaient donc dessinées avec le titre actif
+  (222) depuis v0.3. v0.20 compare `active == 1` : titre inactif gris 176,
+  texte 70. Les 8 hachages de frames bureau et les deux `cksum` PPM hôte
+  changent en conséquence (nouveaux : `88a53cec 6c10f253 c8621c49 96a78c13
+  70d2b22c 2f3c91ec 99070e42 6023f32a` ; PPM `437008832` / `521754660`).
+- **Sonde hôte** : `examples/nexs31_backing.nina` (38 lignes) vérifie les
+  compteurs build/blit (1/1 initial, 1/2 repaint sale, 1/3 déplacement,
+  2/4 scroll, 3/5 resize, 4/7 seconde fenêtre, 6/9 changement de focus),
+  les pixels composites (rouge, fond bureau restauré, fond corps 212) et les
+  couleurs de titre actif/inactif (222/176). Ajoutée à
+  `tests/run_nexs31_transport.sh` (sortie `OK (109 probe lines, window ops,
+  backing store, cross-process ipc, host Mach adapter)`).
+- **Effet RV32** : transcript **235 lignes** inchangé sur `rv32ima/ilp32` et
+  `rv32imafc/ilp32f` ; transport 156 223 → **155 047 pas** ; desktop borné
+  342 269 → **295 341 pas** (-46 928) avec les 8 nouveaux hachages
+  identiques hôte/cible ; `surf565` 1987 → **2000 pas** ; `rv32_gfx`
+  1213/`22c8a912`, `gfx565` 121/`1ef86d63` inchangés ; golden CRCs hôte
+  (dummy + cocoa) mis à jour dans `tests/run_nexs31.sh` ; ELF test ≈ 751 Kio
+  texte / ≈ 2.75 Mio BSS.
+- Docs : `docs/nexs31.md`, `docs/rv32_target.md` (transcript régénéré,
+  nouveaux hachages/étapes), `docs/nexs31_agent_notes.md`, `README.md`,
+  `DEVLOG.md` en v0.20. Non-claims inchangés : pas de redraw côté client,
+  pas de transport inter-processus RV32, pas de HAL ESP32-S31/`esp-emu`,
+  QEMU `virt` seulement.

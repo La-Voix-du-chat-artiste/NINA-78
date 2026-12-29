@@ -28,6 +28,24 @@ class NXBitmap
     @bytes
   end
 
+  # Surface-compatible view (v0.20): a tight RGBA8888 NXBitmap can back an
+  # NXCanvas (window backing store). `fill_rect` mirrors GFXSurface#fill_rect
+  # for bpp 4 (raw bytes through surface_fill_rgba, clipped by NXCanvas).
+  def stride
+    @width * 4
+  end
+
+  def bytes_per_pixel
+    4
+  end
+
+  def fill_rect(x, y, w, h, r, g, b, a)
+    if x < 0 || y < 0 || w < 0 || h < 0 || r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255 || a < 0 || a > 255 || w > @width || h > @height || x > @width - w || y > @height - h
+      return false
+    end
+    return surface_fill_rgba(@bytes, @width * 4, @width, @height, x, y, w, h, r, g, b, a)
+  end
+
   # Source-over RGBA pixel write at byte offset `pos` (unchecked hot path;
   # callers validate coordinates). Alpha 255 overwrites; alpha 0 is a no-op.
   def put(pos, r, g, b, a)

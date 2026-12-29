@@ -231,14 +231,14 @@ if ! cmp -s "$W/desktop.summary" "$W/desktop.expected"; then
 fi
 cat >"$W/frames.expected" <<'EOF'
 desktop frames=8
-desktop frame=0 hash=f34ac82c
-desktop frame=1 hash=07530713
-desktop frame=2 hash=51226575
-desktop frame=3 hash=a243b7bb
-desktop frame=4 hash=727ffcb4
-desktop frame=5 hash=e17e2d2c
-desktop frame=6 hash=b2f548be
-desktop frame=7 hash=2352895c
+desktop frame=0 hash=88a53cec
+desktop frame=1 hash=6c10f253
+desktop frame=2 hash=c8621c49
+desktop frame=3 hash=96a78c13
+desktop frame=4 hash=70d2b22c
+desktop frame=5 hash=2f3c91ec
+desktop frame=6 hash=99070e42
+desktop frame=7 hash=6023f32a
 EOF
 grep -E '^desktop (frames=|frame=)' "$W/target.out" >"$W/frames.got"
 if ! cmp -s "$W/frames.expected" "$W/frames.got"; then

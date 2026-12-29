@@ -1,0 +1,108 @@
+# NeXS31 v0.20 per-window backing store probe (host, headless surface).
+#
+# Checks that a visible window's chrome + body are rendered once into its
+# local-coordinate NXBitmap backing and blitted on later paints (move and
+# dirty-rect repaint reuse it), while scroll, resize and focus/active changes
+# invalidate and rebuild it. Pixels confirm the composited result.
+require "lib/gfx.nina"
+require "lib/nexs31_assets.nina"
+require "lib/nexs31_wire.nina"
+require "lib/nexs31.nina"
+require "lib/nexs31_client.nina"
+
+surface = GFXSurface.new(120, 120, 480, 4, 57600)
+desktop = NXDesktop.new(120, 120)
+server_port = mach_port_allocate()
+desktop.attach_port(server_port)
+mach_port_bootstrap_register("nexs31.backing", server_port)
+client = NXClient.new("nexs31.backing")
+desktop.drain_messages()
+client.drain_replies()
+
+body = NXDList.new
+body.add_fill(0, 0, 20, 10, 255, 0, 0, 255)
+body.add_fill(0, 20, 20, 10, 0, 255, 0, 255)
+client.create_window(1, "Back", 10, 10, 70, 60, true, true, body)
+desktop.drain_messages()
+client.drain_replies()
+
+# Initial paint builds the backing once and blits once.
+puts(desktop.paint(surface))
+puts(desktop.backing_build_count())
+puts(desktop.backing_blit_count())
+p1 = surface.get_pixel(13, 29)
+puts(p1[0])
+puts(p1[1])
+puts(p1[2])
+
+# A full dirty repaint with no window change reuses the cached backing.
+desktop.mark_dirty_rect(0, 0, 120, 120)
+puts(desktop.paint(surface))
+puts(desktop.backing_build_count())
+puts(desktop.backing_blit_count())
+
+# Move reuses the backing and composites at the new position; the old area
+# returns to the desktop background.
+client.move_window(1, 20, 15)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.paint(surface))
+puts(desktop.backing_build_count())
+puts(desktop.backing_blit_count())
+p2 = surface.get_pixel(23, 34)
+puts(p2[0])
+puts(p2[1])
+puts(p2[2])
+p3 = surface.get_pixel(13, 29)
+puts(p3[0])
+puts(p3[1])
+puts(p3[2])
+
+# Scroll invalidates the backing and shifts the body inside the clip.
+client.scroll_window(1, 4)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.paint(surface))
+puts(desktop.backing_build_count())
+puts(desktop.backing_blit_count())
+p4 = surface.get_pixel(23, 34)
+puts(p4[0])
+
+# Resize allocates a new backing of the new size and grows the body clip.
+client.resize_window(1, 90, 70)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.paint(surface))
+puts(desktop.backing_build_count())
+puts(desktop.backing_blit_count())
+p5 = surface.get_pixel(23, 80)
+puts(p5[0])
+puts(p5[1])
+puts(p5[2])
+
+# A second visible window builds its own (inactive) backing on first paint.
+body2 = NXDList.new
+body2.add_fill(0, 0, 40, 20, 10, 20, 30, 255)
+client.create_window(2, "Top", 50, 60, 60, 56, true, false, body2)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.paint(surface))
+puts(desktop.backing_build_count())
+puts(desktop.backing_blit_count())
+
+# Focusing window 2 flips active state: both backings rebuild and their
+# title bars use the active (222) / inactive (176) colours.
+client.focus_window(2)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.paint(surface))
+puts(desktop.backing_build_count())
+puts(desktop.backing_blit_count())
+p6 = surface.get_pixel(102, 23)
+puts(p6[0])
+p7 = surface.get_pixel(102, 68)
+puts(p7[0])
+
+puts(client.close)
+desktop.drain_messages()
+puts(mach_port_destroy(server_port))

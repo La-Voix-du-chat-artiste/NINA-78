@@ -1,4 +1,4 @@
-# NeXS31 RV32 target profile — bare-metal bring-up (v0.19)
+# NeXS31 RV32 target profile — bare-metal bring-up (v0.20)
 
 Status: RV32IMA/ILP32 **and** RV32IMAFC/ILP32F target profiles implemented
 and verified under QEMU `virt` (`qemu-system-riscv32`) on the macOS host.
@@ -34,8 +34,9 @@ rectangles use the native `surface_fill_rgba` for opaque pixels (`a >= 255`)
 and `surface_rect_rgba` (NXBitmap#put source-over composite, backed by the
 new `rv32_fill_rect_blend` kernel) for `0 < a < 255`; alpha 0 is a no-op.
 The bounded desktop render dropped from 56.2M (v0.8) to 6.27M (v0.9),
-624,987 (v0.11) and now **342,269 VM steps** (v0.18, native blended rects;
-unchanged in v0.19) with identical frame hashes. ESP32-S31
+624,987 (v0.11) and now **295,341 VM steps** (v0.20, per-window backing
+store + inactive title-bar fix; 342,269 in v0.18/v0.19) with identical frame
+hashes. ESP32-S31
 hardware/`esp-emu` and the LCD/PPA/2D-DMA HAL are **not** part of this
 increment (see Non-claims).
 
@@ -163,7 +164,7 @@ Host integration:
   the call result `true` and the first 8 surface bytes). Since v0.19 it also
   calls `GFXFont#draw` on a 12x8 RGB565 surface and a 12x8 RGBA8888 surface
   (cell 5x7, glyph `A`), exercising `surface_text_cells_rgb565` and
-  `surface_text_cells_rgba`. 29 lines, 1987 VM steps, matched against host
+  `surface_text_cells_rgba`. 29 lines, 2000 VM steps, matched against host
   `NINA-78 run`.
 - `examples/nexs31_wire_fixture.nina` — uses `lib/nexs31_wire.nina`
   (`NXMsg`/`NXWireWriter`) to encode a real `create_window` message
@@ -233,7 +234,7 @@ wire op=1 fill=0,0,10,10,255,0,0,255
 This proves the host NINA client's wire bytes reach and parse unchanged on
 the RV32 target; no protocol change was needed.
 
-## NINA bytecode on RV32 (target-profile subset, v0.19)
+## NINA bytecode on RV32 (target-profile subset, v0.20)
 
 `target/rv32/rv32_nbc.c` loads the same `NBC1` container written by
 `src/bcfile.c` (validates magic/version and all tables against the blob
@@ -290,23 +291,26 @@ length) and executes an expanded subset of the host bytecode VM:
 - **limits**: 1024 names / 64 classes / 512 methods tables, 256-slot value
   stack, 40 locals per frame, call depth 32, 256 objects, 2048-element array
   cap, 1 MiB bump heap reset at each run (no GC), **200M-step budget** (the
-  bounded desktop render uses **342,269 steps** since RGBA8888 text glyphs
+  bounded desktop render uses **295,341 steps** since v0.20 adds per-window
+  backing stores (chrome + body rendered once into an `NXBitmap`, composited
+  by `draw_bitmap`, rebuilt only on size/scroll/active changes, -46,928 steps
+  versus direct repaint) and fixes inactive title bars; RGBA8888 text glyphs
   moved to `surface_text_rgba` (v0.11), opaque `NXAsset#raster_rect` moved to
   `surface_fill_rgba` (v0.12), the v0.13 per-request sender trailer added a
   few transport checks per drain, v0.14 `close` sends the disconnect trailer,
   v0.15 adds window scroll offset in `paint_window`, v0.16 adds the damage
   notification loop in `paint` and v0.18 routes partial-alpha raster_rect
-  through `surface_rect_rgba` (the simplified NINA raster_rect method also
-  shifts a few steps); it was 342,047 in v0.16/v0.17, 340,971 in v0.15,
-  340,545 in v0.14, 339,790 in v0.13, 335,760 in v0.12, 624,987 in v0.11,
-  6,271,869 in v0.9/v0.10 and 56,165,638 in v0.7/v0.8); VM state is static
-  (not on the target stack), target stack 256 KiB, BSS footprint of the test
-  ELF is ~2.75 MiB (1 MiB VM heap + 1.17 MiB GFX output buffer + `NbcObj`
-  table sized for 40 ivars/object + stack/buffers), text ~738 KiB with the
-  embedded transport/desktop/gfx bytecode and the sample blobs
-  (`rv32_surface565.nbc` embeds the `nexs31`/`gfx` classes for the
-  `NXCanvas#text`/`GFXFont#draw` calls; the transport/desktop blobs grew with
-  v0.13–v0.18). `NBC_IVAR_MAX` is 40 (NXDesktop now uses 34 ivars).
+  through `surface_rect_rgba`; it was 342,269 in v0.18/v0.19, 342,047 in
+  v0.16/v0.17, 340,971 in v0.15, 340,545 in v0.14, 339,790 in v0.13,
+  335,760 in v0.12, 624,987 in v0.11, 6,271,869 in v0.9/v0.10 and
+  56,165,638 in v0.7/v0.8); VM state is static (not on the target stack),
+  target stack 256 KiB, BSS footprint of the test ELF is ~2.75 MiB (1 MiB VM
+  heap + 1.17 MiB GFX output buffer + `NbcObj` table sized for 40
+  ivars/object + stack/buffers), text ~751 KiB with the embedded
+  transport/desktop/gfx bytecode and the sample blobs (`rv32_surface565.nbc`
+  embeds the `nexs31`/`gfx` classes for the `NXCanvas#text`/`GFXFont#draw`
+  calls; the transport/desktop blobs grew with v0.13–v0.18 and v0.20 adds
+  backing-store methods). `NBC_IVAR_MAX` is 40 (NXDesktop now uses 36 ivars).
 - **rejected** (`rc < 0`): contracts/`old`/`result` opcodes, floats,
   decimals, hashes, blocks/`SEND_BLOCK`, actors, other builtins; native
   window/event/input paths of GFX (the target profile is headless);
@@ -315,18 +319,20 @@ length) and executes an expanded subset of the host bytecode VM:
 `examples/rv32_sum.nina` runs in **276 VM steps** and prints `63`;
 `examples/rv32_objects.nina` runs in **213 VM steps** and prints 12 lines;
 both match host `NINA-78 run`. The full NeXS31 transport probe compiled to
-`.nbc` runs in **156223 VM steps** and reproduces the host 109-line output
+`.nbc` runs in **155047 VM steps** and reproduces the host 109-line output
 (see transcript below), including asset rasterisation from embedded `.nxv`
 files (`NXAssetCache` -> `NXBitmap` -> `Bytes`), wire codec
 (`NXWireWriter`/`NXWireReader`), window server/client and Mach messaging.
-The bounded desktop demo (`--bounded 14`) runs in **342,269 VM steps**
-(342,047 in v0.16/v0.17, 340,971 in v0.15, 340,545 in v0.14, 339,790 in
-v0.13, 335,760 in v0.12, 624,987 in v0.11, 6,271,869 in v0.9/v0.10,
-56,165,638 before v0.9), prints the same
+The bounded desktop demo (`--bounded 14`) runs in **295,341 VM steps**
+(342,269 in v0.18/v0.19, 342,047 in v0.16/v0.17, 340,971 in v0.15, 340,545 in
+v0.14, 339,790 in v0.13, 335,760 in v0.12, 624,987 in v0.11, 6,271,869 in
+v0.9/v0.10, 56,165,638 before v0.9), prints the same
 11-line summary as the host (`13, 8, false, 0, 1, 140, 88, false, ok, true,
 true`) and presents 8 frames whose FNV-1a hashes are identical to the host
 SDL logical frames:
-`f34ac82c 07530713 51226575 a243b7bb 727ffcb4 e17e2d2c b2f548be 2352895c`.
+`88a53cec 6c10f253 c8621c49 96a78c13 70d2b22c 2f3c91ec 99070e42 6023f32a`
+(v0.19 hashes were `f34ac82c 07530713 51226575 a243b7bb 727ffcb4 e17e2d2c
+b2f548be 2352895c`, changed by the inactive-title-bar fix).
 Its RGBA8888 present path now runs through the `Rv32Surface` output buffer:
 each frame is background-cleared by `rv32_fill_rect` and uploaded with
 `rv32_blit_rgba` before hashing the output; the host reference build aliases
@@ -349,7 +355,7 @@ surface (`rv32_fill_rgb565` background + `rv32_copy_rgb565` upload):
 `examples/rv32_surface565.nina` exercises `surface_fill_rgb565` through
 `GFXSurface#fill_rect`, `surface_text_rgb565` through `NXCanvas#text` and
 `surface_text_cells_rgb565`/`surface_text_cells_rgba` through `GFXFont#draw`
-(29 lines, 1987 VM steps). Since v0.11 `NXCanvas#text` on RGBA8888 surfaces
+(29 lines, 2000 VM steps). Since v0.11 `NXCanvas#text` on RGBA8888 surfaces
 calls `surface_text_rgba`; since v0.12 RGB565 surfaces call
 `surface_text_rgb565` (the 5x7 glyph bitmaps come from `GFXFont#data`, 665
 bytes; each lit glyph pixel becomes a clipped `rv32_fill_rect` /
@@ -381,7 +387,17 @@ cover the two paints (full screen and scrolled window rect) and ack/pending
 counts; the desktop gains 1,076 steps and the transport probe 21 transcript
 lines. Since v0.18 `surface_rect_rgba` (12 args, clipped source-over rect via
 `rv32_fill_rect_blend`) replaces the remaining NINA per-pixel loop in
-`NXAsset#raster_rect`. Since v0.19 `surface_text_cells_rgba` (14 args) and
+`NXAsset#raster_rect`. Since v0.20 `NXWindow` owns a local-coordinate
+`NXBitmap` backing store (`NXBitmap` gained the surface-compatible
+`stride`/`bytes_per_pixel`/`fill_rect` view); `paint_window` renders chrome +
+body only when the backing is missing, resized, scrolled or its active flag
+changed and composites it with `draw_bitmap` clipped to the dirty rect;
+`backing_build_count`/`backing_blit_count` report builds/blits and
+`examples/nexs31_backing.nina` checks them on host. v0.20 also fixes the
+`if active` truthiness bug (0 is truthy in NINA), so inactive windows render
+their grey 176 title bar; all 8 desktop frame hashes and the two host PPM
+checksums changed accordingly (`437008832`/`521754660`). Since v0.19
+`surface_text_cells_rgba` (14 args) and
 `surface_text_cells_rgb565` (14 args) implement the `GFXFont#draw` cell
 renderer: raw pixels at `(x + i*cell_w + col*cell_w/5, y + row*cell_h/7)`
 for lit 5x7 glyph bits from the 665-byte font data (non-printable bytes
@@ -511,7 +527,7 @@ true
 14
 15
 14
-nbc transport status=0 steps=156223
+nbc transport status=0 steps=155047
 nbc gfx begin
 4
 4
@@ -564,7 +580,7 @@ true
 0
 10
 0
-nbc surf565 status=0 steps=1987
+nbc surf565 status=0 steps=2000
 nbc desktop begin
 13
 8
@@ -577,16 +593,16 @@ false
 ok
 true
 true
-nbc desktop status=0 steps=342269
+nbc desktop status=0 steps=295341
 desktop frames=8
-desktop frame=0 hash=f34ac82c
-desktop frame=1 hash=07530713
-desktop frame=2 hash=51226575
-desktop frame=3 hash=a243b7bb
-desktop frame=4 hash=727ffcb4
-desktop frame=5 hash=e17e2d2c
-desktop frame=6 hash=b2f548be
-desktop frame=7 hash=2352895c
+desktop frame=0 hash=88a53cec
+desktop frame=1 hash=6c10f253
+desktop frame=2 hash=c8621c49
+desktop frame=3 hash=96a78c13
+desktop frame=4 hash=70d2b22c
+desktop frame=5 hash=2f3c91ec
+desktop frame=6 hash=99070e42
+desktop frame=7 hash=6023f32a
 failures=0
 ```
 
