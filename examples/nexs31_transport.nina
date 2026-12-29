@@ -181,10 +181,32 @@ client2.drain_replies()
 puts(desktop.window_visible(20))
 puts(client2.ack_count)
 
+# --- Disconnect cleanup (v0.14) -----------------------------------------
+# disconnect unregisters the client (fire-and-forget), hides its visible
+# windows, clears their owner slot and restores the fallback port to the
+# remaining client.
+client2.create_window(21, "Closing", 30, 40, 70, 60, true, false, body2)
+desktop.drain_messages()
+client2.drain_replies()
+puts(desktop.window_visible(21))
+puts(desktop.window_owner(21) == client2.reply_port)
+puts(client2.disconnect())
+desktop.drain_messages()
+puts(desktop.client_count)
+puts(desktop.client_port_at(0) == client.reply_port)
+puts(desktop.window_visible(21))
+puts(desktop.window_owner(21))
+puts(client2.connected)
+
 # Teardown: a receive right with outstanding send rights cannot be
-# destroyed; both clients drop their send rights first.
+# destroyed; both clients drop their send rights first. client.close sends
+# the disconnect trailer automatically; the queued message is drained before
+# the server port is destroyed.
 puts(mach_port_destroy(server_port))
 puts(client.close)
+desktop.drain_messages()
+puts(desktop.client_count)
+puts(desktop.window_owner(10))
 puts(client2.close)
 puts(mach_port_destroy(server_port))
 

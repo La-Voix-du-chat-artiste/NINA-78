@@ -75,18 +75,28 @@ hi
 20
 false
 3
+true
+true
+true
+1
+true
+false
+-1
+false
 false
 true
+0
+-1
 true
 true
 false
 true
-22
-20
+25
+21
+15
 14
-14
-6
-6
+8
+7
 EOF
 
 "$B" examples/nexs31_transport.nina >"$W/transport.out" 2>"$W/transport.err"
@@ -110,5 +120,5 @@ if [ "$failures" -ne 0 ]; then
     echo "NeXS31 transport checks: $failures failure(s)"
     exit 1
 fi
-echo "NeXS31 transport checks: OK (69 probe lines, host Mach adapter)"
+echo "NeXS31 transport checks: OK (79 probe lines, host Mach adapter)"
 exit 0

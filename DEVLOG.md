@@ -1783,3 +1783,38 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   Non-claims : pas de transport inter-processus, pas de nettoyage à la
   déconnexion, pas d'ack de damage, pas de HAL S31/`esp-emu`, QEMU `virt`
   seulement.
+
+## NeXS31 — déconnexion client et nettoyage des fenêtres (v0.14, 2026-12-29)
+
+- Nouveau message filaire id 17 `disconnect` (corps vide + trailer de port
+  expéditeur optionnel, sans réponse) : `NXMsg#disconnect`,
+  `NXClient#disconnect` (fire-and-forget, met `@connected` à `false`) et
+  envoi automatique par `NXClient#close` si le client ne s'est pas déjà
+  déconnecté. Le trailer reste compatible avec les messages bruts
+  `NXWireWriter` (fixture 82 octets inchangée).
+- `NXDesktop#handle_disconnect_message` lit `sender_port(r)` et appelle
+  `remove_client` : retire l'entrée `@clients` (tableau reconstruit, pas de
+  suppression en place), masque les fenêtres visibles du client en marquant
+  leur damage, passe leur emplacement `@window_ports` à `-1`, annule
+  `@drag_id`, recalcule le focus via `top_visible_id` si la fenêtre focalisée
+  a été masquée, et remet `@client_port`/`@client_name` sur le dernier client
+  restant (ou `-1`/`""`). `dispatch_message` route l'id 17.
+- `examples/nexs31_transport.nina` étendu (69 → **79 lignes**) : création
+  d'une fenêtre visible 21 par client2, `client2.disconnect()` explicite
+  (client_count 1, fallback sur client1, fenêtre 21 masquée, owner -1,
+  connected false), puis `client.close` automatique dont le message en file
+  est drainé avant `mach_port_destroy` (client_count 0, owner -1, destroy
+  true). Compteurs : serveur 25 rx / 21 tx, client1 15 tx / 14 rx, client2
+  8 tx / 7 rx. `tests/run_nexs31_transport.sh` mis à jour (79 lignes).
+- Effet RV32 : transcript hôte/cible **191 lignes** sur `rv32ima/ilp32` et
+  `rv32imafc/ilp32f` ; transport 86 385 → **96 727 pas VM** ; desktop borné
+  339 790 → **340 545 pas VM** (+755, résumé 11 lignes et 8 hachages de
+  frames inchangés) ; `surf565` 869 → 872 pas ; `rv32_gfx` 1213/`22c8a912`,
+  `gfx565` 121/`1ef86d63`, golden CRCs hôte (dummy + cocoa) inchangés. ELF
+  test ≈ 678 Kio texte / ≈ 2.67 Mio BSS.
+- Docs : `lib/nexs31_wire.nina` (id 17), `docs/nexs31.md` (déconnexion,
+  compteurs, non-claims : un crash sans disconnect laisse l'entrée jusqu'au
+  teardown), `docs/rv32_target.md` (transcript régénéré), 
+  `docs/nexs31_agent_notes.md`, `README.md`, `DEVLOG.md` en v0.14.
+  Non-claims : pas de transport inter-processus, pas d'ack de damage, pas de
+  HAL S31/`esp-emu`, QEMU `virt` seulement.

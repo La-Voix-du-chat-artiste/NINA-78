@@ -832,6 +832,55 @@ class NXDesktop
     true
   end
 
+  # v0.14: unregister a disconnected client, hide its windows, clear their
+  # owner slot and update focus plus the legacy last-hello fallback port.
+  def remove_client(port)
+    if port < 0
+      return false
+    end
+    kept = []
+    i = 0
+    while i < @clients.length
+      if @clients[i][0] != port
+        kept.push(@clients[i])
+      end
+      i += 1
+    end
+    @clients = kept
+    old_focus = @focused_id
+    i = 0
+    while i < @windows.length && i < @window_ports.length
+      if @window_ports[i] == port
+        win = @windows[i]
+        if win.visible
+          mark_window_dirty(win)
+          win.set_visible(false)
+        end
+        @window_ports[i] = -1
+      end
+      i += 1
+    end
+    @drag_id = -1
+    if old_focus >= 0
+      idx = window_index(old_focus)
+      if idx >= 0 && !@windows[idx].visible
+        @focused_id = top_visible_id()
+      end
+    end
+    if old_focus != @focused_id
+      mark_focus_dirty(old_focus, @focused_id)
+    end
+    if @clients.length > 0
+      last = @clients[@clients.length - 1]
+      @client_port = last[0]
+      @client_name = last[1]
+    else
+      @client_port = -1
+      @client_name = ""
+    end
+    true
+  end
+
   def check_reader(r, seq)
     if !r.ok
       @protocol_errors += 1
@@ -879,6 +928,8 @@ class NXDesktop
       return handle_close_window(r, seq)
     elsif id == @msg.focus_window
       return handle_focus_window(r, seq)
+    elsif id == @msg.disconnect
+      return handle_disconnect_message(r, seq)
     elsif id == @msg.pointer
       return handle_pointer_message(r)
     elsif id == @msg.key
@@ -1122,6 +1173,14 @@ class NXDesktop
     end
     mark_window_dirty(win)
     send_ack_to(sender, seq, id, 1)
+    true
+  end
+
+  # Disconnect is fire-and-forget: no reply is sent (the client is tearing
+  # down its reply port). The sender trailer identifies the client to remove.
+  def handle_disconnect_message(r, seq)
+    sender = sender_port(r)
+    remove_client(sender)
     true
   end
 

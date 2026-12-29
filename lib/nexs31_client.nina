@@ -20,6 +20,7 @@ class NXClient
     @reply_port = mach_port_allocate()
     @seq = 0
     @connected = false
+    @disconnected = false
     @quit_requested = false
     @typed = ""
     @server_width = 0
@@ -363,9 +364,30 @@ class NXClient
     true
   end
 
+  # Ask the server to unregister this reply port and close its windows.
+  # Fire-and-forget: the server processes it on its next drain_messages.
+  def disconnect
+    if @disconnected || @port < 0
+      return false
+    end
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.disconnect, seq)
+    if send_writer(wr, seq) < 0
+      return false
+    end
+    @disconnected = true
+    @connected = false
+    true
+  end
+
   # Drop the send right on the server port and destroy the reply port.
+  # Sends disconnect first when the caller has not already done so.
   def close
     ok = true
+    if @port >= 0 && !@disconnected
+      disconnect()
+    end
     if @port >= 0
       if !mach_port_deallocate(@port)
         ok = false

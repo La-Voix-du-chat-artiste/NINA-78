@@ -1,4 +1,4 @@
-# NeXS31 RV32 target profile — bare-metal bring-up (v0.13)
+# NeXS31 RV32 target profile — bare-metal bring-up (v0.14)
 
 Status: RV32IMA/ILP32 **and** RV32IMAFC/ILP32F target profiles implemented
 and verified under QEMU `virt` (`qemu-system-riscv32`) on the macOS host.
@@ -31,8 +31,8 @@ data expanded to clipped glyph blocks through `rv32_fill_rect` /
 `NXAsset#raster_rect` rectangles use the native `surface_fill_rgba` (the
 source-over NINA loop stays for `0 < a < 255`). The bounded desktop render
 dropped from 56.2M (v0.8) to 6.27M (v0.9), 624,987 (v0.11) and now
-**339,790 VM steps** (v0.13, multi-client transport trailer) with identical
-frame hashes. ESP32-S31
+**340,545 VM steps** (v0.14, disconnect cleanup) with identical frame hashes.
+ESP32-S31
 hardware/`esp-emu` and the LCD/PPA/2D-DMA HAL are **not** part of this
 increment (see Non-claims).
 
@@ -64,12 +64,12 @@ The gate builds:
 3. `build-rv32/nexs31_rv32_f.elf` — the same sources for `rv32imafc`/`ilp32f`
    (single-float ABI), run with QEMU `-cpu rv32`, transcript must match too.
 
-It runs both and requires **bit-identical transcripts** (181 lines), then
+It runs both and requires **bit-identical transcripts** (191 lines), then
 checks that the `.nbc` outputs from the RV32 VM equal the host
 `NINA-78 run` outputs for `examples/rv32_sum.nina` (`63`),
 `examples/rv32_objects.nina` (12 lines), `examples/nexs31_transport.nina`
-(69 lines, the full NeXS31 client/server transport probe including the
-second concurrent client and per-request reply routing),
+(79 lines, the full NeXS31 client/server transport probe including the
+second concurrent client, per-request reply routing and disconnect cleanup),
 `examples/rv32_gfx.nina` (7 lines: 4x4 RGBA8888 present path with
 transparent, partial-alpha and opaque pixels over a translucent background),
 `examples/rv32_gfx565.nina` (7 lines: 2x2 RGB565 present path) and
@@ -121,11 +121,13 @@ Host integration:
   (requires `lib/gfx.nina`, `lib/nexs31_assets.nina`, `lib/nexs31_wire.nina`,
   `lib/nexs31.nina`, `lib/nexs31_apps.nina`, `lib/nexs31_client.nina`),
   compiled with `NINA-78 compile --bytecode` (`tmp/rv32/nexs31_transport.nbc`,
-  ~221 KB) and embedded with `tools/bin2blob.py`; `tools/files2blob.py`
+  ~226 KB) and embedded with `tools/bin2blob.py`; `tools/files2blob.py`
   generates the embedded asset file table `assets_blob.c`. Since v0.13 it
   also connects a second concurrent `NXClient`, checks server client registry
   / window ownership, cross-client request acknowledgement, per-client typed
-  echo routing and two-send-right teardown.
+  echo routing and two-send-right teardown; since v0.14 it checks explicit
+  `disconnect` (owner/window cleanup, fallback port) and `close`'s automatic
+  disconnect trailer.
 - `examples/nexs31_desktop.nina` — the real NeXS31 desktop demo (SVG-icon
   asset cache, window server, Mach transport, typed display lists), compiled
   to `tmp/rv32/nexs31_desktop.nbc` (~222 KB) and embedded; run on the target
@@ -147,7 +149,7 @@ Host integration:
   `surface_fill_rgb565`, printing the packed little-endian bytes (`8,252`)
   and `get_pixel` result (`248,128,64`); since v0.12 it also draws `"A"` in
   red through `NXCanvas#text` -> `surface_text_rgb565` (the 9 extra lines are
-  the call result `true` and the first 8 surface bytes). 19 lines, 869 VM
+  the call result `true` and the first 8 surface bytes). 19 lines, 872 VM
   steps, matched against host `NINA-78 run`.
 - `examples/nexs31_wire_fixture.nina` — uses `lib/nexs31_wire.nina`
   (`NXMsg`/`NXWireWriter`) to encode a real `create_window` message
@@ -210,7 +212,7 @@ wire op=1 fill=0,0,10,10,255,0,0,255
 This proves the host NINA client's wire bytes reach and parse unchanged on
 the RV32 target; no protocol change was needed.
 
-## NINA bytecode on RV32 (target-profile subset, v0.13)
+## NINA bytecode on RV32 (target-profile subset, v0.14)
 
 `target/rv32/rv32_nbc.c` loads the same `NBC1` container written by
 `src/bcfile.c` (validates magic/version and all tables against the blob
@@ -265,17 +267,18 @@ length) and executes an expanded subset of the host bytecode VM:
 - **limits**: 1024 names / 64 classes / 512 methods tables, 256-slot value
   stack, 40 locals per frame, call depth 32, 256 objects, 2048-element array
   cap, 1 MiB bump heap reset at each run (no GC), **200M-step budget** (the
-  bounded desktop render uses **339,790 steps** since RGBA8888 text glyphs
+  bounded desktop render uses **340,545 steps** since RGBA8888 text glyphs
   moved to `surface_text_rgba` (v0.11), opaque `NXAsset#raster_rect` moved to
-  `surface_fill_rgba` (v0.12) and the v0.13 per-request sender trailer adds a
-  few transport checks per drain; it was 335,760 in v0.12, 624,987 in v0.11,
-  6,271,869 in v0.9/v0.10 and 56,165,638 in v0.7/v0.8); VM state is static
-  (not on the target stack), target stack 256 KiB, BSS footprint of the test
-  ELF is ~2.67 MiB (1 MiB VM heap + 1.17 MiB GFX output buffer +
-  stack/buffers), text ~665 KiB with the embedded transport/desktop/gfx
-  bytecode and the sample blobs (`rv32_surface565.nbc` embeds the `nexs31`
-  classes for the `NXCanvas#text` call; the transport/desktop blobs grew with
-  the v0.13 multi-client server).
+  `surface_fill_rgba` (v0.12), the v0.13 per-request sender trailer added a
+  few transport checks per drain and v0.14 `close` sends the disconnect trailer;
+  it was 339,790 in v0.13, 335,760 in v0.12, 624,987 in v0.11, 6,271,869 in
+  v0.9/v0.10 and 56,165,638 in v0.7/v0.8); VM state is static (not on the
+  target stack), target stack 256 KiB, BSS footprint of the test ELF is
+  ~2.67 MiB (1 MiB VM heap + 1.17 MiB GFX output buffer + stack/buffers),
+  text ~678 KiB with the embedded transport/desktop/gfx bytecode and the
+  sample blobs (`rv32_surface565.nbc` embeds the `nexs31` classes for the
+  `NXCanvas#text` call; the transport/desktop blobs grew with the v0.13/v0.14
+  multi-client and disconnect support).
 - **rejected** (`rc < 0`): contracts/`old`/`result` opcodes, floats,
   decimals, hashes, blocks/`SEND_BLOCK`, actors, other builtins; native
   window/event/input paths of GFX (the target profile is headless);
@@ -284,13 +287,13 @@ length) and executes an expanded subset of the host bytecode VM:
 `examples/rv32_sum.nina` runs in **276 VM steps** and prints `63`;
 `examples/rv32_objects.nina` runs in **213 VM steps** and prints 12 lines;
 both match host `NINA-78 run`. The full NeXS31 transport probe compiled to
-`.nbc` runs in **86385 VM steps** and reproduces the host 69-line output
+`.nbc` runs in **96727 VM steps** and reproduces the host 79-line output
 (see transcript below), including asset rasterisation from embedded `.nxv`
 files (`NXAssetCache` -> `NXBitmap` -> `Bytes`), wire codec
 (`NXWireWriter`/`NXWireReader`), window server/client and Mach messaging.
-The bounded desktop demo (`--bounded 14`) runs in **339,790 VM steps**
-(335,760 in v0.12, 624,987 in v0.11, 6,271,869 in v0.9/v0.10, 56,165,638
-before v0.9), prints the same
+The bounded desktop demo (`--bounded 14`) runs in **340,545 VM steps**
+(339,790 in v0.13, 335,760 in v0.12, 624,987 in v0.11, 6,271,869 in
+v0.9/v0.10, 56,165,638 before v0.9), prints the same
 11-line summary as the host (`13, 8, false, 0, 1, 140, 88, false, ok, true,
 true`) and presents 8 frames whose FNV-1a hashes are identical to the host
 SDL logical frames:
@@ -316,7 +319,7 @@ surface (`rv32_fill_rgb565` background + `rv32_copy_rgb565` upload):
 (verified independently from the RGB565→RGB expansion), and
 `examples/rv32_surface565.nina` exercises `surface_fill_rgb565` through
 `GFXSurface#fill_rect` and `surface_text_rgb565` through `NXCanvas#text`
-(19 lines, 869 VM steps). Since v0.11 `NXCanvas#text` on RGBA8888 surfaces
+(19 lines, 872 VM steps). Since v0.11 `NXCanvas#text` on RGBA8888 surfaces
 calls `surface_text_rgba`; since v0.12 RGB565 surfaces call
 `surface_text_rgb565` (the 5x7 glyph bitmaps come from `GFXFont#data`, 665
 bytes; each lit glyph pixel becomes a clipped `rv32_fill_rect` /
@@ -327,15 +330,19 @@ Together these cut the desktop from 6,271,869 (v0.9/v0.10) to 624,987
 v0.13 `NXClient` appends its reply port to every request so the server
 registers multiple clients and routes replies/events to the sender (window
 ownership is tracked separately); this adds 4,030 desktop steps and 26
-transport transcript lines with byte-identical frames. Partially transparent
+transport transcript lines with byte-identical frames. Since v0.14 a
+`disconnect` message (id 17, sent explicitly or automatically by
+`NXClient#close`) unregisters the client, hides its visible windows, clears
+their owner slot, updates focus and restores the fallback port; the desktop
+gains 755 steps and the transport probe 10 transcript lines. Partially transparent
 `NXAsset#raster_rect` (`0 < a < 255`) and the `NXCanvas#text`/`GFXFont`
 fallback path still use NINA loops.
 
-## Verified transcript (RV32 = host, 181 lines)
+## Verified transcript (RV32 = host, 191 lines)
 
-The first 158 lines are the kernel/Mach/VM checks (23 kernel parity cases
+The first 168 lines are the kernel/Mach/VM checks (23 kernel parity cases
 including `poly.*`, `fill565.*`, `copy565.*`, Mach fixture round-trip and
-field decode, `nbc sum`, `nbc objects`, the 71 transport lines, the 11
+field decode, `nbc sum`, `nbc objects`, the 81 transport lines, the 11
 `nbc gfx` lines, the 11 `gfx565` lines and the 21 `surf565` lines); the last
 23 lines are the bounded desktop render on the target VM:
 
@@ -399,19 +406,29 @@ hi
 20
 false
 3
+true
+true
+true
+1
+true
+false
+-1
+false
 false
 true
+0
+-1
 true
 true
 false
 true
-22
-20
+25
+21
+15
 14
-14
-6
-6
-nbc transport status=0 steps=86385
+8
+7
+nbc transport status=0 steps=96727
 nbc gfx begin
 4
 4
@@ -454,7 +471,7 @@ true
 248
 0
 248
-nbc surf565 status=0 steps=869
+nbc surf565 status=0 steps=872
 nbc desktop begin
 13
 8
@@ -467,7 +484,7 @@ false
 ok
 true
 true
-nbc desktop status=0 steps=339790
+nbc desktop status=0 steps=340545
 desktop frames=8
 desktop frame=0 hash=f34ac82c
 desktop frame=1 hash=07530713
