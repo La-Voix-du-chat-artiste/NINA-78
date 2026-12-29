@@ -77,6 +77,15 @@ false
 3
 true
 true
+90
+70
+0
+4
+0
+6
+1
+422
+4
 true
 1
 true
@@ -91,12 +100,12 @@ true
 true
 false
 true
+29
 25
-21
 15
 14
-8
-7
+12
+11
 EOF
 
 "$B" examples/nexs31_transport.nina >"$W/transport.out" 2>"$W/transport.err"
@@ -105,6 +114,48 @@ if [ "$status" -ne 0 ] || ! cmp -s "$W/transport.expected" "$W/transport.out"; t
     echo "FAIL: NeXS31 transport probe (status $status)"
     diff "$W/transport.expected" "$W/transport.out" | head -20
     cat "$W/transport.err"
+    failures=$((failures + 1))
+fi
+
+cat >"$W/window_ops.expected" <<'EOF'
+true
+true
+255
+0
+0
+0
+255
+0
+8
+1
+true
+255
+212
+212
+212
+0
+255
+0
+true
+255
+0
+100
+80
+1
+true
+212
+212
+212
+true
+true
+EOF
+
+"$B" examples/nexs31_window_ops.nina >"$W/window_ops.out" 2>"$W/window_ops.err"
+status=$?
+if [ "$status" -ne 0 ] || ! cmp -s "$W/window_ops.expected" "$W/window_ops.out"; then
+    echo "FAIL: NeXS31 window resize/scroll probe (status $status)"
+    diff "$W/window_ops.expected" "$W/window_ops.out" | head -20
+    cat "$W/window_ops.err"
     failures=$((failures + 1))
 fi
 
@@ -120,5 +171,5 @@ if [ "$failures" -ne 0 ]; then
     echo "NeXS31 transport checks: $failures failure(s)"
     exit 1
 fi
-echo "NeXS31 transport checks: OK (79 probe lines, host Mach adapter)"
+echo "NeXS31 transport checks: OK (88 probe lines, window ops, host Mach adapter)"
 exit 0

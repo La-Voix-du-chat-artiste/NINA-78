@@ -390,6 +390,7 @@ class NXWindow
     @h = h
     @visible = visible
     @body = body
+    @scroll_y = 0
   end
 
   def id
@@ -427,6 +428,29 @@ class NXWindow
   def set_position(nx, ny)
     @x = nx
     @y = ny
+    true
+  end
+
+  # v0.15: resize (minimum 60x56 preserved) and vertical body scroll offset.
+  def set_size(nw, nh)
+    if nw < 60 || nh < 56
+      return false
+    end
+    @w = nw
+    @h = nh
+    true
+  end
+
+  def scroll_y
+    @scroll_y
+  end
+
+  def scroll_by(dy)
+    next_y = @scroll_y + dy
+    if next_y < 0
+      next_y = 0
+    end
+    @scroll_y = next_y
     true
   end
 
@@ -643,6 +667,30 @@ class NXDesktop
       return 0
     end
     return @windows[i].body.count
+  end
+
+  def window_w(id)
+    i = window_index(id)
+    if i < 0
+      return -1
+    end
+    return @windows[i].w
+  end
+
+  def window_h(id)
+    i = window_index(id)
+    if i < 0
+      return -1
+    end
+    return @windows[i].h
+  end
+
+  def window_scroll_y(id)
+    i = window_index(id)
+    if i < 0
+      return -1
+    end
+    return @windows[i].scroll_y
   end
 
   def raise_window(idx)
@@ -930,6 +978,10 @@ class NXDesktop
       return handle_focus_window(r, seq)
     elsif id == @msg.disconnect
       return handle_disconnect_message(r, seq)
+    elsif id == @msg.resize_window
+      return handle_resize_window(r, seq)
+    elsif id == @msg.scroll_window
+      return handle_scroll_window(r, seq)
     elsif id == @msg.pointer
       return handle_pointer_message(r)
     elsif id == @msg.key
@@ -1178,6 +1230,52 @@ class NXDesktop
 
   # Disconnect is fire-and-forget: no reply is sent (the client is tearing
   # down its reply port). The sender trailer identifies the client to remove.
+  def handle_resize_window(r, seq)
+    id = r.read_int()
+    w = r.read_int()
+    h = r.read_int()
+    if !check_reader(r, seq)
+      return false
+    end
+    sender = sender_port(r)
+    idx = window_index(id)
+    if idx < 0
+      send_ack_to(sender, seq, id, 0)
+      return true
+    end
+    if w < 60 || h < 56
+      @protocol_errors += 1
+      send_error_to(sender, seq, 422)
+      return false
+    end
+    win = @windows[idx]
+    mark_window_dirty(win)
+    win.set_size(w, h)
+    mark_window_dirty(win)
+    send_ack_to(sender, seq, id, 1)
+    true
+  end
+
+  def handle_scroll_window(r, seq)
+    id = r.read_int()
+    dy = r.read_int()
+    if !check_reader(r, seq)
+      return false
+    end
+    sender = sender_port(r)
+    idx = window_index(id)
+    if idx < 0
+      send_ack_to(sender, seq, id, 0)
+      return true
+    end
+    win = @windows[idx]
+    mark_window_dirty(win)
+    win.scroll_by(dy)
+    mark_window_dirty(win)
+    send_ack_to(sender, seq, id, 1)
+    true
+  end
+
   def handle_disconnect_message(r, seq)
     sender = sender_port(r)
     remove_client(sender)
@@ -1409,7 +1507,7 @@ class NXDesktop
     c.fill(x + 2, y + 17, w - 4, 1, 255, 255, 255, 255)
     c.fill(x + 2, y + 18, w - 4, h - 20, 212, 212, 212, 255)
     c.push_clip(x + 2, y + 18, w - 4, h - 20)
-    win.body.paint(c, @assets, x + 2, y + 18)
+    win.body.paint(c, @assets, x + 2, y + 18 - win.scroll_y)
     c.pop_clip
     c.pop_clip
     true

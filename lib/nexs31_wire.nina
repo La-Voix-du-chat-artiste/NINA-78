@@ -28,6 +28,8 @@
 #   15 close_window     c->s  int id
 #   16 focus_window     c->s  int id
 #   17 disconnect       c->s  (empty body; optional sender port trailer)
+#   18 resize_window    c->s  int id, int w, int h
+#   19 scroll_window    c->s  int id, int dy (vertical body scroll delta)
 #   20 pointer          c->s  int x, int y, int buttons
 #   21 key              c->s  int key, int pressed
 #   22 text             c->s  str s
@@ -91,6 +93,14 @@ class NXMsg
 
   def disconnect
     17
+  end
+
+  def resize_window
+    18
+  end
+
+  def scroll_window
+    19
   end
 
   def pointer

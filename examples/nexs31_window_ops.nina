@@ -1,0 +1,85 @@
+# NeXS31 v0.15 window resize/scroll integration probe (host, headless surface).
+#
+# Drives NXClient -> wire -> NXDesktop resize_window/scroll_window requests and
+# paints a real 160x120 GFXSurface, checking that scroll translates the window
+# body inside its clipped body rect (clamped at 0) and that resize grows the
+# body without changing the title/chrome layout.
+require "lib/gfx.nina"
+require "lib/nexs31_assets.nina"
+require "lib/nexs31_wire.nina"
+require "lib/nexs31.nina"
+require "lib/nexs31_client.nina"
+
+surface = GFXSurface.new(160, 120, 640, 4, 76800)
+desktop = NXDesktop.new(160, 120)
+server_port = mach_port_allocate()
+desktop.attach_port(server_port)
+mach_port_bootstrap_register("nexs31.ops", server_port)
+client = NXClient.new("nexs31.ops")
+desktop.drain_messages()
+client.drain_replies()
+
+body = NXDList.new
+body.add_fill(0, 0, 20, 10, 255, 0, 0, 255)
+body.add_fill(0, 20, 20, 10, 0, 255, 0, 255)
+client.create_window(1, "Ops", 10, 10, 80, 60, true, true, body)
+desktop.drain_messages()
+client.drain_replies()
+puts(client.connected)
+
+# Initial paint: red at body y 0..10 -> screen y 28..38, green at 48..58.
+puts(desktop.paint(surface))
+px = surface.get_pixel(13, 29)
+puts(px[0])
+puts(px[1])
+puts(px[2])
+py = surface.get_pixel(13, 53)
+puts(py[0])
+puts(py[1])
+puts(py[2])
+
+# Scroll +8: body moves up; red survives only in clipped rows 28..29 while
+# screen y 33 now shows the body background 212,212,212.
+client.scroll_window(1, 8)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.window_scroll_y(1))
+puts(client.acks[client.ack_count - 1][2])
+puts(desktop.paint(surface))
+px = surface.get_pixel(13, 29)
+puts(px[0])
+pbg = surface.get_pixel(13, 33)
+puts(pbg[0])
+puts(pbg[1])
+puts(pbg[2])
+pg = surface.get_pixel(13, 45)
+puts(pg[0])
+puts(pg[1])
+
+# Scroll -20 clamps at 0 and restores the original red row at y 33.
+client.scroll_window(1, -20)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.window_scroll_y(1))
+puts(desktop.paint(surface))
+px = surface.get_pixel(13, 33)
+puts(px[0])
+puts(px[1])
+
+# Resize to 100x80: body clip grows; y 80 (outside old height) becomes body
+# background instead of the desktop background.
+client.resize_window(1, 100, 80)
+desktop.drain_messages()
+client.drain_replies()
+puts(desktop.window_w(1))
+puts(desktop.window_h(1))
+puts(client.acks[client.ack_count - 1][2])
+puts(desktop.paint(surface))
+pbody = surface.get_pixel(13, 80)
+puts(pbody[0])
+puts(pbody[1])
+puts(pbody[2])
+
+puts(client.close)
+desktop.drain_messages()
+puts(mach_port_destroy(server_port))

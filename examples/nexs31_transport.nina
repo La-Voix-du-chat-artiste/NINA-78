@@ -190,6 +190,32 @@ desktop.drain_messages()
 client2.drain_replies()
 puts(desktop.window_visible(21))
 puts(desktop.window_owner(21) == client2.reply_port)
+
+# --- Resize and scroll (v0.15) ------------------------------------------
+# resize_window updates geometry (min 60x56 enforced with error 422);
+# scroll_window accumulates the body scroll offset and clamps it at 0.
+client2.resize_window(21, 90, 70)
+desktop.drain_messages()
+client2.drain_replies()
+puts(desktop.window_w(21))
+puts(desktop.window_h(21))
+puts(desktop.window_scroll_y(21))
+puts(client2.ack_count)
+
+client2.scroll_window(21, 8)
+client2.scroll_window(21, -20)
+desktop.drain_messages()
+client2.drain_replies()
+puts(desktop.window_scroll_y(21))
+puts(client2.ack_count)
+
+client2.resize_window(21, 20, 20)
+desktop.drain_messages()
+client2.drain_replies()
+puts(client2.error_count)
+puts(client2.errors[0][1])
+puts(desktop.protocol_errors)
+
 puts(client2.disconnect())
 desktop.drain_messages()
 puts(desktop.client_count)

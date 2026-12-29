@@ -1818,3 +1818,39 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `docs/nexs31_agent_notes.md`, `README.md`, `DEVLOG.md` en v0.14.
   Non-claims : pas de transport inter-processus, pas d'ack de damage, pas de
   HAL S31/`esp-emu`, QEMU `virt` seulement.
+
+## NeXS31 — redimensionnement et défilement vertical des fenêtres (v0.15, 2026-12-29)
+
+- Nouveaux messages filaires c→s : id 18 `resize_window` (int id, int w, int h)
+  et id 19 `scroll_window` (int id, int dy) ; `NXMsg#resize_window`/
+  `#scroll_window`, méthodes `NXClient#resize_window(id,w,h)` et
+  `#scroll_window(id,dy)`. Le trailer de port expéditeur v0.13 s'applique.
+- `NXWindow` : `@scroll_y = 0`, `set_size(nw, nh)` refuse sous 60×56,
+  `scroll_y`/`scroll_by(dy)` (défilement vertical cumulé, borné à 0).
+  `NXDesktop` expose `window_w(id)`, `window_h(id)`, `window_scroll_y(id)` ;
+  `handle_resize_window` vérifie la géométrie (trop petit → `protocol_errors`
+  + `error` 422), marque l'ancien et le nouveau rectangle dirty puis ack ;
+  `handle_scroll_window` marque la fenêtre dirty, applique le delta puis ack ;
+  `dispatch_message` route les ids 18/19. `paint_window` dessine le corps à
+  `y + 18 - scroll_y` dans le clip du corps, le chrome garde sa mise en page.
+- `examples/nexs31_transport.nina` étendu (79 → **88 lignes**) : resize valide
+  90×70 (w/h/getter/ack 4), deux scrolls (+8 puis -20 → 0, ack 6), resize
+  invalide 20×20 → `error_count` 1, code 422, `protocol_errors` 4, puis
+  déconnexion. Compteurs : serveur 29 rx / 25 tx, client1 15 tx / 14 rx,
+  client2 12 tx / 11 rx. `tests/run_nexs31_transport.sh` mis à jour et lancé
+  aussi sur `examples/nexs31_window_ops.nina` (30 lignes) : peinture réelle
+  d'une GFXSurface 160×120, vérifie le rouge/vert/background avant et après
+  scroll +8 (ligne rouge clippée en y=29, fond corps 212 en y=33, vert en
+  y=45), le clamp à 0 (rouge restauré en y=33) et la croissance du corps
+  après resize 100×80 (y=80 devient fond corps 212).
+- Effet RV32 : transcript hôte/cible **200 lignes** sur `rv32ima/ilp32` et
+  `rv32imafc/ilp32f` ; transport 96 727 → **108 693 pas VM** ; desktop borné
+  340 545 → **340 971 pas VM** (+426, résumé et 8 hachages de frames
+  inchangés) ; `surf565` 872 → 882 pas ; `rv32_gfx` 1213/`22c8a912`,
+  `gfx565` 121/`1ef86d63`, golden CRCs hôte (dummy + cocoa) inchangés. ELF
+  test ≈ 697 Kio texte / ≈ 2.67 Mio BSS.
+- Docs : `lib/nexs31_wire.nina` (ids 18/19), `docs/nexs31.md`,
+  `docs/rv32_target.md` (transcript régénéré), `docs/nexs31_agent_notes.md`,
+  `README.md`, `DEVLOG.md` en v0.15. Non-claims : pas de transport
+  inter-processus, pas d'ack de damage, pas de HAL S31/`esp-emu`, QEMU `virt`
+  seulement.

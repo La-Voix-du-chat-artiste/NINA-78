@@ -265,6 +265,25 @@ class NXClient
     send_writer(wr, seq)
   end
 
+  def resize_window(id, w, h)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.resize_window, seq)
+    wr.put_int(id)
+    wr.put_int(w)
+    wr.put_int(h)
+    send_writer(wr, seq)
+  end
+
+  def scroll_window(id, dy)
+    seq = next_seq()
+    wr = NXWireWriter.new
+    wr.begin_message(@msg.scroll_window, seq)
+    wr.put_int(id)
+    wr.put_int(dy)
+    send_writer(wr, seq)
+  end
+
   def post_pointer(x, y, buttons)
     seq = next_seq()
     wr = NXWireWriter.new

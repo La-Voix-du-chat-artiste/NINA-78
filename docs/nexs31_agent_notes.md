@@ -1,12 +1,12 @@
-# NeXS31 — notes for future agents (v0.14 handoff)
+# NeXS31 — notes for future agents (v0.15 handoff)
 
 Status snapshot: `NeXS31` branch on top of NINA-78 master. Host implementation
 is complete through v0.3 (SDL3 window server + vector asset cache + Mach-shaped
 client/server transport); RV32 bare-metal target profile is complete through
-v0.14 (assembly kernels, Mach adapter, multi-client window server with
-disconnect cleanup, NINA `.nbc` VM running the real NeXS31 transport probe and
-the bounded desktop render in 340,545 VM steps with host-identical frame hashes
-under QEMU; both RGBA8888 and RGB565 present paths
+v0.15 (assembly kernels, Mach adapter, multi-client window server with
+disconnect cleanup + resize/scroll, NINA `.nbc` VM running the real NeXS31
+transport probe and the bounded desktop render in 340,971 VM steps with
+host-identical frame hashes under QEMU; both RGBA8888 and RGB565 present paths
 are routed through an `Rv32Surface` and the fill/blit/copy kernels; native
 NINA-visible surface builtins `surface_fill_rgba`/`surface_fill_rgb565`/
 `surface_blit_rgba`/`surface_blit_rgb565`/`surface_raster_poly`/
@@ -23,7 +23,7 @@ plan archive) for the *what/why*.
 | Host window server / display lists | `lib/nexs31.nina` (`NXCanvas`, `NXDList`, `NXWindow`, `NXDesktop`) |
 | Vector assets (host, SVG → `.nxv`) | `assets/svg/*.svg`, `tools/svg2nxv.py`, `assets/nxv/*.nxv` + `manifest.txt`, `lib/nexs31_assets.nina` (`NXBitmap`, `NXAsset`, `NXAssetCache`) |
 | Transport (host) | `src/mach.h`, `src/mach.c`, `lib/nexs31_wire.nina` (`NXMsg`, `NXWireWriter`, `NXWireReader`), `lib/nexs31_client.nina` (`NXClient`), `lib/nexs31_apps.nina` (`NXApps`), `lib/nexs31.nina` (server handlers) |
-| Demo / examples | `examples/nexs31_desktop.nina` (interactive + `--bounded 14`), `examples/nexs31_transport.nina` (headless 79-line probe, two clients + disconnect), `examples/nexs31_wire_fixture.nina` (82-byte `create_window` payload) |
+| Demo / examples | `examples/nexs31_desktop.nina` (interactive + `--bounded 14`), `examples/nexs31_transport.nina` (headless 88-line probe, two clients + disconnect + resize/scroll), `examples/nexs31_window_ops.nina` (30-line host headless resize/scroll paint probe), `examples/nexs31_wire_fixture.nina` (82-byte `create_window` payload) |
 | SDL3 host backend | `src/gfx_sdl.c`, `tests/native_gfx_sdl.c`, `docs/sdl_contracts.md` |
 | Native surface ops (host fallback) | `src/surface.h`, `src/surface.c`, `tests/unit/surface_test.c` (builtins in `src/builtins.c`, whitelist in `src/resolve.c`) |
 | RV32 target | `target/rv32/` (`start.S`, `link.ld`, `uart.c`, `string.c`, `compat/string.h`, `rv32_kernels.S`, `rv32_ref.c`, `rv32_int64.c`, `rv32_nbc.c`, `rv32_main.c`, `host_io.c`, `rv32.h`) |
@@ -50,7 +50,7 @@ sh tests/run_graphics_sdl.sh                    # dummy driver
 NINA_SDL_DRIVER=cocoa sh tests/run_graphics_sdl.sh   # real macOS window
 sh tests/run_nexs31.sh                          # golden frames + asset regen
 NINA_SDL_DRIVER=cocoa sh tests/run_nexs31.sh
-sh tests/run_nexs31_transport.sh                # 79-line transport probe + mach_test
+sh tests/run_nexs31_transport.sh                # 88-line transport probe + window ops + mach_test
 
 # RV32 target profile (requires zig, qemu-system-riscv32, python3, cc)
 sh tests/run_rv32.sh                            # or: make test-rv32
@@ -63,22 +63,24 @@ Expected highlights:
   ok, true, true`), 8 PPM dumps, golden `cksum`s `frame-0000.ppm` =
   `3165068560`, `frame-0007.ppm` = `27881232` (230415 bytes each), and
   `assets/nxv` reproducible from `assets/svg` via `svg2nxv.py --batch`.
-- `run_nexs31_transport.sh`: 79 probe lines; server 25 rx / 21 tx, client1
-  15 tx / 14 rx, client2 8 tx / 7 rx; also runs `mach_test` when present.
+- `run_nexs31_transport.sh`: 88 probe lines; server 29 rx / 25 tx, client1
+  15 tx / 14 rx, client2 12 tx / 11 rx; also runs the 30-line
+  `examples/nexs31_window_ops.nina` headless paint probe and `mach_test` when
+  present.
 - `run_rv32.sh`: `RV32 target checks: OK (rv32ima/ilp32 + rv32imafc/ilp32f
-  ELFs, 191 transcript lines, parity with host)`; builds and runs both ABIs
+  ELFs, 200 transcript lines, parity with host)`; builds and runs both ABIs
   under QEMU `virt`; compares target transcript bit-for-bit with host
   reference build (so the asm present/surface kernels are diffed against
   `rv32_ref_*`, including the 23 kernel parity cases: `fill.*`, `fill565.*`,
   `copy565.*`, `blit_rgba.*`, `blit_565.*`, `pack`, `poly.*`); checks `.nbc`
   outputs against host `NINA-78 run` for `rv32_sum` (`63`, 276 steps),
-  `rv32_objects` (12 lines, 213 steps), `nexs31_transport` (79 lines, 96727
+  `rv32_objects` (12 lines, 213 steps), `nexs31_transport` (88 lines, 108693
   steps), `rv32_gfx` (7 lines, 1213 steps), `rv32_gfx565` (7 lines, 121
-  steps) and `rv32_surface565` (19 lines, 872 steps); prints `gfx frames=1` /
+  steps) and `rv32_surface565` (19 lines, 882 steps); prints `gfx frames=1` /
   `gfx frame=0 hash=22c8a912` and `gfx565 frames=1` / `gfx565 frame=0
   hash=1ef86d63`; runs the embedded `nexs31_desktop.nbc` with
   `args()` = `["--bounded", "14"]` and requires the 11-line host summary
-  (`13, 8, false, 0, 1, 140, 88, false, ok, true, true`, 340,545 steps)
+  (`13, 8, false, 0, 1, 140, 88, false, ok, true, true`, 340,971 steps)
   plus the 8 frame hashes `f34ac82c 07530713 51226575 a243b7bb 727ffcb4
   e17e2d2c b2f548be 2352895c`; when the SDL build is present, dumps the host
   logical frames with `SDL_VIDEODRIVER=dummy` and re-hashes the PPM bytes
@@ -86,7 +88,8 @@ Expected highlights:
   (v0.9/v0.10) to 624,987 (v0.11, native text) to 335,760 (v0.12, native
   opaque `NXAsset#raster_rect`) to 339,790 (v0.13, per-request sender trailer
   in the multi-client transport) to 340,545 (v0.14, disconnect cleanup and
-  automatic disconnect from `NXClient#close`).
+  automatic disconnect from `NXClient#close`) to 340,971 (v0.15, resize/scroll
+  messages and body scroll offset in `paint_window`).
 
 ## Non-obvious constraints and pitfalls
 
@@ -130,14 +133,19 @@ Expected highlights:
   registry entry, hides its visible windows, sets owner slots to `-1`,
   recomputes focus and resets `@client_port`/`@client_name` to the last
   remaining client (or `-1`/`""`). A raw crash without disconnect still leaves
-  the entry until teardown. Host `src/mach.c` is in-process (16 ports, 16
-  services, 64 msgs, 32/port); target reuses the same file with
-  `target/rv32/compat/string.h`.
+  the entry until teardown. Message id 18 `resize_window` (body id + w + h)
+  enforces w >= 60, h >= 56 (else `protocol_errors` + error 422), marks old and
+  new rects dirty and acks; id 19 `scroll_window` (id + dy) updates
+  `NXWindow#scroll_y` (clamped >= 0) and acks; `paint_window` draws the body at
+  `y + 18 - scroll_y` inside the body clip. `examples/nexs31_window_ops.nina`
+  is the host paint check (scroll +8 clipping, clamp 0, resize growth). Host
+  `src/mach.c` is in-process (16 ports, 16 services, 64 msgs, 32/port); target
+  reuses the same file with `target/rv32/compat/string.h`.
 - **RV32 VM** (`target/rv32/rv32_nbc.c`): executes the host `NBC1` `.nbc`
   format; static VM state + 1 MiB heap reset per run (no GC); limits: 1024
   names / 64 classes / 512 methods / 40 locals per frame / call depth 32 /
   256 objects / 2048 array cap / 200M steps (bounded desktop render uses
-  340,545 VM steps; before v0.9 the per-pixel NINA fill loops took 56.2M).
+  340,971 VM steps; before v0.9 the per-pixel NINA fill loops took 56.2M).
   Rejected:
   contracts/old/result opcodes (host bytecode strips method contracts but
   `require` includes become PUSH_TRUE/POP), floats, decimals, hashes,
@@ -158,12 +166,12 @@ Expected highlights:
   `Rv32Bitmap`), RGB565 accepts any `pitch >= width*2`. `nbc_heap` and
   `nbc_gfx_out` are 4-byte aligned because the assembly blit uses word
   loads/stores on opaque RGBA pixels. BSS is ~2.67 MiB (1 MiB VM heap +
-  1.17 MiB GFX output buffer + stack/buffers), text ~678 KiB (the
+  1.17 MiB GFX output buffer + stack/buffers), text ~697 KiB (the
   `rv32_surface565` blob embeds the `nexs31` classes for `NXCanvas#text`; the
-  transport/desktop blobs grew with the v0.13/v0.14 multi-client and
-  disconnect support). Add embedded files in `tests/run_rv32.sh` if the VM
-  needs more.
-- **Native surface builtins (v0.9–v0.14)**: `surface_fill_rgba` and
+  transport/desktop blobs grew with the v0.13–v0.15 multi-client, disconnect
+  and resize/scroll support). Add embedded files in `tests/run_rv32.sh` if the
+  VM needs more.
+- **Native surface builtins (v0.9–v0.15)**: `surface_fill_rgba` and
   `surface_fill_rgb565` (12 args: bytes, stride, w, h, x, y, w, h, r, g, b,
   a; RGB565 ignores a and packs r5/g6/b5 little-endian), `surface_blit_rgba`/
   `surface_blit_rgb565` (14 args: dst bytes, stride, w, h, clip_x, clip_y,
@@ -237,7 +245,7 @@ Expected highlights:
 
 1. **Remaining NINA pixel path**: partially transparent `NXAsset#raster_rect`
    (`0 < a < 255`) and the text fallback still run as NINA loops (desktop is
-   now 340,545 VM steps; RGBA8888/RGB565 text and opaque rects are native
+   now 340,971 VM steps; RGBA8888/RGB565 text and opaque rects are native
    since v0.11/v0.12).
 2. **ESP32-S31 HAL backend** behind `Rv32Surface`/kernel ABI (fbdev, PPA,
    2D-DMA, LCD panel) when a Linux image or `esp-emu` is available; add
