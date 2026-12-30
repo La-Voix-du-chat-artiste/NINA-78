@@ -2080,3 +2080,46 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
 - **Prochaine étape proposée** : spike Phase 0 (WP local + plugin minimal +
   Regal `StuckApp` + projet Base44 dev avec 2 entités/RLS/1 fonction) avant
   tout plan de codage.
+
+## Stück — discovery v0.2 : WP replacement sur Regal + snippets façon WPCode + chat façon Base44 (branche `Stück`, 2026-12-30)
+
+- **Clarification de définition** : Stück n'est pas une intégration de
+  WordPress et Base44 ; c'est un **remplacement de WordPress construit sur
+  Regal/NINA-78**, composant trois piliers : **Stück Core** (pages/templates/
+  routing/assets/admin/auth/prévisualisation-publication/SEO, sans PHP ni
+  plugins WP), **Stück Snippets** (interaction façon WPCode : types `html`/
+  `css`/`js`/`nina`, placements head/body_start/body_end/content_before/
+  content_after/shortcode, conditions déclaratives, priorité, toggle actif,
+  révisions complètes, import/export, safe mode, validation, journal
+  d'erreurs) et **Stück Studio** (chat façon Base44 pour construire la partie
+  front : pages/templates/sections/snippets HTML/CSS/JS, diff/apply/preview/
+  publish/rollback). WordPress/WPCode et Base44 sont des **modèles de
+  référence**, pas des services intégrés ; NINA-78 reste la base des snippets.
+- **Architecture découverte** : `StueckApp < RegalApp` pour le site public +
+  admin/API ; arborescence `site/` canonique en fichiers (pages, templates,
+  snippets, revisions, assets, snapshots, config) ; worker séparé
+  (`stueck-worker`) pour les jobs Studio/LLM et la validation de snippets
+  (évite de bloquer le serveur Regal mono-thread et permet du polling sans
+  SSE/WebSocket) ; reverse proxy TLS ; `NINA78_TLS=1` optionnel plus tard.
+- **Lacunes NINA-78/Regal identifiées** : parseur de requête Regal (un seul
+  `tcp_read(65536)`, pas de Content-Length/chunked/multipart, header tronqué
+  au premier `:`, pas de cookies/URL decode), pas de JSON parse/serialize, pas
+  de sessions/auth/CSRF prêts, pas de client HTTP/SSE LLM, `require(path)`
+  dynamique sans déchargement de classes (rechargement snippet `nina` =
+  précompilation au boot ou restart-on-publish à tester en Phase 0), pas de
+  sandbox pour snippets non fiables, pas de cache/ETag/publish atomique.
+  Incréments proposés G1–G12 (builtins `json_*`, parseur HTTP, cookies/
+  sessions, etc. selon les règles du dépôt).
+- **Sécurité** : niveaux de confiance (snippets `nina` admin = privilégiés
+  comme le PHP de WPCode ; sorties chat = brouillon validé/prévisualisé/
+  publié par un admin, génération `nina` désactivée par défaut ; visiteurs =
+  lecture seule), garde-fous path traversal/XSS/CSRF/prompt injection/quotas
+  LLM/safe mode.
+- **Questions ouvertes** : kinds de snippets au MVP (`html`/`css`/`js` seuls
+  ou `nina` dès le MVP), confiance/exécution `nina`, provider LLM et worker
+  NINA-78 (W1) vs sidecar (W2), périmètre chat front-only, contenu (pages vs
+  blog/menus/uploads), stockage fichiers vs Property/Graph, auth mono-admin
+  vs multi-utilisateurs, priorité du spike Phase 0 (parseur/JSON, reload
+  `nina`, pipeline mock Studio).
+- **Non-claims** : aucun code Stück, UI admin, worker, dépendance WordPress/
+  Base44, builtin JSON/HTTP ou appel LLM ajouté ; NeXS31/RV32 inchangés.
