@@ -2050,3 +2050,33 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `DEVLOG.md` en v0.20. Non-claims inchangés : pas de redraw côté client,
   pas de transport inter-processus RV32, pas de HAL ESP32-S31/`esp-emu`,
   QEMU `virt` seulement.
+
+## Stück — première discovery : Regal + WordPress + Base44 autour des snippets NINA-78 (branche `Stück`, 2026-12-30)
+
+- **Branche** : `Stück` créée depuis `NeXS31` (`002f3bd`). Aucun changement de
+  code, de comportement NeXS31/RV32 ni de gates ; seul le document de discovery
+  est ajouté (`STUCK_DISCOVERY.md`, v0.1, 2026-12-30).
+- **Hypothèse de travail** : un « Stück » est un morceau de code NINA-78
+  versionné dans le dépôt NINA-78 (source + manifest + tests + démo CI),
+  servi en lecture seule par Regal (JSON/HTML générés au build, GET seulement,
+  sans parseur JSON dans NINA), présenté/éditorialisé par WordPress (CPT,
+  bloc dynamique/shortcode, cache transitoire + fallback, purge REST) et
+  entouré par Base44 (auth, entités soumissions/favoris/collections, RLS,
+  fonctions Deno, admin). Base44 n'exécute jamais de code utilisateur ;
+  Regal n'exécute que des snippets validés par CI.
+- **Contraintes relevées** : Regal = un acteur par connexion, Keep-alive 100,
+  un `tcp_read(65536)` par requête, pas de TLS applicatif (reverse proxy),
+  routage exact (pas de path params), pas de Hash/JSON/`require`, scheduler
+  coopératif mono-thread ; Base44 = hébergement SPA seulement (pas de SSR),
+  GitHub 2-way/export sur plan Builder+, fonctions 5 min / 128 Mo / 10 000
+  requêtes sortantes / chaîne 7, intégrations custom OpenAPI ≤ 30 endpoints ;
+  WordPress = plugin custom nécessaire (auto-hébergé ou Business+ sur WP.com),
+  Application Passwords + REST + HTTP API.
+- **Décisions demandées** : définition exacte du produit (curated + proposals
+  vs exécution live), WP auto-hébergé vs WP.com, qui porte l'UX connectée
+  (Pattern A WordPress-centré recommandé vs Pattern B Base44-centré), plan et
+  budget Base44, domaine ASCII `stueck` vs umlaut, source de vérité du
+  manifest, auth/SSO, conformité RGPD/licence des snippets.
+- **Prochaine étape proposée** : spike Phase 0 (WP local + plugin minimal +
+  Regal `StuckApp` + projet Base44 dev avec 2 entités/RLS/1 fonction) avant
+  tout plan de codage.

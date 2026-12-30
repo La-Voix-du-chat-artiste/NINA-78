@@ -106,6 +106,7 @@ yields. Honest caveats are documented, not hidden: `docs/limitations.md`.
 - `docs/rv32_target.md` — RV32 bare-metal target profile: hand-written RV32IMA fill/blit/copy/pack/polygon kernels, `src/mach.c` on RV32, NINA `.nbc` VM with classes/arrays/strings/Bytes/embedded assets/Mach/headless GFX (RGBA8888 and RGB565 present through `Rv32Surface` + `rv32_fill_rect`/`rv32_fill_rgb565`/`rv32_blit_rgba`/`rv32_copy_rgb565`) and native surface builtins (`surface_fill_*`/`surface_rect_rgba`/`surface_blit_*`/`surface_raster_poly`/`surface_text_rgba`/`surface_text_rgb565`/`surface_text_cells_rgba`/`surface_text_cells_rgb565`, `src/surface.c` host fallback) running the real NeXS31 transport probe, compositing present samples and the bounded desktop render (295,341 VM steps, per-window backing stores, 8 host-identical frame hashes) under QEMU `virt` (`target/rv32/`, `tests/run_rv32.sh`).
 - `docs/nexs31_agent_notes.md` — handoff notes for future agents (file map, build/gate commands, pitfalls, next steps).
 - `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md` — combined archive of the NeXS31 discovery (v1.1) and coding plan (v1).
+- `STUCK_DISCOVERY.md` — first discovery for **Stück** (branch `Stück`): composing WordPress (public/editorial) + Base44 (app/auth/admin) around NINA-78 snippets served read-only by Regal — layer constraints, ownership, interface drafts, security, phases, open questions.
 - `assets/NeXS31.png` — NeXS31 banner used at the top of this README.
 
 ## Build
