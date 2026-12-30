@@ -1,6 +1,6 @@
 # Discovery — Stück: a WordPress replacement on Regal, with WPCode-style snippets and a Base44-style frontend chat
 
-**Status:** v0.2 (first discovery, corrected framing) · 2026-12-30
+**Status:** v0.3 (first discovery + dedicated gaps companion) · 2026-12-30
 **Branch:** `Stück` (created from `NeXS31` @ `002f3bd`) · **Owner:** ChatArtiste
 **Input:** "What exactly is a Stück: a WP replacement on top of Regal, using
 NiNA/78 to create WPCode like interaction and a chat for building the front
@@ -9,6 +9,9 @@ part, like base44 will do"
 definition is clarified, maps the WordPress/WPCode and Base44 reference models
 to a Stück-specific design on NINA-78/Regal, and lists the gaps and decisions
 before any code is written. It is not a specification.
+**Companion:** `STUCK_GAPS_DISCOVERY.md` (v0.1) is the dedicated discovery on
+the NINA-78/Regal gaps summarized in §7 (verified source behavior, options,
+proposed builtin increments, Phase 0 experiments, decisions).
 
 > **v0.2 revision note.** v0.1 misread "WP + base44 composition" as an
 > integration of the actual WordPress and Base44 services. The clarification
@@ -25,6 +28,13 @@ before any code is written. It is not a specification.
 >   front-end artifacts managed, validated, stored and served by Stück on
 >   NINA-78/Regal. There is no PHP plugin layer, no WordPress database and no
 >   Base44 account required by Stück itself.
+>
+> **v0.3 revision note.** Added `STUCK_GAPS_DISCOVERY.md` with the deep dive
+> on the gaps and two capability corrections to v0.2 wording: current NINA-78
+> **has Hash** (CP-49, `docs/grammar.md` §9bis) and **has `require`**
+> (CP-74 top-level `require "path"` / runtime builtin; method-prologue clause
+> still refused). Regal's old spec/docs still mention "no Hash/no require"
+> because they predate those CPs; legacy Regal behavior/tests stay unchanged.
 >
 > **Naming:** brand/display `Stück`; ASCII `stueck` for directories, URLs,
 > package names and identifiers (macOS NFD vs Linux NFC normalisation and DNS
@@ -105,8 +115,9 @@ site tree and managed through the Stück admin, with:
     templates; JS/CSS as inline or linked assets);
   - `nina` is a server-side NINA-78 snippet (a class/view/partial loaded by
     NINA-78 and invoked while rendering a page or route) — the equivalent of
-    WPCode's PHP snippets, but written in NINA-78 (strict grammar, contracts,
-    no Hash/`for`/etc.);
+    WPCode's PHP snippets, but written in NINA-78 (strict grammar, contracts;
+    no `for`/`case`/`unless`; Hash and top-level `require` exist since
+    CP-49/CP-74);
 - `placement` / auto-insert location (see §5.2);
 - `conditions` (declarative rules, see §5.3);
 - `priority` (integer order), `active` (`0`/`1`), `author`, timestamps,
@@ -642,27 +653,30 @@ NINA-78/Regal.
 These are real gaps found in this repo; most need new builtins/tests following
 the project rules (add to `src/builtins.c` table + `src/resolve.c` whitelist;
 no allocation in `src/*.c` outside `arena.c`/`main.c` for `make check-alloc`;
-tests/golden/CLI; strict NINA grammar).
+tests/golden/CLI; strict NINA grammar). **Deep dive:** see
+`STUCK_GAPS_DISCOVERY.md` for verified source behavior, options, builtin API
+sketches and Phase 0 experiments for every row below.
 
 | # | Gap | Why Stück needs it | Proposed increment / decision |
 |---|---|---|---|
 | G1 | Regal request parser reads once (65 536 max), ignores `Content-Length`/chunked/multipart; header value truncates at `:` and keeps leading space; no query/cookie decode | admin POST/JSON API, auth forms, snippet save, Studio job POST, future uploads | extend Regal/Stück request parser or add builtins: read headers+body loop capped (e.g. 64 KiB MVP / larger later), trim header values, URL-decode query, cookie parser; keep `RegalApp` compatible; tests |
-| G2 | No JSON parser/serializer in NINA-78 (no Hash) | admin API responses/requests, Studio patch JSON, LLM API, manifest/export | add `json_*` builtins or a `Json` value/object representation (e.g. objects as array of key/value pairs like Regal headers); or keep JSON inside W2 worker and use line/Property protocol to Regal in Phase 0; design + C tests |
+| G2 | No JSON parser/serializer in NINA-78 (Hash exists CP-49; can represent JSON objects with String keys) | admin API responses/requests, Studio patch JSON, LLM API, manifest/export | add `json_parse`/`json_stringify` builtins mapping objects to Hash/arrays/scalars; or keep JSON inside W2 worker and use line/Property protocol to Regal in Phase 0; design + C tests (see GAPS §4) |
 | G3 | Sessions/auth/CSRF/cookies | admin login, roles, Studio/snippet auth | pure NINA + property store using existing `hash_password`/`verify_password`, `random_bytes_hex`, `token_compare`; cookie parsing from G1; CSRF token; PBKDF2 login blocks single thread (worker or accept) |
 | G4 | Outbound HTTP/TLS/SSE for LLM | Studio provider calls | `NINA78_TLS=1` has `tls_connect/read/write`; add HTTP/JSON helpers for W1, or use W2 sidecar/worker; separate process avoids blocking Regal; keep provider abstraction |
-| G5 | Dynamic `nina` snippet loading/reload | WPCode-like server snippets | test `require(path)` runtime in server mode; restart-on-publish/precompiled registry if classes can't unload; unique names; validation worker; safe mode |
+| G5 | Dynamic `nina` snippet loading/reload (`require` exists CP-74 but no class unload/replace; require-once keyed by path; actor-per-connection state) | WPCode-like server snippets | Phase 0 `require` lifecycle/live-reload experiments; boot-load + restart-on-publish (or precompiled registry); unique class names; validation worker; safe mode (see GAPS §7/§13) |
 | G6 | Template/substitution helpers | layout slots/render pages without new template language | use NINA-78 string concat/split or small helper builtins (`replace`/`join` if missing); freeze placeholder syntax; no external template engine |
 | G7 | Static file serving/security | assets/pages/snippets read from disk | `read_file` + strict path allowlist/`..` rejection; no serving `.meta`; MIME map; size cap; tests for traversal |
 | G8 | Media upload (multipart) | admin image uploads | defer; local/CLI assets in MVP; later add body loop + multipart/binary upload (G1) |
 | G9 | Caching/ETag/atomic publish | performance/safe publish | snapshot hash/cache map in NINA/worker; atomic dir swap; reverse proxy cache; invalidation on publish |
 | G10 | Jobs/queue | Studio/validation async | file/Property/Graph job records + worker process; polling API; lock/claim/retry; mock provider |
-| G11 | Validation tooling | snippet safety | NINA parse/compile smoke in worker; HTML/CSS/JS basic checks; step/time/memory budgets; safe mode + error log |
+| G11 | Validation tooling & isolation | snippet safety (actor crash through `actor_drain()`, 100k-step budget, no try/catch, no sandbox) | front-end snippets first; NINA parse/compile smoke in worker; runner process or admin-trusted + restart/safe mode; step/time/memory budgets; safe mode + error log (see GAPS §13) |
 | G12 | Admin UI assets | WPCode-like editor/Studio | server-rendered HTML + small local vanilla JS/CSS under `site/admin/` (or `stuck/admin/` static); no CDN; optional local syntax highlighter; test via curl/headless? |
 
 Also note existing NINA-78 constraints that shape Stück:
-- no `for`/`case`/`unless`/ternary/interpolation; no Hash; no regex; strict
-  grammar/contracts; `require` in method prologue unsupported; leading-zero
-  literals rejected;
+- no `for`/`case`/`unless`/ternary/interpolation; strict grammar/contracts;
+  regex absent; method-prologue `require` clause unsupported (top-level
+  `require`/builtin `require(path)` exist CP-74); Hash exists CP-49;
+  leading-zero literals rejected;
 - `make check-alloc`; library files classes only; new builtins in both tables;
 - Regal `RegalApp#handle` keep-alive cap 100 requests/connection; 64 KiB
   `SP_TCP_READ_MAX`; `tcp_write` loops; blocking connect/getaddrinfo;
@@ -866,18 +880,24 @@ Also note existing NINA-78 constraints that shape Stück:
   65536)` per request; header split on `:` truncates value and keeps leading
   space; keep-alive up to 100 requests; `dispatch` exact-match routes;
   `write_response` writes status/reason/Content-Length/headers/body.
-- `docs/regal_spec.md` — Regal contract/limits (no Hash, no `require`
-  concatenation note, blocking sockets, keep-alive CP-55, MVC CP-58).
+- `docs/regal_spec.md` — Regal contract/limits (predates CP-49/CP-74: still
+  says no Hash/no `require`; blocking sockets, keep-alive CP-55, MVC CP-58).
+  Current Hash/`require` support verified in `docs/grammar.md` §9bis/CP-74
+  and `src/hash.c`/`src/eval.c`; see `STUCK_GAPS_DISCOVERY.md` §1.
 - `DISCOVERY.md` §17–19, §27 — REGAL, `NINA-78 compile` standalone binary
   (CP-32, ~148 KB measured CP-33), Regal performance/MVC.
-- `docs/grammar.md` — strict grammar (no Hash/`for`/`case`/`unless`/ternary/
-  interpolation; `require "file"` in method prologue refused), contracts,
-  `lib/gfx.nina` loaded with `require "lib/gfx.nina"`, Property/Graph APIs.
+- `docs/grammar.md` — strict grammar (no `for`/`case`/`unless`/ternary/
+  interpolation; Hash §9bis CP-49; top-level `require "path"` CP-74;
+  method-prologue `require "file"` refused), contracts, `lib/gfx.nina` loaded
+  with `require "lib/gfx.nina"`, Property/Graph APIs.
 - `src/builtins.c` / `src/resolve.c` — builtin inventory: tcp_*, optional
   tls_* (`NINA78_TLS=1`), hash_password/verify_password (PBKDF2 600k),
-  random_bytes_hex, token_compare, base64, sha256, read_file/write_file/
+  random_bytes_hex, token_compare, base64_decode, sha256, read_file/write_file/
   list_dir, Property, Graph, actors/actor_fork, hot_restart, shutdown, require
-  builtin; no JSON builtin, no multipart/cookie helpers.
+  builtin, Hash; no JSON builtin, no base64_encode/url_decode, no
+  multipart/cookie helpers, no mkdir/rename/remove/atomic-write builtins.
+- `STUCK_GAPS_DISCOVERY.md` — dedicated gap discovery (verified behaviors,
+  options, proposed builtins I1–I8, Phase 0 experiments E1–E10).
 - `docs/nexs31.md` / `docs/rv32_target.md` — independent RV32/NeXS31 profile;
   not touched by Stück.
 
@@ -912,10 +932,10 @@ Also note existing NINA-78 constraints that shape Stück:
 
 ## 14. Non-claims
 
-This corrected first discovery does **not** add Stück code, admin UI, snippet
-runtime, Studio worker, WordPress/PHP integration, Base44 dependency, JSON/
-HTTP builtins or LLM provider calls. It records the clarified product
-definition (WordPress replacement on Regal + WPCode-style snippets +
-Base44-style frontend chat, with NINA-78 as snippet base), the reference-model
-mapping, architectural constraints, gaps and the decisions/Phase 0 spike
-needed before a coding plan.
+This corrected first discovery (and its `STUCK_GAPS_DISCOVERY.md` companion)
+does **not** add Stück code, admin UI, snippet runtime, Studio worker,
+WordPress/PHP integration, Base44 dependency, JSON/HTTP builtins or LLM
+provider calls. It records the clarified product definition (WordPress
+replacement on Regal + WPCode-style snippets + Base44-style frontend chat,
+with NINA-78 as snippet base), the reference-model mapping, architectural
+constraints, gaps and the decisions/Phase 0 spike needed before a coding plan.

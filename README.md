@@ -107,6 +107,7 @@ yields. Honest caveats are documented, not hidden: `docs/limitations.md`.
 - `docs/nexs31_agent_notes.md` — handoff notes for future agents (file map, build/gate commands, pitfalls, next steps).
 - `plans/NEXS31_DISCOVERY_AND_CODING_PLAN.md` — combined archive of the NeXS31 discovery (v1.1) and coding plan (v1).
 - `STUCK_DISCOVERY.md` — first discovery for **Stück** (branch `Stück`): a WordPress replacement built on Regal/NINA-78, with WPCode-like snippet management (`html`/`css`/`js`/`nina` snippets, placements, conditions, revisions, safe mode) and a Base44-like chat (Stück Studio) for building the front end; WordPress and Base44 are reference models, not dependencies — layer constraints, gaps, security, phases, open questions.
+- `STUCK_GAPS_DISCOVERY.md` — dedicated gap discovery for Stück: verified NINA-78/Regal constraints (request parser/65 536-byte read, JSON, sessions/cookies/CSRF, HTTP/TLS/LLM client, `require` reload, snippet isolation/step budget/crash propagation, media upload, snapshots/cache/atomic publish, jobs), capability corrections (Hash CP-49, `require` CP-74, optional TLS CP-82), proposed builtins I1–I8 and Phase 0 experiments E1–E10.
 - `assets/NeXS31.png` — NeXS31 banner used at the top of this README.
 
 ## Build

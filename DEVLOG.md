@@ -2123,3 +2123,39 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `nina`, pipeline mock Studio).
 - **Non-claims** : aucun code Stück, UI admin, worker, dépendance WordPress/
   Base44, builtin JSON/HTTP ou appel LLM ajouté ; NeXS31/RV32 inchangés.
+
+## Stück — discovery dédiée aux lacunes NINA-78/Regal (branche `Stück`, 2026-12-30)
+
+- **Nouveau document** : `STUCK_GAPS_DISCOVERY.md` (v0.1), découverte dédiée
+  sur les lacunes listées dans `STUCK_DISCOVERY.md` §7 ; `STUCK_DISCOVERY.md`
+  passe en v0.3 (lien + corrections de capacités), README mis à jour.
+- **Corrections de capacités vérifiées dans le code** : NINA-78 a déjà `Hash`
+  (CP-49, `docs/grammar.md` §9bis, `src/hash.c`) et `require` au top-level +
+  builtin runtime `require(path)` (CP-74, `src/eval.c`/`src/codegen.c` ; la
+  clause `require` de prologue de méthode reste refusée) ; TLS optionnel
+  `NINA78_TLS=1` avec vérification certificat/hostname TLS 1.2+ (CP-82) ;
+  crypto (PBKDF2 600k, CSPRNG hex, `token_compare`), I/O fichier binaire,
+  Property/Graph existent. Les anciennes mentions « no Hash / no require »
+  de `docs/regal_spec.md`/grammaire sont du drift pré-CP-49/CP-74.
+- **Constat structurel majeur** : Regal spawne un acteur par connexion TCP
+  (VM/arène/ivars par connexion, pas d'état partagé) ; pas d'exceptions/
+  try-catch ; un crash d'acteur ou dépassement de `SP_ACTOR_STEP_BUDGET`
+  (100 000 pas/message) se propage via `actor_drain()` et peut tuer la boucle
+  `RegalServer#serve`. Sessions/jobs/cache doivent vivre en fichiers/worker
+  externe ; les snippets `nina` exigent boot-load + restart-on-publish ou un
+  runner séparé (ou MVP front-end seulement).
+- **Analyse par lacune** : G1 parseur HTTP Regal (un `tcp_read(65536)`,
+  header tronqué au `:`, pas de Content-Length/chunked/multipart, statuts
+  limités) ; G2 JSON absent (design `json_parse`/`json_stringify` sur Hash) ;
+  G3 cookies/URL/base64_encode/auth (PBKDF2 bloquant, rate-limit/worker) ;
+  G4 client HTTP/TLS LLM (TLS existe, manque framing/timeouts/SSE/worker
+  W1 vs W2 sidecar) ; G5 `require` require-once/classes non déchargeables
+  (restart ou registre boot) ; G6 helpers de chaînes/assemblage ; G7
+  fichiers (pas de mkdir/rename/remove/atomic_write/fsync) ; G8 upload média
+  (reporter, raw-body PUT plus tard) ; G9 pas d'état partagé entre acteurs,
+  ETag/304/publish par pointeur + snapshots atomiques ; G10 file de jobs
+  fichier + worker ; G11 isolation snippets (crash/step budget/sandbox ;
+  front-end d'abord) ; G12 UI admin/preview. Incréments proposés I1–I8 et
+  expériences Phase 0 E1–E10, décisions §17.
+- **Non-claims** : aucun code/builtin/test/worker ajouté ; NeXS31/RV32 et
+  gates inchangés.
