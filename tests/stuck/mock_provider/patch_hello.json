@@ -1,0 +1,16 @@
+{
+  "id": "mock-1",
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"summary\": \"Update hello page and site CSS\", \"operations\": [{\"op\": \"update\", \"path\": \"pages/hello.html\", \"content\": \"<h1>Hello Studio</h1>\\n<p>Edited by Studio.</p>\\n<p>[[stueck:shortcode-badge]]</p>\\n\"}, {\"op\": \"update\", \"path\": \"snippets/site-css.css\", \"content\": \"body { background: #eeeeee; }\\n\"}]}"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 100,
+    "completion_tokens": 50,
+    "total_tokens": 150
+  }
+}

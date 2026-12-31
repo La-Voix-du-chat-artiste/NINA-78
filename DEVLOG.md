@@ -2482,3 +2482,57 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   TCP response chunks instead of a single `tcp_read`, making
   `tests/run_regal_ka.sh` deterministic (head/body are written separately by
   Regal).
+
+## M4 — Stück Studio (2026-12-31)
+
+- **Runtime builtin** (`src/builtins.c`, `src/resolve.c`, `docs/grammar.md`):
+  `sleep_ms(ms)` bounded 0..3600000 ms (worker poll/backoff + mock timeout
+  tests); golden `tests/golden/core_sleep.rb`; `check-alloc` clean.
+- **Job protocol/worker** (`stuck/lib/stueck_studio.nina`,
+  `stuck/lib/stueck_worker.nina`, `stuck/worker.nina`):
+  - jobs under `state/jobs/`: create `.req` (atomic, random `job_<hex>`),
+    quota per UTC day (`state/studio/quota/day-<n>.json`, lock + env
+    `STUECK_STUDIO_DAILY_JOBS`), history `state/studio/history.jsonl`;
+    worker claims via atomic `rename(req, run)`, checks `.cancel`,
+    enforces `STUECK_WORKER_TIMEOUT_MS`, writes `.res` atomically then
+    `.done` last, `.err` on failure/error, removes req/run; stale `.run`
+    recovery (`STUECK_WORKER_STALE_SEC`), worker log/usage counters,
+    `STUECK_WORKER_ONCE=1`/`STUECK_WORKER_MAX_JOBS` for supervisor/tests.
+  - provider adapter: mock fixture mode (`STUECK_AI_MOCK_FILE` /
+    `STUECK_AI_MOCK`, no network) and non-streaming OpenAI-compatible HTTP
+    `POST` via `http_request` (`STUECK_AI_BASE_URL`, `STUECK_AI_MODEL`,
+    `STUECK_AI_API_KEY` Bearer, TLS build for https); bounded/delimited site
+    context (pages/templates/snippets only, no state/sessions/secrets),
+    previous turns; parses direct patch, `{"patch":...}`, or
+    `choices[0].message.content` JSON with markdown fence stripping;
+    usage/token metadata in `.res.meta` + daily usage file; API key never
+    logged/stored.
+- **Patch/workspace/preview/publish/rollback** (`StueckStudio`,
+  `StueckStore` studio preview tokens, `StueckPages`/`StueckSnippets`
+  helpers): strict allowlist (`pages/`, `templates/`, `snippets/` json/html/
+  css/js; rejects `..`, absolute, state/config, nina, >32 ops, duplicate,
+  size caps); apply validates-all then writes workspace
+  `state/drafts/ws_<hex>/` (`meta.json` + `files/...`); selected_paths
+  subset; preview token 256-bit hashed/expiry/revoke, `/preview/<token>/`
+  page overlay workspace pages/templates/snippets, CSP sandbox/no-store/
+  noindex/no cookie; publish validates pages/templates/snippets then under
+  `publish.lock` writes one snapshot (writes+deletes, manifest, CURRENT,
+  history) + validates/saves snippet docs/deletes, audits studio_publish;
+  rollback via existing snapshot rollback (documented snippet rollback
+  limitation: snippet edits revert via snippet revisions).
+- **Admin UI/API**: `stuck/admin/studio.js`, `/admin/studio` page
+  (`studio_html`), dashboard link, CSP-safe chat/prompt/poll/patch view/
+  apply/new draft/preview iframe sandbox/publish/rollback/quota/error UI;
+  APIs `/admin/api/studio/{quota,jobs,jobs/<id>,jobs/<id>/cancel,apply,
+  drafts/<id>,preview,preview/revoke,publish}`; existing rollback endpoint;
+  auth/CSRF/Origin enforced.
+- **Tests/fixtures/docs**: `tests/stuck/mock_provider/*.json`,
+  `tests/stuck/contracts/studio_{probe,precondition}.nina`,
+  `tests/run_stuck_studio.sh` (M4 gate, mock provider end-to-end with
+  no network, compiled worker `--contracts=all`, quota separate server),
+  `docs/stuck.md` M4 sections/env/API/layout/limits,
+  `docs/stuck_contracts.md` v0.4 coverage table, README/DEVLOG.
+- **Non-claims**: `nina` snippets still disabled (M3.4 gate); worker MVP
+  once/supervisor loop (no streaming/leases); preview/publish use current
+  snapshot + workspace overlay; snapshot rollback restores pages/templates
+  only; request body cap 64 KiB still bounds single-op content over HTTP.

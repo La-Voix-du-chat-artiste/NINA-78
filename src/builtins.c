@@ -1894,6 +1894,27 @@ static bool fn_clock_ms(SpBuiltinCtx *x)
     return true;
 }
 
+/* Stück M4 : sleep_ms(ms) -> nil : suspend le thread courant (0..3600000 ms). */
+static bool fn_sleep_ms(SpBuiltinCtx *x)
+{
+    int64_t ms = 0;
+    struct timespec req;
+    struct timespec rem;
+
+    if (!sp_value_as_int(x->args[0], &ms) || ms < 0 || ms > 3600000) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "sleep_ms attend une duree entiere 0..3600000");
+        return false;
+    }
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)((ms % 1000) * 1000000);
+    while (nanosleep(&req, &rem) != 0 && errno == EINTR) {
+        req = rem;
+    }
+    *x->out = sp_value_nil();
+    return true;
+}
+
 /* NINAPS : time_now() -> entier : secondes epoch UTC (CLOCK_REALTIME). */
 static bool fn_time_now(SpBuiltinCtx *x)
 {
@@ -10217,6 +10238,7 @@ static const SpBuiltinInfo k_builtins[] = {
     { "tcp_peer_addr", 13, SP_RECV_NONE, 1, 1, fn_tcp_peer_addr, NULL },
     { "shutdown",      8,  SP_RECV_NONE, 0, 0, fn_shutdown,      NULL },
     { "time_now",      8,  SP_RECV_NONE, 0, 0, fn_time_now,      NULL },
+    { "sleep_ms",      8,  SP_RECV_NONE, 1, 1, fn_sleep_ms,      NULL },
     { "file_lock",     9,  SP_RECV_NONE, 1, 1, fn_file_lock,     NULL },
     { "file_unlock",  11,  SP_RECV_NONE, 1, 1, fn_file_unlock,   NULL },
     { "hot_restart",   11, SP_RECV_NONE, 0, 0, fn_hot_restart,   NULL },

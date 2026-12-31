@@ -1,7 +1,8 @@
-# Stück — runtime, admin and operations (M2 Core + M3 Snippets)
+# Stück — runtime, admin and operations (M2 Core + M3 Snippets + M4 Studio)
 
-**Status:** M2 Stück Core and M3 Stück Snippets (front-end `html`/`css`/
-`js`) implemented on branch `Stück`; M4 Studio is the next milestone; `nina`
+**Status:** M2 Stück Core, M3 Stück Snippets (front-end `html`/`css`/`js`)
+and M4 Stück Studio (jobs/worker/patch workspace/preview/publish/rollback)
+implemented on branch `Stück`; M5 hardening/deployment is next; `nina`
 snippets remain gated (M3.4 non-claim). See `plans/STUCK_CODING_PLAN.md`.
 **Reference model:** WordPress replacement on Regal/NINA-78, self-contained
 (no WordPress/WPCode/Base44 dependency).
@@ -45,7 +46,19 @@ start them from the repository/runtime root.
 | `STUECK_SESSION_TTL` | `3600` | Session lifetime seconds |
 | `STUECK_COOKIE_SECURE` | `0`/unset | `1` adds `Secure` to `stueck_session` cookie (set behind HTTPS/proxy) |
 | `STUECK_SAFE_MODE` | `0`/unset | `1` disables all snippet injection while site/admin stay up (also toggleable in admin API, persisted at `state/safe_mode`) |
-| `NINA78_HTTP_CA` | unset | CA file override for `http_request` HTTPS (worker, M4) |
+| `STUECK_STUDIO_DAILY_JOBS` | `50` | Max Studio jobs created per UTC day (1..10000, `state/studio/quota/day-<n>.json`) |
+| `STUECK_STUDIO_PREVIEW_TTL` | `900` | Studio draft preview token TTL seconds (1..86400) |
+| `STUECK_WORKER_TIMEOUT_MS` | `15000` | Worker wall-clock/provider timeout per job (1..3600000) |
+| `STUECK_WORKER_STALE_SEC` | `300` | Stale `.run` recovery threshold seconds |
+| `STUECK_WORKER_ONCE` | `0`/unset | `1`: drain currently queued jobs then exit (tests/supervisor loops) |
+| `STUECK_WORKER_MAX_JOBS` | `0` | `0` unlimited; stop after N processed jobs |
+| `STUECK_WORKER_POLL_MS` | `100` | Idle worker poll sleep (0..60000) |
+| `STUECK_AI_BASE_URL` | unset | Full OpenAI-compatible HTTP(S) endpoint for worker provider calls (`POST` JSON, non-streaming) |
+| `STUECK_AI_MODEL` | `stueck-model` | Model name sent to provider |
+| `STUECK_AI_API_KEY` | unset | Bearer token sent to provider; never logged or returned |
+| `STUECK_AI_MOCK_FILE` / `STUECK_AI_MOCK` | unset | Path to deterministic provider fixture JSON (no network); mock mode |
+| `STUECK_AI_MOCK_DELAY_MS` | `0` | Mock provider artificial delay (timeout tests) |
+| `NINA78_HTTP_CA` | unset | CA file override for `http_request` HTTPS (worker provider adapter) |
 
 Routes and admin API use `http://127.0.0.1:18081` in local tests. In
 production put Stück behind a TLS reverse proxy (Caddy template in M5),
@@ -61,9 +74,10 @@ set `STUECK_COOKIE_SECURE=1`, and allowlist `/admin`.
 | `/sitemap.xml` | GET/HEAD | XML sitemap of current snapshot pages |
 | `/robots.txt` | GET/HEAD | Config `robots` or default with `Sitemap:` |
 | `/assets/<path>` | GET/HEAD | File in `site/assets/`, traversal/realpath checked, MIME + ETag |
-| `/preview/<token>/<path>` | GET/HEAD | Read-only draft preview, 256-bit token hashed with expiry (15 min), CSP sandbox, no-store, noindex, no admin cookie |
+| `/preview/<token>/<path>` | GET/HEAD | Read-only preview (page draft or Studio workspace), 256-bit token hashed with expiry (15 min, revocable), CSP sandbox, no-store, noindex, no admin cookie |
 | `/admin/login` | GET/POST | Login form or JSON/form credentials, rate-limited |
 | `/admin` | GET | Dashboard shell (auth cookie required, else 303 to login); links Pages/Snippets/Studio/Settings/Safe mode; CSP |
+| `/admin/studio` | GET | Stück Studio UI (auth required, else 303 login); prompt/conversation, patch proposal, apply/preview iframe/publish/rollback, quota/errors; CSP `self` |
 | `/admin/logout` | POST | CSRF + Origin checked; destroys session, clears cookie |
 | `/admin/assets/admin.css`, `admin.js` | GET/HEAD | Local admin static assets (no CDN) |
 | `/admin/api/…` | GET/POST/DELETE | JSON API, session cookie required; mutations require `X-CSRF-Token` and Origin check |
@@ -174,6 +188,126 @@ restore, draft preview, export/import textareas, error log, safe-mode
 toggle). `stuck/admin/admin.js` uses only same-origin fetch with the CSRF
 meta token.
 
+## 2ter. Stück Studio (M4)
+
+### Jobs and worker protocol
+
+Jobs are files under `STUECK_DATA/state/jobs/`:
+
+1. `POST /admin/api/studio/jobs` validates prompt (≤ 4000 bytes), optional
+   bounded `conversation` (≤ 20 turns, role `user|assistant`, total ≤ 4×
+   prompt cap), takes one per-day quota unit atomically, writes
+   `<job_id>.req` JSON (`id`, `prompt`, `conversation`, `created_at`,
+   `author`, `model`) and appends a line to `state/studio/history.jsonl`.
+2. Worker (`stuck/worker.nina`, `StuckWorker`) claims with atomic
+   `rename(<id>.req, <id>.run)` (single-winner; multi-worker safe), checks
+   `<id>.cancel`, enforces `STUECK_WORKER_TIMEOUT_MS`, and writes
+   `<id>.res` atomically (temp + rename) then `<id>.done` last. Failures
+   write `<id>.err` JSON `{"ok":false,"error":...}`. `.req`/`.run` are
+   removed after completion. Status derivation: `.done`+`.res` → `done`;
+   `.err` → `error` or `cancelled` (if error `cancelled`); `.cancel` →
+   `cancelled`; `.run` → `running`; `.req` → `queued`.
+3. Stale `.run` recovery: on worker start, `.run` files without `.err`/
+   `.done` are recovered to `.err` with `cancelled` (if `.cancel`) or
+   `stale_run_recovered` when older than `STUECK_WORKER_STALE_SEC` (or
+   unreadable). Worker logs `state/studio/worker.log`; jobs/usage counters
+   are `state/studio/quota/day-<n>.json` and `state/studio/usage/day-<n>.json`.
+4. `GET /admin/api/studio/jobs/<id>` returns `{"ok":true,"id","status",
+   "result": <raw parsed .res/.err or null>}`. No auto-publish: a done job
+   is only a proposal until explicitly applied/published.
+5. `stuck/worker.nina` supports `STUECK_WORKER_ONCE=1` (drain then exit) and
+   `STUECK_WORKER_MAX_JOBS=N`; production runs it under a supervisor
+   (`Restart=always`, e.g. systemd) to restart after crashes.
+
+### Provider adapter
+
+`StueckWorker` builds a bounded OpenAI-compatible request
+(`{"model", "messages":[system,user], "stream":false}`) with a site context
+(snapshot page slugs/titles/descriptions, template names, live snippet
+metadata) capped at 12 KiB, previous conversation turns, and the user
+prompt. Site context is explicitly delimited as untrusted data and never
+includes `state/`, sessions, previews, password hashes or API keys. The
+model is instructed to return only a JSON patch object.
+
+- **Mock mode** (`STUECK_AI_MOCK_FILE`/`STUECK_AI_MOCK`): read a fixture JSON
+  file (direct patch object, `{"patch":...}`, or OpenAI-like
+  `choices[0].message.content` with optional markdown fences). No network;
+  used by tests.
+- **HTTP mode** (`STUECK_AI_BASE_URL`): non-streaming `POST` JSON via
+  `http_request` with `Authorization: Bearer` when `STUECK_AI_API_KEY` is
+  set, timeout bounded by the job deadline. `https://` needs the
+  `NINA78_TLS=1` build and certificate verification (`NINA78_HTTP_CA`
+  override available); without TLS the request returns a `provider_error`
+  (`tls` detail). Provider errors/status/non-JSON responses become `.err`
+  codes (`provider_unconfigured`, `provider_error`, `provider_http`,
+  `bad_provider_response`, `bad_patch_json`, `bad_patch_shape`).
+- `.res` records `{ok, summary, operations, meta:{job_id, provider, model,
+  usage, prompt_chars, response_chars, duration_ms}}`; provider `usage`
+  tokens (or zeroes when absent) are accumulated in the daily usage file.
+  API keys and full prompts are not written to worker logs/audit.
+
+### Patch schema, workspace drafts, preview, publish/rollback
+
+Patch: `{"summary": string, "operations": [{"op":
+"create|update|delete", "path": "...", "content": string}]}`.
+
+- Allowlisted roots only: `pages/<slug>.json|.html`,
+  `templates/<name>.html`, `snippets/<slug>.json|.html|.css|.js`. Rejected:
+  absolute paths, `..`, backslashes/NUL, extra path segments, `state/`,
+  `config.json`, `snippets/*.nina` (`nina_snippet_rejected`), unknown roots/
+  extensions, > 32 operations, duplicate paths, > 1 MiB per op, > 2 MiB
+  total. Content body is still capped by the HTTP request limit (64 KiB).
+- `POST /admin/api/studio/apply` accepts `{"job_id", "selected_paths"?,
+  "draft_id"?}` (or explicit `{"summary","operations","selected_paths"?,
+  "draft_id"?}` for direct patches/tests). It validates everything before
+  writing, then creates/reuses a workspace `state/drafts/<ws_id>/` with
+  `meta.json` (`files`, `deletes`, summary, job id, base rev, status) and
+  `files/<allowlisted path>`; selected operations only mutate the draft.
+  Failed validation returns 400/413 and leaves live and workspace untouched.
+- Studio preview: `POST /admin/api/studio/preview {"draft_id","slug"?}`
+  returns a 256-bit token (only SHA-256 stored in `state/previews/`), URL
+  `/preview/<token>/` or `/preview/<token>/<slug>`, expiry (default 900 s).
+  `GET /preview/<token>/<slug>` renders a read-only page with workspace
+  overlay for pages/templates/snippets (only `/` or `/<valid-slug>`
+  accepted; traversal/non-allowlisted paths 404), headers `Cache-Control:
+  no-store`, `X-Robots-Tag: noindex`, CSP `sandbox` + `frame-ancestors
+  'self'`, no admin cookie/context. `POST
+  /admin/api/studio/preview/revoke {"token"}` revokes explicitly; expired
+  tokens are deleted on lookup.
+- `POST /admin/api/studio/publish {"draft_id"}` validates all workspace
+  page meta/html, template HTML and snippet docs (code-only snippet edits
+  reuse live metadata; `kind: nina` rejected), then under short
+  `state/publish.lock`: creates one new snapshot (copies current, applies
+  workspace page/template writes and deletes, writes manifest, atomically
+  updates `CURRENT`/history), saves/deletes validated snippets live, audits
+  `studio_publish`, marks workspace published. Any validation error returns
+  400 with `errors` and writes nothing.
+- Rollback: existing `POST /admin/api/rollback {}` atomically points
+  `CURRENT` to the previous snapshot, restoring published pages/templates;
+  snippet live files are reverted through snippet revision restore (a
+  snapshot rollback does not undo snippet edits — documented limitation).
+
+### Studio admin API additions (all admin-session protected; POST/DELETE need CSRF/Origin)
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/admin/api/studio/quota` | GET | `{ok, quota:{day,used,limit,remaining}}` |
+| `/admin/api/studio/jobs` | GET/POST | List jobs / create job `{prompt, conversation?}` (429 `quota_exceeded`) |
+| `/admin/api/studio/jobs/<id>` | GET | Poll job status + pass-through result/error |
+| `/admin/api/studio/jobs/<id>/cancel` | POST | Write `.cancel` marker; returns cancelled/finished status |
+| `/admin/api/studio/apply` | POST | Validate + apply job/selected ops to workspace draft |
+| `/admin/api/studio/drafts/<id>` | GET | Workspace metadata + files content |
+| `/admin/api/studio/preview` | POST | Create Studio preview token/url |
+| `/admin/api/studio/preview/revoke` | POST | Revoke preview token |
+| `/admin/api/studio/publish` | POST | Validate + atomic publish workspace |
+| `/admin/api/rollback` | POST | Existing snapshot rollback (previous or explicit `{rev}`) |
+
+`/admin/studio` serves a local CSP-safe UI (`stuck/admin/studio.js`):
+prompt textarea/chat display, job polling with CSRF header, proposed patch
+list/content (rendered with `textContent`, never `innerHTML`), apply/new
+draft, preview iframe (`sandbox="allow-same-origin"`), publish/rollback,
+quota and error/status regions. Dashboard links to `/admin/studio`.
+
 ## 3. Admin API
 
 All `/admin/api/*` require the `stueck_session` cookie (`HttpOnly;
@@ -226,6 +360,14 @@ site/
     previews/<sha256(token)>.json     # slug, created, expires (mode 0600)
     safe_mode                         # "0\n" / "1\n" (admin toggle)
     snippet_errors.log                # rejected snippet saves (append-only)
+    jobs/<job_id>.req|.run|.res|.done|.err|.cancel  # Studio job protocol
+    studio/history.jsonl              # job prompt/conversation history lines
+    studio/worker.log                 # worker start/recovery/done/error log
+    studio/quota/day-<n>.json         # per-UTC-day job quota counter (mode 0600)
+    studio/usage/day-<n>.json         # per-UTC-day jobs/requests/token usage
+    studio/apply.lock, quota.lock, usage.lock # short file locks
+    drafts/<ws_id>/meta.json          # Studio workspace metadata
+    drafts/<ws_id>/files/<root>/...   # overlay pages/templates/snippets
 ```
 
 On first boot (`CURRENT` missing), the server copies seed pages/templates/
@@ -296,19 +438,26 @@ curl -sS -b tmp/cookies.txt -H "X-CSRF-Token: $CSRF" \
   env safe mode, security (auth/CSRF/Origin/traversal), compiled
   `--contracts=all` smoke, `StueckSnippets` contract probe parity and
   precondition fixture.
+- `sh tests/run_stuck_studio.sh` — M4 gate: Studio UI/static/auth, prompt/
+  conversation/quota validation, cancel/queued, mock provider job flow,
+  apply/workspace/preview tokens/expiry/revoke/publish/rollback, selected
+  ops, malicious paths/oversize/nina rejection, failed validation keeps
+  live untouched, worker provider errors/timeout/unconfigured/stale
+  recovery, compiled worker `--contracts=all`, separate quota server,
+  `StueckStudio`/`StueckWorker` contract probe parity + precondition.
 - `sh tests/run_stuck_contracts.sh` — D13 coverage audit, interpreter and
   compiled `--contracts=all`/`--contracts=off` parity, precondition and
   invariant violation fixtures.
 - Existing gates: `make test`, `make test-asan`, `sh tests/run_regal.sh`,
   `sh tests/run_regal_mvc.sh`, `sh tests/run_regal_ka.sh`.
 
-## 7. Limits and non-claims (M2/M3)
+## 7. Limits and non-claims (M2/M3/M4)
 
 - Login verification currently runs `verify_password` inside the
   connection actor. With the production 600k-iteration hash this blocks
   the single-threaded server for ~1 s per attempt (Phase 0 E5); tests use
   a 10k-iteration fixture. Moving auth verification to a dedicated
-  worker/auth job remains required before production hardening (M4/S5);
+  worker/auth job remains required before production hardening (S5);
   reverse-proxy rate limiting is mandatory until then.
 - Rate limits are best-effort approximate per-IP counters; no exact
   global quota.
@@ -333,8 +482,22 @@ curl -sS -b tmp/cookies.txt -H "X-CSRF-Token: $CSRF" \
   parser; HTML `<script>` only warns (authoring trust: admin only).
 - Import/export bundles embed code in the JSON (`{meta, code}`); no zip/
   multipart archive transport in M3.
-- Studio chat/worker, media upload, comments/accounts, multi-tenant,
-  PHP/WordPress plugins are not part of M2/M3 (later milestones or
-  non-goals).
+- Studio worker is an MVP single-process loop (claim via atomic rename,
+  per-job `.run`/`.err` state, no queue rebalancing/leases beyond stale
+  recovery). Run it under a supervisor for crash restarts; tests use
+  `STUECK_WORKER_ONCE=1`. `sleep_ms(ms)` was added as a bounded M4 builtin
+  for worker backoff/mock delays.
+- Provider adapter is non-streaming JSON only (OpenAI-compatible chat
+  shape); no streaming/SSE, tool calls, image inputs or multi-provider
+  routing. Mock fixtures cover tests without network; real HTTPS requires
+  the TLS build. Prompt/site context is bounded (12 KiB context, 4k prompt,
+  20 turns) and site content is treated as delimited untrusted data.
+- Studio preview overlays workspace pages/templates/snippets onto the
+  current snapshot; rollback restores snapshot pages/templates only,
+  snippet edits are reverted via snippet revision restore. Studio publish
+  validation of pages requires page JSON + HTML; templates are not
+  independently preview-rendered beyond page overlay.
+- Media upload, comments/accounts, multi-tenant, PHP/WordPress plugins are
+  not part of M2/M3/M4 (later milestones or non-goals).
 - Contracts are runtime assertions under NINA-78's expressiveness limits
   and follow `docs/stuck_contracts.md`.

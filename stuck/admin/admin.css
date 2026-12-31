@@ -10,3 +10,9 @@ label { display: block; margin-bottom: 0.75rem; }
 input { width: 100%; box-sizing: border-box; padding: 0.4rem; margin-top: 0.25rem; }
 button { padding: 0.5rem 1rem; background: #14532d; color: #fff; border: 0; border-radius: 4px; }
 .error { color: #b91c1c; }
+textarea { width: 100%; box-sizing: border-box; padding: 0.4rem; margin-top: 0.25rem; font-family: ui-monospace, monospace; }
+select { padding: 0.35rem; margin-top: 0.25rem; }
+pre { white-space: pre-wrap; word-break: break-word; background: #f6f6f4; padding: 0.6rem; border-radius: 4px; overflow-x: auto; }
+iframe#studio-preview-frame { width: 100%; min-height: 20rem; border: 1px solid #ddd; background: #fff; }
+.turn { border-bottom: 1px solid #eee; padding: 0.4rem 0; }
+button[disabled] { opacity: 0.5; cursor: not-allowed; }

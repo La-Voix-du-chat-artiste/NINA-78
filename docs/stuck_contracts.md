@@ -1,6 +1,6 @@
 # Stück — Eiffel / Design by Contract policy and coverage
 
-**Status:** v0.3 (M2 Core + M3 Snippets front-end audited) · 2026-12-31 · **Branch:** `Stück`
+**Status:** v0.4 (M2 Core + M3 Snippets front-end + M4 Studio/Worker audited) · 2026-12-31 · **Branch:** `Stück`
 **Normative references:** `docs/contracts.md` (NINA-78 semantics),
 `docs/contracts-for-llm.md` (authoring recipe), `plans/STUCK_CODING_PLAN.md`
 v2 D13 + §1.1, review `plans/STUCK_CODING_PLAN_REVIEW.md` R1–R4/R15.
@@ -73,11 +73,14 @@ by a contract clause.
 ## 3. Contract tests
 
 Implemented: `tests/run_stuck_contracts.sh` (coverage audit, core probe
-parity, precondition/invariant fixtures) and M3 additions in
-`tests/run_stuck_snippets.sh` (`tests/stuck/contracts/snippets_probe.nina`
-all/off parity interpreter + compiled, `snippets_precondition.nina` fails
-13 under all and is skipped under off). M4/M5 fixtures aggregated by
-`make test-stuck` (S5.4) later. Each class family gets:
+parity, precondition/invariant fixtures), M3 additions in
+`tests/run_stuck_snippets.sh` (`snippets_probe.nina` parity interpreter +
+compiled, `snippets_precondition.nina` fails 13 under all / skipped under
+off) and M4 additions in `tests/run_stuck_studio.sh`
+(`studio_probe.nina` parity interpreter + compiled,
+`studio_precondition.nina` rc13/off skip, compiled worker with
+`--contracts=all`). M5 fixtures aggregated by `make test-stuck` (S5.4)
+later. Each class family gets:
 
 - positive fixtures proving clauses pass and successful output matches
   between `--contracts=all` and `--contracts=off` (interpreter default is
@@ -106,11 +109,11 @@ and audited; **n/e** = documented `# contract: not expressible (<reason>)`
 | `StueckStore` (`stuck/lib/stueck_store.nina`) | M2.2/M2.4 | `@root_len > 0`, `@max_meta_bytes > 0`, `@revision_keep > 0` | `snapshot_dir`/`draft_dir`/`write_snapshot_file`: `require` non-nil args + `ensure result != nil`; `draft_exists`: `require slug != nil` + `ensure result == true || result == false`; filesystem/JSON helpers: n/e (I/O and internal paths checked in body) | done M2 (audited) |
 | `StueckPages` (`stuck/lib/stueck_pages.nina`) | M2.2/M2.4/M3.2 | `@store != nil`, `@snippets != nil`, `@max_title_len > 0`, `@max_content_bytes > 0` | `fill_layout`: `require` non-nil args + `ensure result != nil`; `render_with`/`render_live`: `require` slug/meta non-nil + `ensure result != nil`; layout/meta/sitemap/assets: n/e (template/snapshot/I/O, validation in body) | done M3 (audited) |
 | `StueckAuth` (`stuck/lib/stueck_auth.nina`) | M2.3 | `@store != nil`, `@session_ttl > 0`, `@rate_window_sec > 0`, `@rate_max >= 1` | `rate_record_failure`: `require ip != nil` + `ensure result != nil`; credential/cookie/session/CSRF: n/e (untrusted input, body checks) | done M2 (audited) |
-| `StueckAdmin` (`stuck/lib/stueck_admin.nina`) | M2.4/M2.5/M3.3 | `@store/@pages/@auth/@snippets != nil`, `@max_content_bytes > 0 && @max_title_len > 0 && @max_slug_len > 0` | HTTP/JSON handlers and admin API (pages + snippets/safe-mode/preview/import/export): n/e (untrusted payloads, validation and JSON envelopes in body) | done M3 (audited) |
+| `StueckAdmin` (`stuck/lib/stueck_admin.nina`) | M2.4/M2.5/M3.3/M4.4 | `@store/@pages/@auth/@snippets/@studio != nil`, `@max_content_bytes > 0 && @max_title_len > 0 && @max_slug_len > 0` | HTTP/JSON handlers and admin API (pages + snippets + Studio UI/API): n/e (untrusted payloads, validation and JSON envelopes in body) | done M4 (audited) |
 | `StueckSnippets` (`stuck/lib/stueck_snippets.nina`) | M3.1–M3.3/M3.5 | `@store != nil`, `@max_code_bytes > 0 && @max_rules >= 1 && @max_priority > @min_priority` | `set_safe_mode(enabled)`: `require` boolean + `ensure` boolean result; `glob_match(pattern,text)`: `require` non-nil + `ensure` boolean result; `fragment_for(sn)`/`fragments(list)`/`apply_shortcodes(text,frag)`: `require` non-nil + `ensure result != nil`; `rate`-free validation/CRUD/conditions/resolution/import: n/e (raw JSON/HTTP fields validated in body, internal invariants in class) | done M3 front-end (audited; `snippets_probe` parity + `snippets_precondition` rc13/off skip in `tests/run_stuck_snippets.sh`) |
 | `StueckSnippet_<slug>_<rev>` (`site/snippets/...`) | M3.4 | none (generated free-form class) | `render(ctx)`: `require ctx_not_nil: ctx != nil`, `ensure result_not_nil: result != nil` (convention) | **not enabled — M3.4 gate non-claim** (`kind:"nina"` rejected, never executed) |
-| `StueckStudio` (`stuck/lib/stueck_studio.nina`) | M4.3–M4.4 | `@max_patch_ops >= 1`, `@max_patch_bytes > 0` | patch apply helpers internal: `require op_path != nil`, `ensure result != nil`; patch/response parsing: n/e (untrusted, body) | planned M4 |
-| Worker/job state (`stuck/worker.nina`, `stuck/lib/stueck_jobs.nina`) | M4.1–M4.2 | `@job_timeout_ms > 0`, `@max_jobs >= 1`, `@poll_ms > 0` | job id/state helpers internal: `require job_id != nil`, `ensure result != nil`; provider/JSON responses: n/e (untrusted, result Hash) | planned M4 |
+| `StueckStudio` (`stuck/lib/stueck_studio.nina`) | M4.1–M4.5 | `@store/@pages/@snippets != nil`, `@max_prompt_len > 0 && @max_operations >= 1 && @max_op_bytes > 0 && @max_patch_bytes > 0`, `@daily_jobs_limit >= 1` | `quota_remaining(used)`: `require used >= 0` + `ensure 0 <= result <= @daily_jobs_limit`; path/patch/workspace/preview/publish/job handlers: n/e (untrusted JSON/HTTP/paths validated in body; internal allowlist in `validate_path`, `normalize_patch`) | done M4 (audited; `studio_probe` all/off parity + `studio_precondition` rc13/off skip in `tests/run_stuck_studio.sh`, main invalid-input tests run with interpreter contracts all) |
+| `StueckWorker` (`stuck/lib/stueck_worker.nina`, entry `stuck/worker.nina`) | M4.1–M4.2 | `@store/@studio != nil`, `@timeout_ms > 0 && @stale_sec > 0 && @max_jobs >= 0 && @max_context_bytes > 0` | `write_json(path, doc)`: `require doc != nil` + `ensure result != nil`; provider/HTTP/mock parsing, job claim/cancel/stale/timeout, usage counters: n/e (untrusted provider/job files validated in body, result Hash/err files) | done M4 (audited; compiled worker `--contracts=all` smoke + `studio_probe` interpreter/compiled parity in `tests/run_stuck_studio.sh`) |
 
 Each milestone exit audit records: classes/methods added, clauses present,
 `# contract: not expressible` comments with reasons, tests added, on/off

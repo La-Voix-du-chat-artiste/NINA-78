@@ -450,6 +450,38 @@ class StueckStore < StueckUtil
     return {"token" => token, "url" => "/preview/" + token + "/" + slug, "expires" => now + 900}
   end
 
+  # Token de preview Studio : workspace draft (kind studio), hash stocké.
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def create_studio_preview(draft_id, slug, target, ttl_sec)
+    require args_present: draft_id != nil && slug != nil && target != nil
+    self.ensure_dir(@root + "/state/previews")
+    token = random_bytes_hex(32)
+    h = sha256_hex(token)
+    now = time_now()
+    ttl = ttl_sec
+    if ttl == nil || value_type(ttl) != "integer" || ttl < 1 || ttl > 86400
+      ttl = 900
+    end
+    doc = {"kind" => "studio", "draft_id" => draft_id, "slug" => slug, "created" => now, "expires" => now + ttl}
+    atomic_write_file(@root + "/state/previews/" + h + ".json", json_stringify(doc) + "\n", 384)
+    return {"token" => token, "url" => "/preview/" + token + target, "expires" => now + ttl}
+  end
+
+  # Révocation explicite d'un token de preview (hash seul stocké).
+  # contract: not expressible (token non fiable validé dans le corps)
+  def revoke_preview(token)
+    if token == nil || value_type(token) != "string" || token.length != 64
+      return false
+    end
+    h = sha256_hex(token)
+    p = @root + "/state/previews/" + h + ".json"
+    if path_kind(p) != "file"
+      return false
+    end
+    remove(p)
+    return true
+  end
+
   # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
   def lookup_preview(token)
     if token == nil || value_type(token) != "string" || token.length != 64

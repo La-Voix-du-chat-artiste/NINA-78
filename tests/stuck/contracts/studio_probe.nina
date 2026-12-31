@@ -1,0 +1,35 @@
+# Stück Studio/Worker contract probe (M4): sortie identique all/off.
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_snippets.nina"
+require "stuck/lib/stueck_pages.nina"
+require "stuck/lib/stueck_studio.nina"
+require "stuck/lib/stueck_worker.nina"
+
+st = StueckStore.new("tmp/stuck_studio_test/contracts_site")
+st.init_store()
+pg = StueckPages.new(st)
+sn = StueckSnippets.new(st)
+studio = StueckStudio.new(st, pg, sn)
+puts(to_s(studio.u_valid_job_id("job_0123456789abcdef")))
+puts(to_s(studio.u_valid_job_id("bad")))
+puts(to_s(studio.u_valid_draft_id("ws_0123456789abcdef")))
+puts(to_s(studio.validate_path("pages/hello.html")["ok"]))
+puts(to_s(studio.validate_path("../config.json")["ok"]))
+puts(to_s(studio.validate_path("snippets/x.nina")["error"]))
+puts(to_s(studio.validate_path("state/a.json")["ok"]))
+puts(to_s(studio.validate_path("templates/default.html")["ok"]))
+np = studio.normalize_patch({"summary" => "s", "operations" => [{"op" => "update", "path" => "pages/hello.html", "content" => "x"}]}, nil)
+puts(to_s(np["ok"]))
+puts(to_s(np["operations"].length))
+np2 = studio.normalize_patch({"operations" => [{"op" => "update", "path" => "../x", "content" => "x"}]}, nil)
+puts(to_s(np2["ok"]))
+puts(to_s(studio.quota_remaining(0)))
+puts(to_s(studio.quota_remaining(50)))
+vc = studio.validate_conversation([{"role" => "user", "content" => "hi"}])
+puts(to_s(vc["ok"]))
+wk = StueckWorker.new(st, studio)
+puts(to_s(wk.check_cancel("job_0000000000000000")))
+puts(wk.strip_fence("```json\n{\"a\":1}\n```"))
+ex = wk.extract_patch({"operations" => [{"op" => "delete", "path" => "pages/x.html"}]})
+puts(to_s(ex["ok"]))

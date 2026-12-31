@@ -1,0 +1,12 @@
+# Violation volontaire de précondition (quota_remaining négatif).
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_snippets.nina"
+require "stuck/lib/stueck_pages.nina"
+require "stuck/lib/stueck_studio.nina"
+
+st = StueckStore.new("tmp/stuck_studio_test/contracts_site")
+pg = StueckPages.new(st)
+sn = StueckSnippets.new(st)
+studio = StueckStudio.new(st, pg, sn)
+puts(to_s(studio.quota_remaining(-1)))

@@ -1,0 +1,1397 @@
+# StueckStudio — jobs, patch allowlist/validation, workspace drafts,
+# preview/publish/rollback pour Stück Studio (M4). Aucun contrat sur les
+# entrées client (JSON/HTTP) : validation dans les corps.
+
+class StueckStudio < StueckUtil
+  invariant store_present: @store != nil
+  invariant pages_present: @pages != nil
+  invariant snippets_present: @snippets != nil
+  invariant limits_positive: @max_prompt_len > 0 && @max_operations >= 1 && @max_op_bytes > 0 && @max_patch_bytes > 0
+  invariant quota_positive: @daily_jobs_limit >= 1
+
+  # contract: not expressible (configuration/env et état interne; bornes vérifiées dans le corps)
+  def initialize(store, pages, snippets)
+    @store = store
+    @pages = pages
+    @snippets = snippets
+    @max_prompt_len = 4000
+    @max_conversation_turns = 20
+    @max_operations = 32
+    @max_op_bytes = 1048576
+    @max_patch_bytes = 2097152
+    @daily_jobs_limit = 50
+    lim = env("STUECK_STUDIO_DAILY_JOBS")
+    if lim != ""
+      v = lim.to_i()
+      if v >= 1 && v <= 10000
+        @daily_jobs_limit = v
+      end
+    end
+    @preview_ttl_sec = 900
+    ptl = env("STUECK_STUDIO_PREVIEW_TTL")
+    if ptl != ""
+      v2 = ptl.to_i()
+      if v2 >= 1 && v2 <= 86400
+        @preview_ttl_sec = v2
+      end
+    end
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def jobs_dir
+    return @store.root() + "/state/jobs"
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def studio_dir
+    return @store.root() + "/state/studio"
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def workspace_dir(draft_id)
+    return @store.root() + "/state/drafts/" + draft_id
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def workspace_files_dir(draft_id)
+    return self.workspace_dir(draft_id) + "/files"
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def workspace_meta_path(draft_id)
+    return self.workspace_dir(draft_id) + "/meta.json"
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def ensure_dirs
+    @store.ensure_dirs()
+    @store.ensure_dir(self.jobs_dir())
+    @store.ensure_dir(self.studio_dir())
+    @store.ensure_dir(self.studio_dir() + "/quota")
+    @store.ensure_dir(self.studio_dir() + "/usage")
+    return true
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def audit(action, detail)
+    @store.audit("studio_" + action, detail)
+    return true
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def audit_file(action, detail)
+    self.ensure_dirs()
+    line = to_s(time_now()) + " " + u_sanitize_line(action) + " " + u_sanitize_line(detail) + "\n"
+    append_file(self.studio_dir() + "/worker.log", line)
+    return true
+  end
+
+  # ---- identifiants -------------------------------------------------
+
+  # contract: not expressible (validation d'une chaîne arbitraire)
+  def u_valid_hex_id(s, prefix)
+    if s == nil || value_type(s) != "string" || value_type(prefix) != "string"
+      return false
+    end
+    if s.length <= prefix.length || s.length > prefix.length + 64
+      return false
+    end
+    i = 0
+    while i < prefix.length
+      if s[i] != prefix[i]
+        return false
+      end
+      i += 1
+    end
+    while i < s.length
+      c = ord(s[i])
+      ok = false
+      if c >= 48 && c <= 57
+        ok = true
+      end
+      if c >= 97 && c <= 102
+        ok = true
+      end
+      if ok == false
+        return false
+      end
+      i += 1
+    end
+    return true
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def u_valid_job_id(id)
+    return self.u_valid_hex_id(id, "job_")
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def u_valid_draft_id(id)
+    return self.u_valid_hex_id(id, "ws_")
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def u_valid_preview_token(tok)
+    if tok == nil || value_type(tok) != "string" || tok.length != 64
+      return false
+    end
+    i = 0
+    while i < tok.length
+      c = ord(tok[i])
+      ok = false
+      if c >= 48 && c <= 57
+        ok = true
+      end
+      if c >= 97 && c <= 102
+        ok = true
+      end
+      if ok == false
+        return false
+      end
+      i += 1
+    end
+    return true
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def job_path(id, ext)
+    return self.jobs_dir() + "/" + id + "." + ext
+  end
+
+  # ---- quota --------------------------------------------------------
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def day_key
+    return time_now() / 86400
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def quota_path
+    return self.studio_dir() + "/quota/day-" + to_s(self.day_key()) + ".json"
+  end
+
+  # Source: nombre de jobs déjà pris aujourd'hui.
+  # contract: not expressible (lecture fichier compteur)
+  def quota_used
+    doc = u_read_json(self.quota_path())
+    if doc == nil || value_type(doc) != "hash"
+      return 0
+    end
+    if u_str(doc, "day") != to_s(self.day_key())
+      return 0
+    end
+    return u_int(doc, "count")
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def quota_remaining(used)
+    require used_not_negative: used >= 0
+    rem = @daily_jobs_limit - used
+    if rem < 0
+      rem = 0
+    end
+    return rem
+  ensure
+    result >= 0 && result <= @daily_jobs_limit
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def quota_info
+    used = self.quota_used()
+    return {"day" => to_s(self.day_key()), "used" => used, "limit" => @daily_jobs_limit, "remaining" => self.quota_remaining(used)}
+  end
+
+  # contract: not expressible (compteur fichier verrouillé; retour booléen)
+  def quota_take
+    self.ensure_dirs()
+    lfd = file_lock(self.studio_dir() + "/quota.lock")
+    used = self.quota_used()
+    if used >= @daily_jobs_limit
+      file_unlock(lfd)
+      return false
+    end
+    rec = {"day" => to_s(self.day_key()), "count" => used + 1, "updated" => time_now()}
+    atomic_write_file(self.quota_path(), json_stringify(rec) + "\n", 384)
+    file_unlock(lfd)
+    return true
+  end
+
+  # ---- conversation/jobs --------------------------------------------
+
+  # Valide et borne l'historique fourni par le client.
+  # contract: not expressible (conversation JSON non fiable)
+  def validate_conversation(conv)
+    errors = []
+    out = []
+    if conv == nil
+      return {"ok" => true, "errors" => errors, "turns" => out}
+    end
+    if value_type(conv) != "array"
+      errors.push("conversation doit etre un tableau")
+      return {"ok" => false, "errors" => errors, "turns" => out}
+    end
+    if conv.length > @max_conversation_turns
+      errors.push("conversation: max " + to_s(@max_conversation_turns) + " tours")
+      return {"ok" => false, "errors" => errors, "turns" => out}
+    end
+    total = 0
+    i = 0
+    while i < conv.length
+      it = conv[i]
+      if it == nil || value_type(it) != "hash"
+        errors.push("conversation[" + to_s(i) + "]: objet attendu")
+      else
+        role = u_hget(it, "role")
+        content = u_hget(it, "content")
+        if role == nil || value_type(role) != "string" || (role != "user" && role != "assistant")
+          errors.push("conversation[" + to_s(i) + "]: role user|assistant attendu")
+        end
+        if content == nil || value_type(content) != "string" || content == ""
+          errors.push("conversation[" + to_s(i) + "]: content requis")
+        elsif content.length > @max_prompt_len
+          errors.push("conversation[" + to_s(i) + "]: content trop long")
+        else
+          total += content.length
+          if total > @max_prompt_len * 4
+            errors.push("conversation: taille totale trop grande")
+          end
+          out.push({"role" => role, "content" => content})
+        end
+      end
+      i += 1
+    end
+    return {"ok" => errors.length == 0, "errors" => errors, "turns" => out}
+  end
+
+  # Crée un job : <id>.req atomique, quota journalier, historique.
+  # contract: not expressible (payload JSON non fiable)
+  def create_job(doc, username)
+    if doc == nil || value_type(doc) != "hash"
+      return {"ok" => false, "error" => "bad_json", "status" => 400}
+    end
+    pv = u_hget(doc, "prompt")
+    if pv == nil || value_type(pv) != "string" || str_trim(pv) == ""
+      return {"ok" => false, "error" => "prompt_required", "status" => 400}
+    end
+    prompt = pv
+    if prompt.length > @max_prompt_len
+      return {"ok" => false, "error" => "prompt_too_long", "status" => 400, "max" => @max_prompt_len}
+    end
+    vc = self.validate_conversation(u_hget(doc, "conversation"))
+    if vc["ok"] != true
+      return {"ok" => false, "error" => "bad_conversation", "status" => 400, "errors" => vc["errors"]}
+    end
+    self.ensure_dirs()
+    if !self.quota_take()
+      return {"ok" => false, "error" => "quota_exceeded", "status" => 429, "quota" => self.quota_info()}
+    end
+    id = "job_" + random_bytes_hex(8)
+    now = time_now()
+    req = {"id" => id, "prompt" => prompt, "conversation" => vc["turns"], "created_at" => now, "author" => username, "model" => env("STUECK_AI_MODEL")}
+    atomic_write_file(self.job_path(id, "req"), json_stringify(req) + "\n", 420)
+    hist = {"id" => id, "prompt" => prompt, "conversation" => vc["turns"], "created_at" => now, "author" => username}
+    append_file(self.studio_dir() + "/history.jsonl", json_stringify(hist) + "\n")
+    self.audit("job_create", id + " by=" + u_sanitize_line(username))
+    return {"ok" => true, "id" => id, "status" => "queued", "created_at" => now, "quota" => self.quota_info()}
+  end
+
+  # contract: not expressible (lecture état job sur disque)
+  def job_status(id)
+    if !self.u_valid_job_id(id)
+      return nil
+    end
+    req_p = self.job_path(id, "req")
+    run_p = self.job_path(id, "run")
+    res_p = self.job_path(id, "res")
+    done_p = self.job_path(id, "done")
+    err_p = self.job_path(id, "err")
+    cancel_p = self.job_path(id, "cancel")
+    has_any = false
+    if path_kind(req_p) == "file" || path_kind(run_p) == "file" || path_kind(res_p) == "file" || path_kind(done_p) == "file" || path_kind(err_p) == "file"
+      has_any = true
+    end
+    if !has_any
+      return nil
+    end
+    if path_kind(done_p) == "file" && path_kind(res_p) == "file"
+      res = u_read_json(res_p)
+      if res == nil
+        return {"ok" => true, "id" => id, "status" => "error", "result" => {"ok" => false, "error" => "invalid_result"}}
+      end
+      return {"ok" => true, "id" => id, "status" => "done", "result" => res}
+    end
+    if path_kind(err_p) == "file"
+      err = u_read_json(err_p)
+      st = "error"
+      if err != nil && u_str(err, "error") == "cancelled"
+        st = "cancelled"
+      end
+      if err == nil
+        err = {"ok" => false, "error" => "invalid_error_file"}
+      end
+      return {"ok" => true, "id" => id, "status" => st, "result" => err}
+    end
+    if path_kind(cancel_p) == "file"
+      return {"ok" => true, "id" => id, "status" => "cancelled", "result" => {"ok" => false, "error" => "cancelled"}}
+    end
+    if path_kind(run_p) == "file"
+      return {"ok" => true, "id" => id, "status" => "running", "result" => nil}
+    end
+    return {"ok" => true, "id" => id, "status" => "queued", "result" => nil}
+  end
+
+  # contract: not expressible (id client validé dans le corps)
+  def cancel_job(id)
+    if !self.u_valid_job_id(id)
+      return {"ok" => false, "error" => "bad_job_id", "status" => 400}
+    end
+    st = self.job_status(id)
+    if st == nil
+      return {"ok" => false, "error" => "job_not_found", "status" => 404}
+    end
+    cur = u_str(st, "status")
+    if cur == "done" || cur == "error" || cur == "cancelled"
+      return {"ok" => true, "id" => id, "status" => cur, "already_finished" => true}
+    end
+    atomic_write_file(self.job_path(id, "cancel"), to_s(time_now()) + "\n", 420)
+    self.audit("job_cancel", id)
+    return {"ok" => true, "id" => id, "status" => "cancelled"}
+  end
+
+  # contract: not expressible (scan dossier jobs)
+  def list_jobs
+    self.ensure_dirs()
+    names = u_sort_strings(list_dir(self.jobs_dir()))
+    ids = []
+    i = 0
+    while i < names.length
+      n = names[i]
+      dot = str_index_of(n, ".")
+      if dot > 0
+        id = u_sub(n, 0, dot)
+        if self.u_valid_job_id(id)
+          found = false
+          j = 0
+          while j < ids.length
+            if ids[j] == id
+              found = true
+            end
+            j += 1
+          end
+          if !found
+            ids.push(id)
+          end
+        end
+      end
+      i += 1
+    end
+    out = []
+    i = 0
+    lim = ids.length
+    if lim > 100
+      lim = 100
+    end
+    while i < lim
+      st = self.job_status(ids[i])
+      if st != nil
+        out.push({"id" => ids[i], "status" => u_str(st, "status")})
+      end
+      i += 1
+    end
+    return out
+  end
+
+  # ---- patch validation --------------------------------------------
+
+  # Valide un chemin de patch (allowlist stricts, pas de .., abs, nina).
+  # contract: not expressible (chemin client non fiable)
+  def validate_path(path)
+    if path == nil || value_type(path) != "string" || path == "" || path.length > 256
+      return {"ok" => false, "error" => "bad_path"}
+    end
+    if str_starts_with(path, "/") || str_index_of(path, "\\") >= 0 || str_index_of(path, "..") >= 0
+      return {"ok" => false, "error" => "bad_path"}
+    end
+    if !str_starts_with(path, "pages/") && !str_starts_with(path, "templates/") && !str_starts_with(path, "snippets/")
+      return {"ok" => false, "error" => "path_not_allowed"}
+    end
+    i = 0
+    while i < path.length
+      if ord(path[i]) == 0
+        return {"ok" => false, "error" => "bad_path"}
+      end
+      i += 1
+    end
+    parts = path.split("/")
+    if parts.length != 2
+      return {"ok" => false, "error" => "bad_path"}
+    end
+    root = parts[0]
+    fn = parts[1]
+    if fn == "" || fn == "." || fn == ".."
+      return {"ok" => false, "error" => "bad_path"}
+    end
+    if root == "pages"
+      dot = str_index_of(fn, ".")
+      if dot <= 0
+        return {"ok" => false, "error" => "bad_path"}
+      end
+      slug = u_sub(fn, 0, dot)
+      ext = u_sub(fn, dot + 1, fn.length - dot - 1)
+      if !self.u_valid_slug(slug)
+        return {"ok" => false, "error" => "bad_slug"}
+      end
+      if ext != "json" && ext != "html"
+        return {"ok" => false, "error" => "bad_extension"}
+      end
+      return {"ok" => true, "root" => "pages", "slug" => slug, "ext" => ext, "kind" => "page"}
+    end
+    if root == "templates"
+      dot = str_index_of(fn, ".")
+      if dot <= 0
+        return {"ok" => false, "error" => "bad_path"}
+      end
+      tname = u_sub(fn, 0, dot)
+      ext = u_sub(fn, dot + 1, fn.length - dot - 1)
+      if !self.u_valid_slug(tname)
+        return {"ok" => false, "error" => "bad_path"}
+      end
+      if ext != "html"
+        return {"ok" => false, "error" => "bad_extension"}
+      end
+      return {"ok" => true, "root" => "templates", "slug" => tname, "ext" => ext, "kind" => "template"}
+    end
+    if root == "snippets"
+      dot = str_index_of(fn, ".")
+      if dot <= 0
+        return {"ok" => false, "error" => "bad_path"}
+      end
+      slug = u_sub(fn, 0, dot)
+      ext = u_sub(fn, dot + 1, fn.length - dot - 1)
+      if !self.u_valid_slug(slug)
+        return {"ok" => false, "error" => "bad_slug"}
+      end
+      if ext == "nina"
+        return {"ok" => false, "error" => "nina_snippet_rejected"}
+      end
+      if ext != "json" && ext != "html" && ext != "css" && ext != "js"
+        return {"ok" => false, "error" => "bad_extension"}
+      end
+      return {"ok" => true, "root" => "snippets", "slug" => slug, "ext" => ext, "kind" => "snippet"}
+    end
+    return {"ok" => false, "error" => "path_not_allowed"}
+  end
+
+  # Vérifie/normalise un patch {summary, operations}. selected_paths nil
+  # ou tableau de chemins => sous-ensemble. Aucune écriture ici.
+  # contract: not expressible (patch JSON non fiable)
+  def normalize_patch(patch, selected_paths)
+    errors = []
+    ops = []
+    if patch == nil || value_type(patch) != "hash"
+      return {"ok" => false, "errors" => ["patch doit etre un objet"]}
+    end
+    summary = u_hget(patch, "summary")
+    if summary != nil && value_type(summary) != "string"
+      errors.push("summary doit etre une chaine")
+      summary = ""
+    end
+    if summary == nil
+      summary = ""
+    end
+    if summary.length > 2000
+      errors.push("summary trop long (max 2000)")
+    end
+    raw = u_hget(patch, "operations")
+    if raw == nil || value_type(raw) != "array"
+      return {"ok" => false, "errors" => ["operations doit etre un tableau"]}
+    end
+    if raw.length < 1 && selected_paths == nil
+      errors.push("operations vide")
+    end
+    if raw.length > @max_operations
+      errors.push("operations: max " + to_s(@max_operations))
+    end
+    selected_ok = false
+    total = 0
+    i = 0
+    while i < raw.length
+      it = raw[i]
+      prefix = "operation[" + to_s(i) + "]: "
+      if it == nil || value_type(it) != "hash"
+        errors.push(prefix + "objet attendu")
+      else
+        opv = u_hget(it, "op")
+        pv = u_hget(it, "path")
+        cv = u_hget(it, "content")
+        op = ""
+        if opv != nil && value_type(opv) == "string"
+          op = opv
+        end
+        if op != "create" && op != "update" && op != "delete"
+          errors.push(prefix + "op doit etre create|update|delete")
+        end
+        vp = self.validate_path(pv)
+        if vp["ok"] != true
+          errors.push(prefix + u_str(vp, "error"))
+        else
+          path = pv
+          take = true
+          if selected_paths != nil && value_type(selected_paths) == "array"
+            selected_ok = true
+            take = false
+            j = 0
+            while j < selected_paths.length
+              if selected_paths[j] == path
+                take = true
+              end
+              j += 1
+            end
+          end
+          if take
+            if op == "delete"
+              dup = false
+              j = 0
+              while j < ops.length
+                if ops[j]["path"] == path
+                  dup = true
+                end
+                j += 1
+              end
+              if dup
+                errors.push(prefix + "chemin duplique")
+              else
+                ops.push({"op" => op, "path" => path, "content" => "", "kind" => u_str(vp, "kind"), "slug" => u_str(vp, "slug"), "ext" => u_str(vp, "ext"), "size" => 0})
+              end
+            elsif cv == nil || value_type(cv) != "string"
+              errors.push(prefix + "content requis")
+            elsif cv.length > @max_op_bytes
+              errors.push(prefix + "content trop grand")
+            else
+              dup = false
+              j = 0
+              while j < ops.length
+                if ops[j]["path"] == path
+                  dup = true
+                end
+                j += 1
+              end
+              if dup
+                errors.push(prefix + "chemin duplique")
+              else
+                total += cv.length
+                if total > @max_patch_bytes
+                  errors.push(prefix + "taille totale du patch depassee")
+                end
+                ops.push({"op" => op, "path" => path, "content" => cv, "kind" => u_str(vp, "kind"), "slug" => u_str(vp, "slug"), "ext" => u_str(vp, "ext"), "size" => cv.length})
+              end
+            end
+          end
+        end
+      end
+      i += 1
+    end
+    if selected_ok && ops.length == 0 && errors.length == 0
+      errors.push("aucune operation selectionnee")
+    end
+    if errors.length > 0
+      return {"ok" => false, "errors" => errors}
+    end
+    return {"ok" => true, "summary" => summary, "operations" => ops, "total_bytes" => total}
+  end
+
+  # ---- workspace drafts ---------------------------------------------
+
+  # contract: not expressible (lecture méta workspace)
+  def get_workspace_meta(draft_id)
+    if !self.u_valid_draft_id(draft_id)
+      return nil
+    end
+    doc = u_read_json(self.workspace_meta_path(draft_id))
+    if doc == nil || value_type(doc) != "hash"
+      return nil
+    end
+    return doc
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def ensure_workspace_dirs(draft_id)
+    self.ensure_dirs()
+    @store.ensure_dir(self.workspace_dir(draft_id))
+    @store.ensure_dir(self.workspace_files_dir(draft_id))
+    @store.ensure_dir(self.workspace_files_dir(draft_id) + "/pages")
+    @store.ensure_dir(self.workspace_files_dir(draft_id) + "/templates")
+    @store.ensure_dir(self.workspace_files_dir(draft_id) + "/snippets")
+    return true
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def workspace_file_path(draft_id, rel)
+    return self.workspace_files_dir(draft_id) + "/" + rel
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def workspace_has_file(draft_id, rel)
+    return path_kind(self.workspace_file_path(draft_id, rel)) == "file"
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def workspace_read_file(draft_id, rel)
+    p = self.workspace_file_path(draft_id, rel)
+    if path_kind(p) != "file"
+      return nil
+    end
+    return read_file_optional(p)
+  end
+
+  # contract: not expressible (liste de métadonnées workspace)
+  def workspace_deleted(meta, rel)
+    dels = u_hget(meta, "deletes")
+    if dels == nil || value_type(dels) != "array"
+      return false
+    end
+    i = 0
+    while i < dels.length
+      if dels[i] == rel
+        return true
+      end
+      i += 1
+    end
+    return false
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def workspace_remove_delete(meta, rel)
+    dels = u_hget(meta, "deletes")
+    if dels == nil || value_type(dels) != "array"
+      return []
+    end
+    out = []
+    i = 0
+    while i < dels.length
+      if dels[i] != rel
+        out.push(dels[i])
+      end
+      i += 1
+    end
+    return out
+  end
+
+  # contract: not expressible (chemin/identifiant interne ou lecture état; validation dans le corps)
+  def workspace_add_delete(meta, rel)
+    dels = u_hget(meta, "deletes")
+    if dels == nil || value_type(dels) != "array"
+      dels = []
+    end
+    i = 0
+    found = false
+    while i < dels.length
+      if dels[i] == rel
+        found = true
+      end
+      i += 1
+    end
+    if !found
+      dels.push(rel)
+    end
+    return dels
+  end
+
+  # contract: not expressible (scan workspace fichiers)
+  def list_workspace_files(draft_id)
+    out = []
+    root = self.workspace_files_dir(draft_id)
+    roots = ["pages", "templates", "snippets"]
+    i = 0
+    while i < roots.length
+      dir = root + "/" + roots[i]
+      if path_kind(dir) == "dir"
+        names = u_sort_strings(list_dir(dir))
+        j = 0
+        while j < names.length
+          n = names[j]
+          if path_kind(dir + "/" + n) == "file"
+            out.push(roots[i] + "/" + n)
+          end
+          j += 1
+        end
+      end
+      i += 1
+    end
+    return out
+  end
+
+  # Applique (ou crée) un workspace de brouillon à partir d'un job ou
+  # d'un patch explicite. Validate-all puis écriture; aucune modif live.
+  # contract: not expressible (payload JSON non fiable)
+  def apply_patch(doc, username)
+    if doc == nil || value_type(doc) != "hash"
+      return {"ok" => false, "error" => "bad_json", "status" => 400}
+    end
+    patch = nil
+    job_id = ""
+    jv = u_hget(doc, "job_id")
+    if jv != nil && value_type(jv) == "string" && jv != ""
+      job_id = jv
+      if !self.u_valid_job_id(job_id)
+        return {"ok" => false, "error" => "bad_job_id", "status" => 400}
+      end
+      st = self.job_status(job_id)
+      if st == nil
+        return {"ok" => false, "error" => "job_not_found", "status" => 404}
+      end
+      if u_str(st, "status") != "done"
+        return {"ok" => false, "error" => "job_not_ready", "status" => 409, "job_status" => u_str(st, "status")}
+      end
+      res = u_hget(st, "result")
+      if res == nil || value_type(res) != "hash" || u_hget(res, "patch") == nil
+        if res != nil && value_type(res) == "hash" && u_hget(res, "operations") != nil
+          patch = res
+        else
+          return {"ok" => false, "error" => "invalid_job_result", "status" => 409}
+        end
+      else
+        patch = u_hget(res, "patch")
+      end
+    elsif u_hget(doc, "operations") != nil
+      patch = {"summary" => u_str(doc, "summary"), "operations" => u_hget(doc, "operations")}
+    else
+      return {"ok" => false, "error" => "job_or_operations_required", "status" => 400}
+    end
+    selected = u_hget(doc, "selected_paths")
+    if selected != nil && value_type(selected) != "array"
+      return {"ok" => false, "error" => "bad_selected_paths", "status" => 400}
+    end
+    np = self.normalize_patch(patch, selected)
+    if np["ok"] != true
+      return {"ok" => false, "error" => "invalid_patch", "status" => 400, "errors" => np["errors"]}
+    end
+    draft_id = u_hget(doc, "draft_id")
+    if draft_id == nil || value_type(draft_id) != "string" || draft_id == ""
+      draft_id = "ws_" + random_bytes_hex(8)
+      self.ensure_workspace_dirs(draft_id)
+      meta = {"id" => draft_id, "created_at" => time_now(), "updated_at" => time_now(), "author" => username, "summary" => "", "job_id" => "", "base_rev" => @store.current_rev(), "files" => {}, "deletes" => [], "status" => "draft", "published_rev" => ""}
+    else
+      if !self.u_valid_draft_id(draft_id)
+        return {"ok" => false, "error" => "bad_draft_id", "status" => 400}
+      end
+      meta = self.get_workspace_meta(draft_id)
+      if meta == nil
+        return {"ok" => false, "error" => "draft_not_found", "status" => 404}
+      end
+      self.ensure_workspace_dirs(draft_id)
+    end
+    self.ensure_dirs()
+    lfd = file_lock(self.studio_dir() + "/apply.lock")
+    files = u_hget(meta, "files")
+    if files == nil || value_type(files) != "hash"
+      files = {}
+    end
+    applied = []
+    ops = np["operations"]
+    i = 0
+    while i < ops.length
+      op = ops[i]
+      rel = op["path"]
+      dest = self.workspace_file_path(draft_id, rel)
+      if op["op"] == "delete"
+        if path_kind(dest) == "file"
+          remove(dest)
+        end
+        files = self.hash_without(files, rel)
+        meta["deletes"] = self.workspace_add_delete(meta, rel)
+        applied.push({"op" => "delete", "path" => rel, "size" => 0})
+      else
+        atomic_write_file(dest, op["content"], 420)
+        files[rel] = {"op" => op["op"], "size" => op["size"], "sha256" => sha256_hex(op["content"])}
+        meta["deletes"] = self.workspace_remove_delete(meta, rel)
+        applied.push({"op" => op["op"], "path" => rel, "size" => op["size"]})
+      end
+      i += 1
+    end
+    meta["files"] = files
+    if u_str(meta, "summary") == ""
+      meta["summary"] = np["summary"]
+    else
+      if np["summary"] != ""
+        meta["summary"] = u_str(meta, "summary") + "\n" + np["summary"]
+      end
+    end
+    meta["job_id"] = job_id
+    meta["updated_at"] = time_now()
+    meta["author"] = username
+    atomic_write_file(self.workspace_meta_path(draft_id), json_stringify(meta) + "\n", 420)
+    file_unlock(lfd)
+    self.audit("apply", draft_id + " job=" + job_id + " ops=" + to_s(ops.length) + " by=" + u_sanitize_line(username))
+    return {"ok" => true, "draft_id" => draft_id, "job_id" => job_id, "summary" => np["summary"], "applied" => applied, "files" => self.list_workspace_files(draft_id), "meta" => meta}
+  end
+
+  # Retire une clé d'un Hash (copie).
+  # contract: not expressible (helper Hash; entrées internes)
+  def hash_without(h, key)
+    out = {}
+    if h == nil || value_type(h) != "hash"
+      return out
+    end
+    keys = h.keys
+    i = 0
+    while i < keys.length
+      if keys[i] != key
+        out[keys[i]] = h[keys[i]]
+      end
+      i += 1
+    end
+    return out
+  end
+
+  # contract: not expressible (lecture workspace)
+  def get_draft(draft_id)
+    meta = self.get_workspace_meta(draft_id)
+    if meta == nil
+      return {"ok" => false, "error" => "draft_not_found", "status" => 404}
+    end
+    files = []
+    names = self.list_workspace_files(draft_id)
+    i = 0
+    while i < names.length
+      rel = names[i]
+      content = self.workspace_read_file(draft_id, rel)
+      if content != nil
+        files.push({"path" => rel, "size" => content.length, "content" => content})
+      end
+      i += 1
+    end
+    return {"ok" => true, "draft_id" => draft_id, "meta" => meta, "files" => files}
+  end
+
+  # ---- preview ------------------------------------------------------
+
+  # Crée un token de preview pour un workspace (hash stocké, TTL).
+  # contract: not expressible (payload JSON non fiable)
+  def create_preview(doc)
+    if doc == nil || value_type(doc) != "hash"
+      return {"ok" => false, "error" => "bad_json", "status" => 400}
+    end
+    draft_id = u_str(doc, "draft_id")
+    meta = self.get_workspace_meta(draft_id)
+    if meta == nil
+      return {"ok" => false, "error" => "draft_not_found", "status" => 404}
+    end
+    slug = u_str(doc, "slug")
+    if slug != "" && !self.u_valid_slug(slug)
+      return {"ok" => false, "error" => "bad_slug", "status" => 400}
+    end
+    target = "/"
+    if slug != ""
+      target = "/" + slug
+    end
+    p = @store.create_studio_preview(draft_id, slug, target, @preview_ttl_sec)
+    self.audit("preview", draft_id + " slug=" + u_sanitize_line(slug))
+    return {"ok" => true, "draft_id" => draft_id, "token" => u_str(p, "token"), "url" => u_str(p, "url"), "expires" => u_int(p, "expires")}
+  end
+
+  # contract: not expressible (payload JSON non fiable)
+  def revoke_preview(doc)
+    if doc == nil || value_type(doc) != "hash"
+      return {"ok" => false, "error" => "bad_json", "status" => 400}
+    end
+    token = u_str(doc, "token")
+    if !self.u_valid_preview_token(token)
+      return {"ok" => false, "error" => "bad_token", "status" => 400}
+    end
+    revoked = @store.revoke_preview(token)
+    return {"ok" => true, "revoked" => revoked}
+  end
+
+  # Contexte de snippets pour preview : live + overlay workspace.
+  # contract: not expressible (lecture workspace/snippets et conditions)
+  def preview_matched(ctx, draft_id)
+    if @snippets.safe_mode()
+      return []
+    end
+    live = @snippets.matched(ctx)
+    wdir = self.workspace_files_dir(draft_id) + "/snippets"
+    w_names = []
+    if path_kind(wdir) == "dir"
+      w_names = u_sort_strings(list_dir(wdir))
+    end
+    w_defined = {}
+    w_deleted = {}
+    w_metas = {}
+    w_codes = {}
+    i = 0
+    while i < w_names.length
+      n = w_names[i]
+      if str_ends_with(n, ".json")
+        slug = u_sub(n, 0, n.length - 5)
+        if self.u_valid_slug(slug)
+          m = u_read_json(wdir + "/" + n)
+          if m != nil && value_type(m) == "hash"
+            w_defined[slug] = true
+            w_metas[slug] = m
+          end
+        end
+      elsif str_ends_with(n, ".html") || str_ends_with(n, ".css") || str_ends_with(n, ".js")
+        dot = str_index_of(n, ".")
+        if dot > 0
+          slug = u_sub(n, 0, dot)
+          if self.u_valid_slug(slug)
+            c = read_file_optional(wdir + "/" + n)
+            if c != nil
+              w_codes[slug] = c
+            end
+          end
+        end
+      end
+      i += 1
+    end
+    meta = self.get_workspace_meta(draft_id)
+    if meta != nil
+      dels = u_hget(meta, "deletes")
+      if dels != nil && value_type(dels) == "array"
+        j = 0
+        while j < dels.length
+          rel = dels[j]
+          if str_starts_with(rel, "snippets/") && str_ends_with(rel, ".json")
+            slug = u_sub(rel, 9, rel.length - 14)
+            if self.u_valid_slug(slug)
+              w_deleted[slug] = true
+            end
+          end
+          j += 1
+        end
+      end
+    end
+    out = []
+    i = 0
+    while i < live.length
+      slug = u_str(live[i]["meta"], "slug")
+      if w_defined[slug] == nil && w_deleted[slug] == nil
+        if w_codes[slug] != nil
+          out.push({"meta" => live[i]["meta"], "code" => w_codes[slug]})
+        else
+          out.push(live[i])
+        end
+      end
+      i += 1
+    end
+    keys = w_metas.keys
+    i = 0
+    while i < keys.length
+      slug = keys[i]
+      m = w_metas[slug]
+      if u_hget(m, "active") == true && @snippets.conditions_match(m, ctx)
+        kind = u_str(m, "kind")
+        ext = "html"
+        if kind == "css"
+          ext = "css"
+        elsif kind == "js"
+          ext = "js"
+        end
+        code = nil
+        if w_codes[slug] != nil
+          code = w_codes[slug]
+        else
+          wp = wdir + "/" + slug + "." + ext
+          if path_kind(wp) == "file"
+            code = read_file_optional(wp)
+          else
+            sn = @snippets.get_snippet(slug)
+            if sn != nil
+              code = u_str(sn, "code")
+            end
+          end
+        end
+        if code != nil
+          out.push({"meta" => m, "code" => code})
+        end
+      end
+      i += 1
+    end
+    # tri priorité décroissante puis slug croissant
+    i = 1
+    while i < out.length
+      cur = out[i]
+      cm = cur["meta"]
+      cprio = u_int(cm, "priority")
+      cslug = u_str(cm, "slug")
+      j = i - 1
+      while j >= 0
+        jm = out[j]["meta"]
+        jprio = u_int(jm, "priority")
+        jslug = u_str(jm, "slug")
+        move = false
+        if jprio < cprio
+          move = true
+        elsif jprio == cprio && self.u_lt(cslug, jslug)
+          move = true
+        end
+        if !move
+          break
+        end
+        out[j + 1] = out[j]
+        j -= 1
+      end
+      out[j + 1] = cur
+      i += 1
+    end
+    return out
+  end
+
+  # Rendu preview lecture seule d'une page du workspace (overlay pages/
+  # templates/snippets sur le snapshot courant).
+  # contract: not expressible (rel/token non fiables, validation dans le corps)
+  def render_preview(draft_id, rel, ctx)
+    meta_ws = self.get_workspace_meta(draft_id)
+    if meta_ws == nil
+      return nil
+    end
+    if rel == nil || value_type(rel) != "string"
+      return nil
+    end
+    slug = @pages.home_slug()
+    if rel != "/"
+      if !str_starts_with(rel, "/")
+        return nil
+      end
+      cand = u_sub(rel, 1, rel.length - 1)
+      if !self.u_valid_slug(cand)
+        return nil
+      end
+      slug = cand
+    end
+    jrel = "pages/" + slug + ".json"
+    hrel = "pages/" + slug + ".html"
+    meta = nil
+    if self.workspace_has_file(draft_id, jrel)
+      meta = u_read_json(self.workspace_file_path(draft_id, jrel))
+    elsif self.workspace_deleted(meta_ws, jrel)
+      meta = nil
+    else
+      meta = @pages.page_meta(slug)
+    end
+    ctx2 = {"slug" => slug, "path" => "/", "query" => u_str(ctx, "query"), "auth" => "anonymous", "params" => {}}
+    if slug != @pages.home_slug()
+      ctx2["path"] = "/" + slug
+    end
+    if meta == nil || value_type(meta) != "hash"
+      return @pages.not_found(ctx2)
+    end
+    content = ""
+    if self.workspace_has_file(draft_id, hrel)
+      c = self.workspace_read_file(draft_id, hrel)
+      if c != nil
+        content = c
+      end
+    elsif self.workspace_deleted(meta_ws, hrel)
+      content = ""
+    else
+      content = @pages.page_content(slug)
+    end
+    tname = u_str(meta, "template")
+    if tname == ""
+      tname = "default"
+    end
+    layout = nil
+    trel = "templates/" + tname + ".html"
+    if self.workspace_has_file(draft_id, trel)
+      layout = self.workspace_read_file(draft_id, trel)
+    elsif self.workspace_deleted(meta_ws, trel)
+      layout = nil
+    end
+    if layout == nil && tname != "default"
+      drel = "templates/default.html"
+      if self.workspace_has_file(draft_id, drel)
+        layout = self.workspace_read_file(draft_id, drel)
+      end
+    end
+    if layout == nil
+      layout = @pages.layout_for(tname)
+    end
+    matched = self.preview_matched(ctx2, draft_id)
+    frag = @snippets.fragments(matched)
+    content2 = @snippets.apply_shortcodes(content, frag)
+    layout2 = @snippets.apply_shortcodes(layout, frag)
+    title = u_str(meta, "title")
+    if title == ""
+      title = @pages.site_title()
+    end
+    if title == ""
+      title = slug
+    end
+    markup = @pages.meta_html(meta, slug)
+    html = @pages.fill_layout(layout2, title, markup, content2, frag)
+    return {"status" => 200, "html" => html, "etag" => sha256_hex(html)}
+  end
+
+  # ---- publish ------------------------------------------------------
+
+  # Valide et publie un workspace : snapshot pages/templates atomique
+  # (publish.lock) + snippets live validés ; aucune écriture si erreur.
+  # contract: not expressible (payload JSON non fiable, validation dans le corps)
+  def publish(doc, username)
+    if doc == nil || value_type(doc) != "hash"
+      return {"ok" => false, "error" => "bad_json", "status" => 400}
+    end
+    draft_id = u_str(doc, "draft_id")
+    if !self.u_valid_draft_id(draft_id)
+      return {"ok" => false, "error" => "bad_draft_id", "status" => 400}
+    end
+    meta = self.get_workspace_meta(draft_id)
+    if meta == nil
+      return {"ok" => false, "error" => "draft_not_found", "status" => 404}
+    end
+    errors = []
+    snap_files = {}
+    snap_deletes = []
+    snippet_docs = []
+    snippet_deletes = []
+    snip_metas = {}
+    i = 0
+    files = u_hget(meta, "files")
+    fkeys = []
+    if files != nil && value_type(files) == "hash"
+      fkeys = files.keys
+    end
+    while i < fkeys.length
+      rel = fkeys[i]
+      vp = self.validate_path(rel)
+      if vp["ok"] != true
+        errors.push(rel + ": " + u_str(vp, "error"))
+      else
+        kind = u_str(vp, "kind")
+        if kind == "snippet" && u_str(vp, "ext") == "json"
+          slug = u_str(vp, "slug")
+          rawm = self.workspace_read_file(draft_id, rel)
+          sm = u_json_value(rawm)
+          if sm == nil || value_type(sm) != "hash"
+            errors.push(rel + ": meta JSON invalide")
+          else
+            snip_metas[slug] = sm
+          end
+        elsif kind == "snippet"
+          slug = u_str(vp, "slug")
+          if snip_metas[slug] == nil
+            lm = @snippets.get_live_meta(slug)
+            if lm != nil
+              snip_metas[slug] = lm
+            end
+          end
+        end
+      end
+      i += 1
+    end
+    # snippets docs complets
+    sk = snip_metas.keys
+    i = 0
+    while i < sk.length
+      slug = sk[i]
+      sm = snip_metas[slug]
+      kind = u_str(sm, "kind")
+      ext = "html"
+      if kind == "css"
+        ext = "css"
+      elsif kind == "js"
+        ext = "js"
+      elsif kind == "nina"
+        ext = "nina"
+      end
+      crel = "snippets/" + slug + "." + ext
+      code = nil
+      if self.workspace_has_file(draft_id, crel)
+        code = self.workspace_read_file(draft_id, crel)
+      else
+        live = @snippets.get_snippet(slug)
+        if live != nil
+          code = u_str(live, "code")
+        end
+      end
+      if code == nil
+        code = ""
+      end
+      doc_sn = {"slug" => slug, "title" => u_str(sm, "title"), "description" => u_str(sm, "description"), "kind" => kind, "placement" => u_str(sm, "placement"), "conditions" => u_hget(sm, "conditions"), "priority" => u_int(sm, "priority"), "active" => u_hget(sm, "active"), "code" => code}
+      if u_hget(sm, "priority") == nil
+        doc_sn["priority"] = 10
+      end
+      if u_hget(sm, "active") == nil
+        doc_sn["active"] = true
+      end
+      val = @snippets.validate_snippet(doc_sn)
+      if val["ok"] != true
+        errors.push("snippets/" + slug + ": " + str_join(val["errors"], "; "))
+      else
+        snippet_docs.push(doc_sn)
+      end
+      i += 1
+    end
+    # deletions
+    dels = u_hget(meta, "deletes")
+    if dels != nil && value_type(dels) == "array"
+      i = 0
+      while i < dels.length
+        rel = dels[i]
+        vp = self.validate_path(rel)
+        if vp["ok"] != true
+          errors.push(rel + ": " + u_str(vp, "error"))
+        else
+          kind = u_str(vp, "kind")
+          if kind == "page" || kind == "template"
+            snap_deletes.push(rel)
+          elsif kind == "snippet" && u_str(vp, "ext") == "json"
+            snippet_deletes.push(u_str(vp, "slug"))
+          end
+        end
+        i += 1
+      end
+    end
+    # pages/templates workspace
+    i = 0
+    while i < fkeys.length
+      rel = fkeys[i]
+      vp = self.validate_path(rel)
+      if vp["ok"] == true
+        kind = u_str(vp, "kind")
+        if kind == "page"
+          slug = u_str(vp, "slug")
+          ext = u_str(vp, "ext")
+          if ext == "json"
+            raw = self.workspace_read_file(draft_id, rel)
+            pm = u_json_value(raw)
+            if pm == nil || value_type(pm) != "hash"
+              errors.push(rel + ": meta JSON invalide")
+            else
+              if u_str(pm, "title") == ""
+                errors.push(rel + ": title requis")
+              end
+              if u_str(pm, "title").length > 200
+                errors.push(rel + ": title trop long")
+              end
+              pm["slug"] = slug
+              pm["published_at"] = time_now()
+              pm["published_by"] = username
+              snap_files[rel] = json_stringify(pm) + "\n"
+            end
+          else
+            c = self.workspace_read_file(draft_id, rel)
+            if c == nil
+              errors.push(rel + ": contenu illisible")
+            elsif c.length > 1048576
+              errors.push(rel + ": contenu trop grand")
+            else
+              snap_files[rel] = c
+            end
+          end
+        elsif kind == "template"
+          c = self.workspace_read_file(draft_id, rel)
+          if c == nil
+            errors.push(rel + ": template illisible")
+          elsif c.length > 1048576
+            errors.push(rel + ": template trop grand")
+          else
+            snap_files[rel] = c
+          end
+        end
+      end
+      i += 1
+    end
+    # Une page doit avoir meta + html (workspace ou snapshot courant).
+    pslugs = []
+    skeys = snap_files.keys
+    i = 0
+    while i < skeys.length
+      rel = skeys[i]
+      if str_starts_with(rel, "pages/") && str_ends_with(rel, ".json")
+        slug = u_sub(rel, 6, rel.length - 11)
+        pslugs.push(slug)
+      end
+      i += 1
+    end
+    # validation croisée meta/html pour les pages touchées
+    i = 0
+    while i < pslugs.length
+      slug = pslugs[i]
+      jrel = "pages/" + slug + ".json"
+      hrel = "pages/" + slug + ".html"
+      if snap_files[jrel] != nil
+        has_html = false
+        if snap_files[hrel] != nil
+          has_html = true
+        elsif path_kind(@store.snapshot_dir(@store.current_rev()) + "/" + hrel) == "file"
+          has_html = true
+        end
+        if !has_html
+          errors.push(jrel + ": page html manquant")
+        end
+      end
+      i += 1
+    end
+    if errors.length > 0
+      return {"ok" => false, "error" => "validation_failed", "status" => 400, "errors" => errors}
+    end
+    if skeys.length == 0 && snap_deletes.length == 0 && snippet_docs.length == 0 && snippet_deletes.length == 0
+      return {"ok" => false, "error" => "empty_draft", "status" => 409}
+    end
+    self.ensure_dirs()
+    lfd = file_lock(@store.root() + "/state/publish.lock")
+    rev = ""
+    if skeys.length > 0 || snap_deletes.length > 0
+      rev = @store.next_rev()
+      @store.create_snapshot_from_current(rev)
+      i = 0
+      while i < skeys.length
+        @store.write_snapshot_file(rev, skeys[i], snap_files[skeys[i]], 420)
+        i += 1
+      end
+      i = 0
+      while i < snap_deletes.length
+        p = @store.snapshot_dir(rev) + "/" + snap_deletes[i]
+        if path_kind(p) == "file"
+          remove(p)
+        end
+        i += 1
+      end
+      @store.write_manifest(rev)
+      @store.write_current(rev)
+      @store.append_history(rev)
+    end
+    saved = []
+    i = 0
+    while i < snippet_docs.length
+      res = @snippets.save_snippet(snippet_docs[i], username)
+      if res["ok"] == true
+        saved.push(u_str(snippet_docs[i], "slug"))
+      end
+      i += 1
+    end
+    sdel = []
+    i = 0
+    while i < snippet_deletes.length
+      res2 = @snippets.delete_snippet(snippet_deletes[i])
+      if res2["ok"] == true
+        sdel.push(snippet_deletes[i])
+      end
+      i += 1
+    end
+    file_unlock(lfd)
+    meta["status"] = "published"
+    meta["published_rev"] = rev
+    meta["published_at"] = time_now()
+    meta["published_by"] = username
+    atomic_write_file(self.workspace_meta_path(draft_id), json_stringify(meta) + "\n", 420)
+    self.audit("publish", draft_id + " rev=" + rev + " snippets=" + to_s(saved.length) + " by=" + u_sanitize_line(username))
+    return {"ok" => true, "draft_id" => draft_id, "rev" => rev, "pages" => self.filter_root(skeys, "pages/"), "templates" => self.filter_root(skeys, "templates/"), "snippets_saved" => saved, "snippets_deleted" => sdel, "deletes" => snap_deletes}
+  end
+
+  # contract: not expressible (filtrage de chemins internes)
+  def filter_root(rels, prefix)
+    out = []
+    i = 0
+    while i < rels.length
+      if str_starts_with(rels[i], prefix)
+        out.push(rels[i])
+      end
+      i += 1
+    end
+    return out
+  end
+end

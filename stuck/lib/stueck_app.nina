@@ -325,6 +325,20 @@ class StueckApp < RegalApp
   end
 
   # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_studio(sreq)
+    allowed = ["GET"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    session = @auth.session_from_request(sreq)
+    if session == nil
+      return @admin.u_redirect("/admin/login")
+    end
+    resp = @admin.u_html_response(200, @admin.studio_html(session))
+    return self.add_admin_security(resp)
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
   def api_method_not_allowed(sreq, allowed)
     allow = ""
     i = 0
@@ -368,6 +382,70 @@ class StueckApp < RegalApp
         return self.api_method_not_allowed(sreq, ["GET"])
       end
       return @admin.api_session(session)
+    end
+    if path == "/admin/api/studio/quota"
+      if method != "GET"
+        return self.api_method_not_allowed(sreq, ["GET"])
+      end
+      return @admin.api_studio_quota()
+    end
+    if path == "/admin/api/studio/jobs"
+      if method == "GET"
+        return @admin.api_studio_jobs()
+      end
+      if method == "POST"
+        doc = sreq.json_body()
+        return @admin.api_studio_create_job(doc, user)
+      end
+      return self.api_method_not_allowed(sreq, ["GET", "POST"])
+    end
+    if path == "/admin/api/studio/apply"
+      if method != "POST"
+        return self.api_method_not_allowed(sreq, ["POST"])
+      end
+      return @admin.api_studio_apply(sreq.json_body(), user)
+    end
+    if path == "/admin/api/studio/preview"
+      if method != "POST"
+        return self.api_method_not_allowed(sreq, ["POST"])
+      end
+      return @admin.api_studio_preview(sreq.json_body())
+    end
+    if path == "/admin/api/studio/preview/revoke"
+      if method != "POST"
+        return self.api_method_not_allowed(sreq, ["POST"])
+      end
+      return @admin.api_studio_preview_revoke(sreq.json_body())
+    end
+    if path == "/admin/api/studio/publish"
+      if method != "POST"
+        return self.api_method_not_allowed(sreq, ["POST"])
+      end
+      return @admin.api_studio_publish(sreq.json_body(), user)
+    end
+    if str_starts_with(path, "/admin/api/studio/jobs/")
+      rest = @util.u_sub(path, 23, path.length - 23)
+      if rest == ""
+        return @admin.u_api_error(404, "not_found")
+      end
+      if str_ends_with(rest, "/cancel")
+        if method != "POST"
+          return self.api_method_not_allowed(sreq, ["POST"])
+        end
+        id = @util.u_sub(rest, 0, rest.length - 7)
+        return @admin.api_studio_cancel(id)
+      end
+      if method != "GET"
+        return self.api_method_not_allowed(sreq, ["GET"])
+      end
+      return @admin.api_studio_job(rest)
+    end
+    if str_starts_with(path, "/admin/api/studio/drafts/")
+      if method != "GET"
+        return self.api_method_not_allowed(sreq, ["GET"])
+      end
+      rest = @util.u_sub(path, 25, path.length - 25)
+      return @admin.api_studio_draft(rest)
     end
     if path == "/admin/api/pages"
       if method != "GET"
@@ -603,6 +681,9 @@ class StueckApp < RegalApp
     if path == "/admin" || path == "/admin/"
       return self.route_admin_dashboard(sreq)
     end
+    if path == "/admin/studio" || path == "/admin/studio/"
+      return self.route_studio(sreq)
+    end
     return @admin.u_html_response(404, "<!doctype html><html><body><h1>404</h1><p>Not Found</p></body></html>\n")
   end
 
@@ -630,6 +711,16 @@ class StueckApp < RegalApp
     doc = @store.lookup_preview(token)
     if doc == nil
       return self.preview_error("Preview expired or invalid")
+    end
+    if @util.u_str(doc, "kind") == "studio"
+      draft_id = @util.u_str(doc, "draft_id")
+      sctx = {"slug" => "", "path" => rel, "query" => sreq.query(), "auth" => "anonymous", "params" => {}}
+      rendered = @studio.render_preview(draft_id, rel, sctx)
+      if rendered == nil
+        return self.preview_error("Preview path not allowed")
+      end
+      h = [["Content-Type", "text/html; charset=utf-8"], ["Cache-Control", "no-store"], ["X-Robots-Tag", "noindex"], ["Content-Security-Policy", "default-src 'self'; style-src 'self'; img-src 'self'; frame-ancestors 'self'; sandbox"]]
+      return {"status" => rendered["status"], "headers" => h, "body" => rendered["html"]}
     end
     slug = @util.u_str(doc, "slug")
     expected = "/"
@@ -693,6 +784,7 @@ class StueckApp < RegalApp
     @store = StueckStore.new(@data_root)
     @store.init_store()
     @pages = StueckPages.new(@store)
+    @studio = StueckStudio.new(@store, @pages, StueckSnippets.new(@store))
     @auth = StueckAuth.new(@store)
     @admin = StueckAdmin.new(@store, @pages, @auth)
     @client_ip = tcp_peer_addr(fd)

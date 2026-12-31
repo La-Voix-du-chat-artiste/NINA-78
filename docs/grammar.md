@@ -510,6 +510,12 @@ graphes/Property/Vector/Bytes.
 Tous littéraux (pas de regex), binaire-compris (octets nuls conservés),
 allocation arène uniquement.
 
+### 10.3bis Suspension bornée (M4 Stück)
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `sleep_ms(ms)` | suspend le thread courant pendant `ms` millisecondes (entier `0..3600000`) ; retourne `nil` ; `EINTR` repris | `SP_ERR_TYPE` |
+
 ### 10.4 Filesystem atomique (M1 Stück, D7/S1.4)
 
 Chemins < 4096 octets, allocation arène uniquement (aucun `malloc`).

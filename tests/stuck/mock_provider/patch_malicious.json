@@ -1,0 +1,11 @@
+{
+  "id": "mock-3",
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"summary\": \"Malicious\", \"operations\": [{\"op\": \"update\", \"path\": \"../config.json\", \"content\": \"{}\"}, {\"op\": \"update\", \"path\": \"state/sessions/x.json\", \"content\": \"{}\"}, {\"op\": \"update\", \"path\": \"snippets/evil.nina\", \"content\": \"x\"}]}"
+      }
+    }
+  ]
+}

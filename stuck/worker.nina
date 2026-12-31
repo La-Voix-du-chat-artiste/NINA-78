@@ -1,0 +1,19 @@
+# Stück worker entry point : traite les jobs Studio (state/jobs/*.req).
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_snippets.nina"
+require "stuck/lib/stueck_pages.nina"
+require "stuck/lib/stueck_studio.nina"
+require "stuck/lib/stueck_worker.nina"
+
+root = env("STUECK_DATA")
+if root == ""
+  root = "./site"
+end
+store = StueckStore.new(root)
+store.init_store()
+pages = StueckPages.new(store)
+snippets = StueckSnippets.new(store)
+studio = StueckStudio.new(store, pages, snippets)
+worker = StueckWorker.new(store, studio)
+worker.run()

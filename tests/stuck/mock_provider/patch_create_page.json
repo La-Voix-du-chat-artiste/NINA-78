@@ -1,0 +1,16 @@
+{
+  "id": "mock-2",
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "```json\n{\"summary\": \"Create studio page\", \"operations\": [{\"op\": \"create\", \"path\": \"pages/studio.json\", \"content\": \"{\\\"slug\\\": \\\"studio\\\", \\\"title\\\": \\\"Studio Page\\\", \\\"description\\\": \\\"Created by Studio\\\", \\\"template\\\": \\\"default\\\"}\\n\"}, {\"op\": \"create\", \"path\": \"pages/studio.html\", \"content\": \"<h1>Studio Created</h1>\\n<p>New page from Studio.</p>\\n\"}]}\n```"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 80,
+    "completion_tokens": 40,
+    "total_tokens": 120
+  }
+}

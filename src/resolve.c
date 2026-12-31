@@ -774,6 +774,7 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "shutdown",
                                                "hot_restart",
                                                "time_now",
+                                               "sleep_ms",
                                                "file_lock",
                                                "file_unlock",
                                                "exit",
