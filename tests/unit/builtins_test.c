@@ -343,6 +343,52 @@ static void test_to_i(void)
     expect_error("to_i non chaine", "5.to_i", SP_ERR_NAME);
 }
 
+/* ---------------------------------------------------------------- */
+/* base64 / URL (M1 Stück helpers)                                   */
+/* ---------------------------------------------------------------- */
+
+static void test_base64_url(void)
+{
+    expect_true("base64 padding 0",
+                "s = base64_encode(\"hello\")\n", "s == \"aGVsbG8=\"");
+    expect_true("base64 padding 1",
+                "s = base64_encode(\"a\")\n", "s == \"YQ==\"");
+    expect_true("base64 padding 2",
+                "s = base64_encode(\"ab\")\n", "s == \"YWI=\"");
+    expect_true("base64 vide", "s = base64_encode(\"\")\n", "s == \"\"");
+    expect_true("base64 roundtrip octets nuls",
+                "raw = \"a\\0b\\nc\"\n"
+                "s = base64_encode(raw)\n"
+                "d = base64_decode(s)\n", "d == raw");
+    expect_true("base64_decode existant",
+                "s = base64_decode(\"aGVsbG8=\")\n", "s == \"hello\"");
+
+    expect_true("url_encode espaces et slash",
+                "s = url_encode(\"hello world/x?y=1\")\n",
+                "s == \"hello%20world%2Fx%3Fy%3D1\"");
+    expect_true("url_encode unreserved",
+                "s = url_encode(\"AZaz09-_.~\")\n",
+                "s == \"AZaz09-_.~\"");
+    expect_true("url_decode percent",
+                "s = url_decode(\"a%20b%2fc\")\n", "s == \"a b/c\"");
+    expect_true("url_decode plus",
+                "s = url_decode(\"a+b\")\n", "s == \"a b\"");
+    expect_true("url_decode percent invalide litteral",
+                "s = url_decode(\"%zz%2\")\n", "s == \"%zz%2\"");
+    expect_true("url roundtrip",
+                "raw = \"a b/c?d=e&f=%\"\n"
+                "s = url_decode(url_encode(raw))\n", "s == raw");
+
+    expect_error("base64_encode type",
+                 "x = base64_encode(1)\n", SP_ERR_TYPE);
+    expect_error("base64_decode arite",
+                 "x = base64_decode(\"a\", \"b\")\n", SP_ERR_ARITY);
+    expect_error("url_encode type",
+                 "x = url_encode(nil)\n", SP_ERR_TYPE);
+    expect_error("url_decode arite",
+                 "x = url_decode()\n", SP_ERR_ARITY);
+}
+
 int main(void)
 {
     SP_TEST_BEGIN_RUN("builtins_test");
@@ -353,5 +399,6 @@ int main(void)
     test_array_errors();
     test_growth_and_oom();
     test_puts_print();
+    test_base64_url();
     SP_TEST_END_RUN();
 }

@@ -5102,6 +5102,179 @@ static bool fn_base64_decode(SpBuiltinCtx *x)
     return true;
 }
 
+/* base64_encode(s) -> String : encodage base64 standard avec padding. */
+static bool fn_base64_encode(SpBuiltinCtx *x)
+{
+    static const char B64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    SpString *s = NULL;
+    SpString *out = NULL;
+    char *buf;
+    size_t n;
+    size_t out_len;
+    size_t i = 0;
+    size_t j = 0;
+
+    if (x->argc != 1 || !sp_value_as_string(x->args[0], &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "base64_encode attend une String");
+        return false;
+    }
+    n = s->len;
+    if (n > (SIZE_MAX - 2) / 4) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "base64_encode: taille d'entree excessive");
+        return false;
+    }
+    out_len = ((n + 2) / 3) * 4;
+    if (out_len > SP_MAX_STRING_BYTES) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "base64_encode: sortie trop grande");
+        return false;
+    }
+    buf = sp_arena_alloc(x->arena, out_len == 0 ? 1 : out_len);
+    if (buf == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (base64_encode)");
+        return false;
+    }
+    while (i < n) {
+        size_t rem = n - i;
+        uint32_t a = (uint8_t)s->bytes[i];
+        uint32_t b = rem > 1 ? (uint8_t)s->bytes[i + 1] : 0;
+        uint32_t c = rem > 2 ? (uint8_t)s->bytes[i + 2] : 0;
+        uint32_t triple = (a << 16) | (b << 8) | c;
+
+        buf[j++] = B64[(triple >> 18) & 0x3f];
+        buf[j++] = B64[(triple >> 12) & 0x3f];
+        if (rem > 1) {
+            buf[j++] = B64[(triple >> 6) & 0x3f];
+        } else {
+            buf[j++] = '=';
+        }
+        if (rem > 2) {
+            buf[j++] = B64[triple & 0x3f];
+        } else {
+            buf[j++] = '=';
+        }
+        i += 3;
+    }
+    if (!sp_string_from_bytes(x->arena, buf, out_len, &out)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (base64_encode)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+static int url_unhex(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* url_decode(s) -> String : decode %XX (hex valide) et '+' -> espace.
+ * Un '%' invalide (pas deux hex) reste litteral. */
+static bool fn_url_decode(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpString *out = NULL;
+    char *buf;
+    size_t i = 0;
+    size_t j = 0;
+
+    if (x->argc != 1 || !sp_value_as_string(x->args[0], &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "url_decode attend une String");
+        return false;
+    }
+    buf = sp_arena_alloc(x->arena, s->len == 0 ? 1 : s->len);
+    if (buf == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (url_decode)");
+        return false;
+    }
+    while (i < s->len) {
+        char c = s->bytes[i];
+
+        if (c == '%' && i + 2 < s->len) {
+            int hi = url_unhex(s->bytes[i + 1]);
+            int lo = url_unhex(s->bytes[i + 2]);
+
+            if (hi >= 0 && lo >= 0) {
+                buf[j++] = (char)((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if (c == '+') {
+            buf[j++] = ' ';
+        } else {
+            buf[j++] = c;
+        }
+        i++;
+    }
+    if (!sp_string_from_bytes(x->arena, buf, j, &out)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (url_decode)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+/* url_encode(s) -> String : percent-encodage RFC 3986, octets non
+ * unreserved -> %XX majuscules (espace -> %20, '+' -> %2B). */
+static bool fn_url_encode(SpBuiltinCtx *x)
+{
+    static const char HEXU[] = "0123456789ABCDEF";
+    SpString *s = NULL;
+    SpString *out = NULL;
+    char *buf;
+    size_t i;
+    size_t j = 0;
+
+    if (x->argc != 1 || !sp_value_as_string(x->args[0], &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "url_encode attend une String");
+        return false;
+    }
+    if (s->len > SP_MAX_STRING_BYTES / 3) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "url_encode: sortie trop grande");
+        return false;
+    }
+    buf = sp_arena_alloc(x->arena, s->len * 3 + 1);
+    if (buf == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (url_encode)");
+        return false;
+    }
+    for (i = 0; i < s->len; i++) {
+        unsigned char c = (unsigned char)s->bytes[i];
+
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '.' || c == '~') {
+            buf[j++] = (char)c;
+        } else {
+            buf[j++] = '%';
+            buf[j++] = HEXU[c >> 4];
+            buf[j++] = HEXU[c & 0x0f];
+        }
+    }
+    if (!sp_string_from_bytes(x->arena, buf, j, &out)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (url_encode)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
 /* exit(code) -> nil : sortie immédiate du processus (code 0..255). */
 static bool fn_exit(SpBuiltinCtx *x)
 {
@@ -6366,6 +6539,9 @@ static const SpBuiltinInfo k_builtins[] = {
     { "ord", 3, SP_RECV_NONE, 1, 1, fn_ord, NULL },
     { "char_by_code", 12, SP_RECV_NONE, 1, 1, fn_char_by_code, NULL },
     { "base64_decode", 13, SP_RECV_NONE, 1, 1, fn_base64_decode, NULL },
+    { "base64_encode", 13, SP_RECV_NONE, 1, 1, fn_base64_encode, NULL },
+    { "url_decode",    10, SP_RECV_NONE, 1, 1, fn_url_decode,    NULL },
+    { "url_encode",    10, SP_RECV_NONE, 1, 1, fn_url_encode,    NULL },
     { "exit",          4,  SP_RECV_NONE, 0, 1, fn_exit,          NULL },
     { "env",           3,  SP_RECV_NONE, 1, 1, fn_env,           NULL },
     /* CP-46 : poll lecture (boucle accept non bloquante) */

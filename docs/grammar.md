@@ -460,6 +460,15 @@ req/s à -c 1, 5 975 req/s à -c 10 — tableau complet dans `DEVLOG.md`
 | `write_file(path, data)` | tronque/crée (`wb`), écrit toute la `String` (binaire-compris) → octets écrits (entier) | `SP_ERR_TYPE` (7) si `data` non-String, `SP_ERR_IO`, `SP_ERR_LIMIT` |
 | `append_file(path, data)` | ajoute/crée (`ab`), idem → octets écrits | idem |
 
+Helpers encodage/URL (M1 Stück, purs, sans allocation hors arène) :
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `base64_encode(s)` | base64 standard RFC 4648 avec padding `=` ; entrée String (binaire) → String | `SP_ERR_TYPE`, `SP_ERR_LIMIT` (sortie > `SP_MAX_STRING_BYTES`) |
+| `base64_decode(s)` | décode base64 avec padding (entrée invalide → `SP_ERR_*` documenté par l'implémentation) | `SP_ERR_TYPE`, `SP_ERR_LIMIT` |
+| `url_encode(s)` | percent-encodage RFC 3986, octets non-unreserved → `%XX` majuscules (espace → `%20`, `+` → `%2B`) | `SP_ERR_TYPE`, `SP_ERR_LIMIT` |
+| `url_decode(s)` | décode `%XX` hex valide et `+` → espace ; `%` invalide laissé littéral | `SP_ERR_TYPE` |
+
 Pas de streaming, pas d'accès aléatoire, pas de verrou : la String
 source (déjà en arène) est écrite d'un coup, aucun tampon intermédiaire
 (`make check-alloc` reste vert). C'est le premier pas vers la

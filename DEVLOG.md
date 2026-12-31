@@ -2227,3 +2227,15 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   revue par milestone (§7), corrections de nommage.
 - **Non-claims** : toujours aucun code/builtin/test ajouté ; docs seulement,
   NeXS31/RV32 inchangés.
+
+## Stück M1 — helpers encodage/URL (`base64_encode`, `url_decode`, `url_encode`) (2026-12-31)
+
+- Ajout des builtins sans récepteur `base64_encode(s)`, `url_decode(s)`,
+  `url_encode(s)` dans `src/builtins.c` + whitelist `src/resolve.c`
+  (`base64_decode` existait déjà) : base64 standard avec padding,
+  percent-encodage RFC 3986, décodage `%XX`/`+` avec `%` invalide laissé
+  littéral. Zéro malloc (arène uniquement), bornes `SP_MAX_STRING_BYTES`.
+- Tests unitaires `tests/unit/builtins_test.c` (padding 0/1/2, vide,
+  roundtrip avec octet nul, URL roundtrip, `%` invalide, erreurs de type/
+  arité) ; `make test` OK (dont `check-alloc`), fichier golden restauré.
+- Docs : `docs/grammar.md` §10.1 (table des helpers encodage/URL).

@@ -782,6 +782,9 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "value_type",
                                                "char_by_code",
                                                "base64_decode",
+                                               "base64_encode",
+                                               "url_decode",
+                                               "url_encode",
                                                /* Hosted GFX adapter */
                                                "gfx_open", "gfx_present",
                                                "gfx_poll", "gfx_now_ns",
