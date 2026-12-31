@@ -2159,3 +2159,34 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   expériences Phase 0 E1–E10, décisions §17.
 - **Non-claims** : aucun code/builtin/test/worker ajouté ; NeXS31/RV32 et
   gates inchangés.
+
+## Stück — coding plan v1 (branche `Stück`, 2026-12-31)
+
+- **Nouveau document** : `plans/STUCK_CODING_PLAN.md` (v1) ; `README.md`,
+  `STUCK_DISCOVERY.md` (lien plan) et `STUCK_GAPS_DISCOVERY.md` (lien plan)
+  mis à jour. Aucun code ajouté.
+- **Décisions verrouillées D1–D12** : produit autonome sur Regal/NINA-78 ;
+  correction docs Hash/`require` ; parseur HTTP `http_read_request` en builtin
+  C avec résultat Hash (pas de crash acteur) ; JSON `json_parse` résultat
+  `{"ok":true/false,...}` + `json_stringify` (objets=Hash, int/float, limites) ;
+  auth mono-admin env + sessions fichiers + CSRF + rate-limit (worker si
+  PBKDF2 pénalise) ; store fichier `site/` avec `CURRENT`/snapshots/JSON meta ;
+  builtins fichiers `atomic_write_file`/`mkdir`/`remove`/`rename`/`realpath` ;
+  snippets `html`/`css`/`js` au MVP puis `nina` boot-load + restart-on-publish
+  (ou runner/déféré selon gates) ; Studio worker W1 NINA-78 par défaut,
+  fallback W2 sidecar, JSON non-streaming, patchs front-only ; assets hors
+  snapshots servis par reverse proxy ; upload média différé ; preview token
+  isolée.
+- **Milestones** : M0 spikes Phase 0 (S0.1–S0.6 / E1–E10) ; M1 builtins
+  runtime S1.1–S1.7 (request reader, JSON, base64/URL, filesystem atomique,
+  helpers chaînes, client HTTP/TLS W1, docs) ; M2 Stück Core (serveur/routes,
+  store/pages/templates/SEO, auth/admin, pages CRUD/preview/publish/rollback,
+  API JSON) ; M3 Stück Snippets (modèle/résolveur/conditions/placements,
+  admin UI/API/révisions/import-export/safe mode, validation, `nina` snippets
+  sous gate) ; M4 Stück Studio (job queue worker mock/provider, patch
+  validation/apply/preview/publish/rollback, UI chat) ; M5 durcissement,
+  sécurité, déploiement Caddy/systemd, docs et gates complètes.
+- **Traçabilité** : matrice G1–G12 / I1–I8 → tâches ; commandes de gates
+  (make test, check-alloc, test-asan, regal/*, stuck/*, TLS) ; risques et
+  non-claims v1 (pas de PHP/WP, comptes publics, upload média, multi-tenant,
+  `nina` généré par chat, sandbox NINA).

@@ -12,6 +12,9 @@ before any code is written. It is not a specification.
 **Companion:** `STUCK_GAPS_DISCOVERY.md` (v0.1) is the dedicated discovery on
 the NINA-78/Regal gaps summarized in §7 (verified source behavior, options,
 proposed builtin increments, Phase 0 experiments, decisions).
+**Coding plan:** `plans/STUCK_CODING_PLAN.md` (v1) locks decisions D1–D12 and
+breaks implementation into milestones M0–M5 (Phase 0 spikes → runtime builtins
+→ Stück Core → Stück Snippets → Stück Studio → hardening).
 
 > **v0.2 revision note.** v0.1 misread "WP + base44 composition" as an
 > integration of the actual WordPress and Base44 services. The clarification

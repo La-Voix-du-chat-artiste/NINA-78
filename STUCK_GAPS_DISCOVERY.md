@@ -1,7 +1,9 @@
 # Discovery — NINA-78 / Regal gaps for Stück
 
 **Status:** v0.1 (dedicated gap discovery) · 2026-12-30
-**Branch:** `Stück` · **Companion to:** `STUCK_DISCOVERY.md` (v0.2, same branch)
+**Branch:** `Stück` · **Companion to:** `STUCK_DISCOVERY.md` (v0.3, same branch)
+**Coding plan:** `plans/STUCK_CODING_PLAN.md` (v1) turns these gaps into tasks
+S0.1–S5.4 / builtins S1.1–S1.7 with locked decisions D1–D12.
 **Scope:** deep dive on the gaps listed in `STUCK_DISCOVERY.md` §7:
 Regal's single 65 536-byte read and header/body parsing limits, missing JSON
 support, sessions/cookies/CSRF, HTTP/LLM client, `require(path)` reload/
