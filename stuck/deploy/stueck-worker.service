@@ -1,0 +1,36 @@
+[Unit]
+Description=Stück Studio worker (NINA-78)
+Documentation=file:/opt/stueck/docs/stuck.md
+After=network-online.target
+Wants=network-online.target
+# Supervisor restart policy is part of the worker MVP contract:
+# crashes (including contract failures / arena exhaustion) are contained by
+# the process boundary and restarted. No queue leases/heartbeat.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=stueck
+Group=stueck
+# Compiled NINA binaries read top-level require files (stuck/lib/*.nina)
+# from the working directory at runtime: keep /opt/stueck read-only and
+# mount the site data dir under /var/lib/stueck.
+WorkingDirectory=/opt/stueck
+EnvironmentFile=/etc/stueck/stueck-worker.env
+ExecStart=/opt/stueck/stueck-worker --contracts=all
+Restart=always
+RestartSec=2
+# Optional periodic clean exit bounds NINA arena growth over long runs:
+# set STUECK_WORKER_MAX_JOBS in stueck-worker.env; Restart=always also
+# restarts after a clean exit.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/stueck
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

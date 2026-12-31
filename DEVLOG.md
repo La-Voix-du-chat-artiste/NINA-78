@@ -2536,3 +2536,42 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   once/supervisor loop (no streaming/leases); preview/publish use current
   snapshot + workspace overlay; snapshot rollback restores pages/templates
   only; request body cap 64 KiB still bounds single-op content over HTTP.
+
+## Studio worker MVP — discovery, plan, Eiffel contracts & hardening (2026-12-31)
+
+- **Docs:** `STUCK_WORKER_MVP_DISCOVERY.md` (baseline evidence, findings
+  W-F1..W-F7, locked constraints/non-claims), `plans/STUCK_WORKER_MVP_CODING_PLAN.md`
+  (W1–W5, decisions W-D1..W-D9, gate matrix) and
+  `docs/stuck_worker_contracts.md` (class invariants, method
+  requires/ensures/n-e table, job-protocol postconditions, provider/TLS/
+  secrecy contract, failure containment/supervisor contract, test coverage).
+- **Worker state-machine hardening** (`stuck/lib/stueck_worker.nina`,
+  `stuck/lib/stueck_studio.nina`): claimed_at written atomically after
+  rename(req,run) and preferred by stale recovery (fixes false staleness
+  from queue age); valid `.res` without `.done` promoted to `.done` with
+  usage/log recovery (`job_res_recovered`); `.done` without `.res` yields
+  `error/missing_res`; invariant + clamp `stale_sec * 1000 > timeout_ms`;
+  no streaming/SSE, no queue leases beyond rename/stale, no provider retries.
+- **Eiffel contracts** (`StueckWorker`): added invariants
+  `stale_after_timeout`, `mock_delay_non_negative` and clauses on
+  trusted internal methods (`check_cancel`, `finish_error`, `finish_done`,
+  `record_usage`, `build_context`, `build_provider_payload`, `strip_fence`,
+  `wait_delay`, `process_job`); untrusted provider/job data remains n/e and
+  body-validated. New negative fixture
+  `tests/stuck/contracts/worker_precondition.nina` (write_json nil → rc13
+  under all / skipped under off); extended `studio_probe.nina` with
+  `stream:false`, delimited `<site_context>`, previous turns, session/password
+  hash markers excluded; updated `docs/stuck_contracts.md` row.
+- **Supervisor/deploy:** `stuck/deploy/stueck-worker.service`
+  (WorkingDirectory=/opt/stueck, EnvironmentFile, ExecStart=... --contracts=all,
+  Restart=always, RestartSec=2, StartLimitIntervalSec=0, hardening,
+  ReadWritePaths) and `stuck/deploy/stueck-worker.env.example` (provider env,
+  timeout/stale/poll/max jobs, mock-fixture note, 0600 key warning).
+- **Tests:** `tests/run_stuck_studio.sh` adds res-without-done promotion,
+  fresh claimed_at stays running, done-without-res error, stale clamp log
+  check, API key non-leakage in compiled worker result/log, worker
+  precondition all/off, and secret-marker context checks; docs/stuck.md
+  worker section + limits updated; README/DEVLOG updated.
+- **Gates:** `tests/run_stuck_studio.sh`, `run_stuck_core.sh`,
+  `run_stuck_snippets.sh`, `run_stuck_contracts.sh`, `make test`,
+  `make test-asan`, Regal gates unchanged all green.

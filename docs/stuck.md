@@ -49,7 +49,7 @@ start them from the repository/runtime root.
 | `STUECK_STUDIO_DAILY_JOBS` | `50` | Max Studio jobs created per UTC day (1..10000, `state/studio/quota/day-<n>.json`) |
 | `STUECK_STUDIO_PREVIEW_TTL` | `900` | Studio draft preview token TTL seconds (1..86400) |
 | `STUECK_WORKER_TIMEOUT_MS` | `15000` | Worker wall-clock/provider timeout per job (1..3600000) |
-| `STUECK_WORKER_STALE_SEC` | `300` | Stale `.run` recovery threshold seconds |
+| `STUECK_WORKER_STALE_SEC` | `300` | Stale `.run` recovery threshold seconds (clamped so `stale_sec * 1000 > timeout_ms`) |
 | `STUECK_WORKER_ONCE` | `0`/unset | `1`: drain currently queued jobs then exit (tests/supervisor loops) |
 | `STUECK_WORKER_MAX_JOBS` | `0` | `0` unlimited; stop after N processed jobs |
 | `STUECK_WORKER_POLL_MS` | `100` | Idle worker poll sleep (0..60000) |
@@ -218,6 +218,21 @@ Jobs are files under `STUECK_DATA/state/jobs/`:
 5. `stuck/worker.nina` supports `STUECK_WORKER_ONCE=1` (drain then exit) and
    `STUECK_WORKER_MAX_JOBS=N`; production runs it under a supervisor
    (`Restart=always`, e.g. systemd) to restart after crashes.
+6. Worker MVP hardening (`STUCK_WORKER_MVP_DISCOVERY.md`,
+   `plans/STUCK_WORKER_MVP_CODING_PLAN.md`,
+   `docs/stuck_worker_contracts.md`): after claim the worker rewrites `.run`
+   with `claimed_at`; stale recovery prefers `claimed_at` over queue
+   `created_at`; a valid `.res` without `.done` is promoted to `.done`
+   (`recovered:true`, usage recorded) instead of being re-run or marked
+   stale; `.done` without `.res` reports `error/missing_res`;
+   `STUECK_WORKER_STALE_SEC * 1000 > STUECK_WORKER_TIMEOUT_MS` is enforced
+   by invariant/clamp. Supervisor unit template:
+   `stuck/deploy/stueck-worker.service` (`WorkingDirectory=/opt/stueck`,
+   `EnvironmentFile=/etc/stueck/stueck-worker.env`, `ExecStart=...
+   --contracts=all`, `Restart=always`, hardening); env template:
+   `stuck/deploy/stueck-worker.env.example`. Worker contract failures exit
+   the process and are contained/restarted by the supervisor; no streaming/
+   SSE, no queue leases beyond atomic rename + stale recovery, no retries.
 
 ### Provider adapter
 
@@ -237,8 +252,9 @@ model is instructed to return only a JSON patch object.
   `http_request` with `Authorization: Bearer` when `STUECK_AI_API_KEY` is
   set, timeout bounded by the job deadline. `https://` needs the
   `NINA78_TLS=1` build and certificate verification (`NINA78_HTTP_CA`
-  override available); without TLS the request returns a `provider_error`
-  (`tls` detail). Provider errors/status/non-JSON responses become `.err`
+  override available); real HTTPS provider calls therefore require the TLS
+  build (W1 choice: no sidecar), while tests use mock fixture mode without
+  network; without TLS the request returns a `provider_error`. Provider errors/status/non-JSON responses become `.err`
   codes (`provider_unconfigured`, `provider_error`, `provider_http`,
   `bad_provider_response`, `bad_patch_json`, `bad_patch_shape`).
 - `.res` records `{ok, summary, operations, meta:{job_id, provider, model,
@@ -444,7 +460,10 @@ curl -sS -b tmp/cookies.txt -H "X-CSRF-Token: $CSRF" \
   ops, malicious paths/oversize/nina rejection, failed validation keeps
   live untouched, worker provider errors/timeout/unconfigured/stale
   recovery, compiled worker `--contracts=all`, separate quota server,
-  `StueckStudio`/`StueckWorker` contract probe parity + precondition.
+  `StueckStudio`/`StueckWorker` contract probe parity + precondition;
+  worker recovery regressions (`claimed_at`, `.res`-without-`.done`
+  promotion, `.done`-without-`.res`, stale clamp) and API-key/context secret
+  exclusion; see `docs/stuck_worker_contracts.md`.
 - `sh tests/run_stuck_contracts.sh` — D13 coverage audit, interpreter and
   compiled `--contracts=all`/`--contracts=off` parity, precondition and
   invariant violation fixtures.
@@ -486,7 +505,10 @@ curl -sS -b tmp/cookies.txt -H "X-CSRF-Token: $CSRF" \
   per-job `.run`/`.err` state, no queue rebalancing/leases beyond stale
   recovery). Run it under a supervisor for crash restarts; tests use
   `STUECK_WORKER_ONCE=1`. `sleep_ms(ms)` was added as a bounded M4 builtin
-  for worker backoff/mock delays.
+  for worker backoff/mock delays. No provider retries: errors become `.err`
+  and admin resubmits a job; crash recovery relies on supervisor
+  `Restart=always` + stale recovery (see
+  `docs/stuck_worker_contracts.md`).
 - Provider adapter is non-streaming JSON only (OpenAI-compatible chat
   shape); no streaming/SSE, tool calls, image inputs or multi-provider
   routing. Mock fixtures cover tests without network; real HTTPS requires

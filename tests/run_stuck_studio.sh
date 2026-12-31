@@ -505,6 +505,40 @@ expect_eq "stale job recovered error" "$(json_get "$WORK/body" status)" "error"
 expect_eq "stale recovery code" "$(json_get "$WORK/body" result.error)" "stale_run_recovered"
 if [ -f "$WORK/site/state/jobs/$STALE_ID.run" ]; then fail "stale .run not cleaned"; else ok "stale .run cleaned"; fi
 
+echo "== Worker MVP recovery: res-without-done promotion, claimed_at, done-without-res, stale clamp, secret exclusion"
+# .res present without .done -> promoted to done
+RES_ID="job_00000000000000bb"
+printf '{"id":"%s","prompt":"recovered","created_at":1,"claimed_at":1}\n' "$RES_ID" > "$WORK/site/state/jobs/$RES_ID.run"
+printf '{"ok":true,"summary":"recovered result","operations":[],"meta":{"provider":"mock","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}}\n' > "$WORK/site/state/jobs/$RES_ID.res"
+STUECK_DATA="$WORK/site" STUECK_AI_MOCK_FILE="$MOCK/patch_hello.json" STUECK_WORKER_ONCE=1 \
+    "$BIN" stuck/worker.nina >"$WORK/worker.out" 2>"$WORK/worker.err"
+request -b "$WORK/cookies.txt" "http://127.0.0.1:$PORT/admin/api/studio/jobs/$RES_ID"
+expect_eq "res-without-done promoted done" "$(json_get "$WORK/body" status)" "done"
+expect_eq "res-without-done result preserved" "$(json_get "$WORK/body" result.summary)" "recovered result"
+if [ -f "$WORK/site/state/jobs/$RES_ID.run" ]; then fail "recovered res .run not cleaned"; else ok "recovered res .run cleaned"; fi
+if grep -q "job_res_recovered $RES_ID" "$WORK/site/state/studio/worker.log"; then ok "res recovery logged"; else fail "res recovery not logged"; fi
+# fresh claimed_at must protect against old created_at
+FRESH_ID="job_00000000000000cc"
+NOW=$(date +%s)
+printf '{"id":"%s","prompt":"active","created_at":1,"claimed_at":%s}\n' "$FRESH_ID" "$NOW" > "$WORK/site/state/jobs/$FRESH_ID.run"
+STUECK_DATA="$WORK/site" STUECK_AI_MOCK_FILE="$MOCK/patch_hello.json" STUECK_WORKER_ONCE=1 \
+    "$BIN" stuck/worker.nina >"$WORK/worker.out" 2>"$WORK/worker.err"
+request -b "$WORK/cookies.txt" "http://127.0.0.1:$PORT/admin/api/studio/jobs/$FRESH_ID"
+expect_eq "fresh claimed_at run stays running" "$(json_get "$WORK/body" status)" "running"
+if [ -f "$WORK/site/state/jobs/$FRESH_ID.run" ]; then ok "fresh run not recovered"; else fail "fresh run wrongly cleaned"; fi
+rm -f "$WORK/site/state/jobs/$FRESH_ID.run"
+# done without res -> error missing_res
+DONE_ID="job_00000000000000dd"
+printf '{"ok":true,"job_id":"%s"}\n' "$DONE_ID" > "$WORK/site/state/jobs/$DONE_ID.done"
+request -b "$WORK/cookies.txt" "http://127.0.0.1:$PORT/admin/api/studio/jobs/$DONE_ID"
+expect_eq "done without res status error" "$(json_get "$WORK/body" status)" "error"
+expect_eq "done without res error code" "$(json_get "$WORK/body" result.error)" "missing_res"
+# stale < timeout is clamped so stale window always exceeds timeout
+STUECK_DATA="$WORK/site" STUECK_AI_MOCK_FILE="$MOCK/patch_hello.json" STUECK_WORKER_TIMEOUT_MS=1000 STUECK_WORKER_STALE_SEC=1 STUECK_WORKER_ONCE=1 \
+    "$BIN" stuck/worker.nina >"$WORK/worker.out" 2>"$WORK/worker.err"
+expect_eq "stale clamp worker rc 0" "$?" "0"
+if grep -q "worker_start stale_sec=3 timeout_ms=1000" "$WORK/site/state/studio/worker.log"; then ok "stale_sec clamped above timeout"; else fail "stale_sec clamp missing"; tail -5 "$WORK/site/state/studio/worker.log"; fi
+
 echo "== S4.2 compiled worker --contracts=all with mock provider"
 post_json "$WORK/cookies.txt" "$CSRF" "http://127.0.0.1:$PORT/admin/api/studio/jobs" "$WORK/p_create.json"
 JOBC=$(json_get "$WORK/body" id)
@@ -513,11 +547,13 @@ if [ ! -x "$WORK/stueck_worker_bin" ]; then
     fail "compiled worker missing"; cat "$WORK/wcompile.err"
 else
     STUECK_DATA="$WORK/site" STUECK_AI_MOCK_FILE="$MOCK/patch_hello.json" STUECK_WORKER_ONCE=1 \
+        STUECK_AI_API_KEY="super-secret-key-XYZ" \
         "$WORK/stueck_worker_bin" --contracts=all >"$WORK/cworker.out" 2>"$WORK/cworker.err"
     expect_eq "compiled worker rc 0" "$?" "0"
     if [ -s "$WORK/cworker.err" ]; then fail "compiled worker stderr: $(head -1 "$WORK/cworker.err")"; else ok "compiled worker stderr empty"; fi
     request -b "$WORK/cookies.txt" "http://127.0.0.1:$PORT/admin/api/studio/jobs/$JOBC"
     expect_eq "compiled worker job done" "$(json_get "$WORK/body" status)" "done"
+    if grep -q "super-secret-key-XYZ" "$WORK/body" "$WORK/site/state/jobs/$JOBC.res" "$WORK/site/state/studio/worker.log"; then fail "API key leaked in result/log"; else ok "API key not leaked in result/log"; fi
 fi
 
 echo "== S4.5 admin API security (auth/CSRF/Origin/logout)"
@@ -574,9 +610,13 @@ if [ -s "$WORK/qserver.err" ]; then fail "quota server stderr non empty"; else o
 
 echo "== contract probe parity + precondition probe (StueckStudio/Worker)"
 rm -rf "$WORK/contracts_site"; cp -R tests/stuck/site "$WORK/contracts_site"
-"$BIN" --contracts=all tests/stuck/contracts/studio_probe.nina >"$WORK/sprobe_all.out" 2>"$WORK/sprobe_all.err"; RC_ALL=$?
+mkdir -p "$WORK/contracts_site/state/sessions"
+printf 'SECRET_SESSION_MARKER\n' > "$WORK/contracts_site/state/sessions/SECRET_SESSION_MARKER"
+STUECK_ADMIN_PASSWORD_HASH="SECRET_HASH_MARKER" "$BIN" --contracts=all tests/stuck/contracts/studio_probe.nina >"$WORK/sprobe_all.out" 2>"$WORK/sprobe_all.err"; RC_ALL=$?
 rm -rf "$WORK/contracts_site"; cp -R tests/stuck/site "$WORK/contracts_site"
-"$BIN" --contracts=off tests/stuck/contracts/studio_probe.nina >"$WORK/sprobe_off.out" 2>"$WORK/sprobe_off.err"; RC_OFF=$?
+mkdir -p "$WORK/contracts_site/state/sessions"
+printf 'SECRET_SESSION_MARKER\n' > "$WORK/contracts_site/state/sessions/SECRET_SESSION_MARKER"
+STUECK_ADMIN_PASSWORD_HASH="SECRET_HASH_MARKER" "$BIN" --contracts=off tests/stuck/contracts/studio_probe.nina >"$WORK/sprobe_off.out" 2>"$WORK/sprobe_off.err"; RC_OFF=$?
 expect_eq "studio probe all rc 0" "$RC_ALL" "0"
 expect_eq "studio probe off rc 0" "$RC_OFF" "0"
 if cmp -s "$WORK/sprobe_all.out" "$WORK/sprobe_off.out"; then ok "studio probe all/off identical"; else fail "studio probe outputs differ"; fi
@@ -585,12 +625,21 @@ rm -rf "$WORK/contracts_site"; cp -R tests/stuck/site "$WORK/contracts_site"
 expect_eq "studio precondition fails 13 under all" "$RC_PRE" "13"
 "$BIN" --contracts=off tests/stuck/contracts/studio_precondition.nina >"$WORK/spre_off.out" 2>"$WORK/spre_off.err"; RC_PRE_OFF=$?
 if [ "$RC_PRE_OFF" != "13" ]; then ok "studio precondition skipped under off (rc $RC_PRE_OFF)"; else fail "studio precondition still 13 under off"; fi
+rm -rf "$WORK/contracts_site"; cp -R tests/stuck/site "$WORK/contracts_site"
+"$BIN" --contracts=all tests/stuck/contracts/worker_precondition.nina >"$WORK/wpre_all.out" 2>"$WORK/wpre_all.err"; RC_WPRE=$?
+expect_eq "worker precondition fails 13 under all" "$RC_WPRE" "13"
+"$BIN" --contracts=off tests/stuck/contracts/worker_precondition.nina >"$WORK/wpre_off.out" 2>"$WORK/wpre_off.err"; RC_WPRE_OFF=$?
+if [ "$RC_WPRE_OFF" != "13" ]; then ok "worker precondition skipped under off (rc $RC_WPRE_OFF)"; else fail "worker precondition still 13 under off"; fi
 "$BIN" compile tests/stuck/contracts/studio_probe.nina -o "$WORK/studio_probe_bin" >"$WORK/spcompile.out" 2>"$WORK/spcompile.err"
 if [ -x "$WORK/studio_probe_bin" ]; then
     rm -rf "$WORK/contracts_site"; cp -R tests/stuck/site "$WORK/contracts_site"
-    "$WORK/studio_probe_bin" --contracts=all >"$WORK/csp_all.out" 2>"$WORK/csp_all.err"; CRC_ALL=$?
+    mkdir -p "$WORK/contracts_site/state/sessions"
+    printf 'SECRET_SESSION_MARKER\n' > "$WORK/contracts_site/state/sessions/SECRET_SESSION_MARKER"
+    STUECK_ADMIN_PASSWORD_HASH="SECRET_HASH_MARKER" "$WORK/studio_probe_bin" --contracts=all >"$WORK/csp_all.out" 2>"$WORK/csp_all.err"; CRC_ALL=$?
     rm -rf "$WORK/contracts_site"; cp -R tests/stuck/site "$WORK/contracts_site"
-    "$WORK/studio_probe_bin" --contracts=off >"$WORK/csp_off.out" 2>"$WORK/csp_off.err"; CRC_OFF=$?
+    mkdir -p "$WORK/contracts_site/state/sessions"
+    printf 'SECRET_SESSION_MARKER\n' > "$WORK/contracts_site/state/sessions/SECRET_SESSION_MARKER"
+    STUECK_ADMIN_PASSWORD_HASH="SECRET_HASH_MARKER" "$WORK/studio_probe_bin" --contracts=off >"$WORK/csp_off.out" 2>"$WORK/csp_off.err"; CRC_OFF=$?
     expect_eq "compiled studio probe all rc 0" "$CRC_ALL" "0"
     expect_eq "compiled studio probe off rc 0" "$CRC_OFF" "0"
     if cmp -s "$WORK/csp_all.out" "$WORK/csp_off.out"; then ok "compiled studio probe all/off identical"; else fail "compiled studio probe outputs differ"; fi

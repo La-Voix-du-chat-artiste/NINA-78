@@ -1,0 +1,15 @@
+# Violation volontaire de précondition (write_json doc nil).
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_snippets.nina"
+require "stuck/lib/stueck_pages.nina"
+require "stuck/lib/stueck_studio.nina"
+require "stuck/lib/stueck_worker.nina"
+
+st = StueckStore.new("tmp/stuck_studio_test/contracts_site")
+st.init_store()
+pg = StueckPages.new(st)
+sn = StueckSnippets.new(st)
+studio = StueckStudio.new(st, pg, sn)
+wk = StueckWorker.new(st, studio)
+puts(to_s(wk.write_json("tmp/stuck_studio_test/contracts_bad.json", nil)))

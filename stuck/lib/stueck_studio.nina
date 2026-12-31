@@ -320,6 +320,9 @@ class StueckStudio < StueckUtil
       end
       return {"ok" => true, "id" => id, "status" => "done", "result" => res}
     end
+    if path_kind(done_p) == "file"
+      return {"ok" => true, "id" => id, "status" => "error", "result" => {"ok" => false, "error" => "missing_res"}}
+    end
     if path_kind(err_p) == "file"
       err = u_read_json(err_p)
       st = "error"
