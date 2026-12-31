@@ -2190,3 +2190,40 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   (make test, check-alloc, test-asan, regal/*, stuck/*, TLS) ; risques et
   non-claims v1 (pas de PHP/WP, comptes publics, upload média, multi-tenant,
   `nina` généré par chat, sandbox NINA).
+
+## Stück — revue du coding plan + contrat Eiffel/DbC (branche `Stück`, 2026-12-31)
+
+- **Nouveaux documents** : `plans/STUCK_CODING_PLAN_REVIEW.md` (v1, revue du
+  plan v1 : constats R1–R15, plan contrat Eiffel) ; `plans/STUCK_CODING_PLAN.md`
+  passe en v2 (D13 + §1.1 + tâches/gates contrats + checklist de revue §7).
+  README, `STUCK_DISCOVERY.md`, `STUCK_GAPS_DISCOVERY.md` mis à jour.
+- **Contrat Eiffel/DbC (D13)** : `require`/`ensure`/`invariant`/`old`/`result`
+  obligatoires sur les classes NINA de Stück selon la whitelist pure de
+  NINA-78 (littéraux, self/params/@ivars/result/old, opérateurs, `length`/
+  `size` String/Array seulement ; pas d'appels utilisateur, pas d'allocation,
+  pas de `String#+`), vérité Ruby (`0`/`""`/`[]` vrais → comparaisons
+  explicites), `old` superficiel, pas de `require else`/`ensure then`.
+  Règle clé : les contrats gardent les **invariants internes/programmeur**
+  uniquement, jamais les entrées non fiables (HTTP/JSON/cookies/sessions/
+  patchs → Hashes de résultat/validation), car un échec de contrat dans un
+  acteur Regal crash l'acteur et peut tuer la boucle via `actor_drain()`.
+  Les binaires compilés démarrent `--contracts=off` (LIM-046) → `stueck`/
+  `stueck-worker` lancés avec `--contracts=all` en dev/tests/staging et prod
+  recommandée (units systemd), tests on/off + parité goldens ; couverture :
+  tout méthode publique a un contrat ou un commentaire
+  `# contract: not expressible (<raison>)` + vérification dans le corps ;
+  snippets `nina` : `StueckSnippet_<slug>_<rev>#render(ctx)` avec
+  `require ctx != nil` / `ensure result != nil`, validation worker.
+- **Autres amendements de revue intégrés** : S0.7/E11 spike contrats (crash
+  acteur, compiled on/off, coût, whitelist) ; cas limites HTTP (Content-Length
+  conflictuel/négatif, obs-fold, Expect, keep-alive cap), JSON (UTF-8 strict,
+  clés dupliquées, caps stringify), fichiers (tmp aléatoire + fsync + rename,
+  modes, remove non récursif, symlinks, TOCTOU), auth (compteurs rate-limit
+  approximatifs par IP atomiques, pas de `file_lock` serveur, sessions
+  atomiques), store (manifest snapshot + hashes, rétention keep-N, verrou
+  court publish), job Studio (machine `req→run→res→done`, claim rename,
+  timeout/cancel), preview (token 256 bits hash+expiry, CSP, pas de cookie
+  admin), `make test-stuck`, `tests/run_stuck_contracts.sh`, checklist de
+  revue par milestone (§7), corrections de nommage.
+- **Non-claims** : toujours aucun code/builtin/test ajouté ; docs seulement,
+  NeXS31/RV32 inchangés.
