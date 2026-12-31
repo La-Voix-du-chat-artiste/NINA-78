@@ -1,0 +1,6 @@
+# Fixture CP-74 : parent dans un require, enfant dans un autre.
+class Parent
+  def inherited()
+    return "parent"
+  end
+end

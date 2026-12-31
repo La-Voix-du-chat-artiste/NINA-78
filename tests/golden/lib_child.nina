@@ -1,0 +1,6 @@
+# Fixture CP-74 : classe enfant dont le parent vient d'un autre require.
+class Child < Parent
+  def hello()
+    return "child+" + self.inherited()
+  end
+end

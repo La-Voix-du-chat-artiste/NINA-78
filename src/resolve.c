@@ -289,6 +289,7 @@ static bool register_classes(SpResolver *r, SpNodeId program)
         uint32_t name_sym = 0;
         uint32_t pname_sym = 0;
         int32_t super = -1;
+        int32_t global_pi = -1;
         SpNodeId kid;
         size_t inv_base;
         size_t i;
@@ -334,22 +335,26 @@ static bool register_classes(SpResolver *r, SpNodeId program)
                         return false;
                     }
                     pi = -1;
+                    global_pi = -1;
                     for (i = 0; i < ccount; i++) {
                         if (classes[i].name == pname_sym) {
-                            pi = (int32_t)(base + i); /* CP-74 : offset */
+                            pi = (int32_t)i;
+                            global_pi = (int32_t)(base + i);
                             break;
                         }
                     }
                     if (pi < 0) {
-                        /* CP-74 : le parent peut venir d'un require */
+                        /* CP-74 : le parent peut venir d'un require ;
+                         * son index est déjà global (pas d'offset base). */
                         for (i = 0; i < base; i++) {
                             if (r->prog->classes[i].name == pname_sym) {
                                 pi = (int32_t)i;
+                                global_pi = (int32_t)i;
                                 break;
                             }
                         }
                     }
-                    if (pi < 0) {
+                    if (pi < 0 && global_pi < 0) {
                         sym_of(r->prog, pname_sym, pb, sizeof(pb));
                         fail_node(r, SP_ERR_RESOLVE, pn,
                                   "classe parent '%s' inconnue ou definie "
@@ -357,18 +362,17 @@ static bool register_classes(SpResolver *r, SpNodeId program)
                                   pb, nb);
                         return false;
                     }
-                    /* pi < base + ccount : tout cycle est impossible par
-                     * construction (le parent précède l'enfant) ;
-                     * garde défensive : */
-                    if ((size_t)pi >= base + ccount) {
+                    /* garde défensive : l'index global du parent doit
+                     * être strictement antérieur à celui de l'enfant. */
+                    if (global_pi >= (int32_t)(base + ccount)) {
                         fail_node(r, SP_ERR_RESOLVE, cn,
                                   "heritage circulaire implique par '%s'",
                                   nb);
                         return false;
                     }
-                    super = pi;
+                    super = global_pi;
                     pn->op = (uint32_t)SP_RSLT_CLASS;
-                    pn->ival = (int64_t)pi;
+                    pn->ival = (int64_t)global_pi;
                 }
             }
         }
@@ -430,9 +434,8 @@ static bool register_classes(SpResolver *r, SpNodeId program)
         for (i = 0; i < ccount; i++) {
             SpClassInfo info = classes[i];
 
-            if (info.super >= 0) {
-                info.super += (int32_t)base;
-            }
+            /* info.super est déjà un index global (CP-74 : parent local
+             * décalé de base, parent venu d'un require inchangé). */
             info.invariant_first += ibase;
             if (!push_semantic(r, r->prog->class_count,
                                &r->prog->class_cap, sizeof(SpClassInfo),
