@@ -498,6 +498,20 @@ aller-retour avec `.0`/exposant pour rester des nombres JSON ;
 `SP_ERR_UNSUPPORTED` pour NaN/Inf, Decimal, objets/classes/blocs/
 graphes/Property/Vector/Bytes.
 
+### 10.3 Helpers chaînes (M1 Stück, S1.5)
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `str_replace(s, old, new)` | remplace toutes les occurrences littérales non chevauchantes (gauche → droite) ; `old` vide → copie inchangée de `s` | `SP_ERR_TYPE` (non-String), `SP_ERR_LIMIT` (sortie > `SP_MAX_STRING_BYTES`) |
+| `str_index_of(s, needle)` | premier index d'**octet** de `needle` dans `s`, `-1` si absent ; `needle` vide → `0` | `SP_ERR_TYPE` |
+| `str_join(array, sep)` | concatène les éléments **String** de `array` avec `sep` (tableau vide → `""`) | `SP_ERR_TYPE` (élément non-String), `SP_ERR_LIMIT` |
+| `str_trim(s)` | retire les espaces ASCII (`space`, `\t`, `\n`, `\r`, `\v`, `\f`) au début et à la fin | `SP_ERR_TYPE` |
+| `str_starts_with(s, prefix)` | booléen, comparaison par octets ; préfixe vide → `true` | `SP_ERR_TYPE` |
+| `str_ends_with(s, suffix)` | booléen, comparaison par octets ; suffixe vide → `true` | `SP_ERR_TYPE` |
+
+Tous littéraux (pas de regex), binaire-compris (octets nuls conservés),
+allocation arène uniquement.
+
 ## 11. REGAL : mini-framework web « Rack-like » (CP-31)
 
 Nouveau builtin String : `s.split(sep)` -> Array de String (séparateur

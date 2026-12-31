@@ -5276,6 +5276,260 @@ static bool fn_url_encode(SpBuiltinCtx *x)
 }
 
 /* ---------------------------------------------------------------- */
+/* M1 Stück — helpers chaînes (S1.5)                                 */
+/* ---------------------------------------------------------------- */
+
+static bool str_arg(SpBuiltinCtx *x, size_t idx, const char *fn,
+                    SpString **out)
+{
+    if (!sp_value_as_string(x->args[idx], out) || *out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "%s attend une String en argument %zu", fn, idx + 1);
+        return false;
+    }
+    return true;
+}
+
+/* str_replace(s, old, new) -> String : remplace toutes les occurrences
+ * littérales non chevauchantes, de gauche à droite. old vide -> copie
+ * inchangée. */
+static bool fn_str_replace(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpString *old = NULL;
+    SpString *rep = NULL;
+    SpString *out = NULL;
+    size_t i = 0;
+    size_t count = 0;
+    size_t total;
+
+    if (!str_arg(x, 0, "str_replace", &s) ||
+        !str_arg(x, 1, "str_replace", &old) ||
+        !str_arg(x, 2, "str_replace", &rep)) {
+        return false;
+    }
+    if (old->len == 0) {
+        if (!sp_string_from_bytes(x->arena, s->bytes, s->len, &out)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (str_replace)");
+            return false;
+        }
+        *x->out = sp_value_string(out);
+        return true;
+    }
+    while (i + old->len <= s->len) {
+        if (memcmp(s->bytes + i, old->bytes, old->len) == 0) {
+            count++;
+            i += old->len;
+        } else {
+            i++;
+        }
+    }
+    total = s->len - count * old->len;
+    if (rep->len > 0 && count > (SP_MAX_STRING_BYTES - total) / rep->len) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "str_replace: sortie trop grande");
+        return false;
+    }
+    total += count * rep->len;
+    out = sp_string_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (str_replace)");
+        return false;
+    }
+    i = 0;
+    while (i < s->len) {
+        if (i + old->len <= s->len &&
+            memcmp(s->bytes + i, old->bytes, old->len) == 0) {
+            if (rep->len > 0 &&
+                !sp_string_append(x->arena, out, rep->bytes, rep->len)) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (str_replace)");
+                return false;
+            }
+            i += old->len;
+        } else {
+            if (!sp_string_append(x->arena, out, s->bytes + i, 1)) {
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (str_replace)");
+                return false;
+            }
+            i++;
+        }
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+/* str_index_of(s, needle) -> Integer : premier index d'octet, -1 si
+ * absent ; needle vide -> 0. */
+static bool fn_str_index_of(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpString *needle = NULL;
+    size_t i;
+
+    if (!str_arg(x, 0, "str_index_of", &s) ||
+        !str_arg(x, 1, "str_index_of", &needle)) {
+        return false;
+    }
+    if (needle->len == 0) {
+        *x->out = sp_value_int(0);
+        return true;
+    }
+    for (i = 0; i + needle->len <= s->len; i++) {
+        if (memcmp(s->bytes + i, needle->bytes, needle->len) == 0) {
+            *x->out = sp_value_int((int64_t)i);
+            return true;
+        }
+    }
+    *x->out = sp_value_int(-1);
+    return true;
+}
+
+/* str_join(array, sep) -> String : éléments String uniquement. */
+static bool fn_str_join(SpBuiltinCtx *x)
+{
+    SpArray *arr = NULL;
+    SpString *sep = NULL;
+    SpString *out = NULL;
+    size_t i;
+    size_t total = 0;
+
+    if (!sp_value_as_array(x->args[0], &arr) || arr == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "str_join attend un Array en argument 1");
+        return false;
+    }
+    if (!str_arg(x, 1, "str_join", &sep)) {
+        return false;
+    }
+    for (i = 0; i < arr->len; i++) {
+        SpString *item = NULL;
+
+        if (!sp_value_as_string(arr->items[i], &item) || item == NULL) {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "str_join: element %zu non String", i);
+            return false;
+        }
+        if (item->len > SP_MAX_STRING_BYTES - total) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "str_join: sortie trop grande");
+            return false;
+        }
+        total += item->len;
+        if (i + 1 < arr->len) {
+            if (sep->len > SP_MAX_STRING_BYTES - total) {
+                sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                            "str_join: sortie trop grande");
+                return false;
+            }
+            total += sep->len;
+        }
+    }
+    out = sp_string_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (str_join)");
+        return false;
+    }
+    for (i = 0; i < arr->len; i++) {
+        SpString *item = NULL;
+
+        (void)sp_value_as_string(arr->items[i], &item);
+        if (item->len > 0 &&
+            !sp_string_append(x->arena, out, item->bytes, item->len)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (str_join)");
+            return false;
+        }
+        if (i + 1 < arr->len && sep->len > 0 &&
+            !sp_string_append(x->arena, out, sep->bytes, sep->len)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (str_join)");
+            return false;
+        }
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+static bool str_is_ws(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == '\v' || c == '\f';
+}
+
+/* str_trim(s) -> String : retire les espaces ASCII (space, \t, \n, \r,
+ * \v, \f) au début et à la fin. */
+static bool fn_str_trim(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpString *out = NULL;
+    size_t start = 0;
+    size_t end;
+
+    if (!str_arg(x, 0, "str_trim", &s)) {
+        return false;
+    }
+    end = s->len;
+    while (start < end && str_is_ws((unsigned char)s->bytes[start])) {
+        start++;
+    }
+    while (end > start && str_is_ws((unsigned char)s->bytes[end - 1])) {
+        end--;
+    }
+    if (!sp_string_from_bytes(x->arena, s->bytes + start, end - start,
+                              &out)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (str_trim)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+/* str_starts_with(s, prefix) -> bool */
+static bool fn_str_starts_with(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpString *p = NULL;
+
+    if (!str_arg(x, 0, "str_starts_with", &s) ||
+        !str_arg(x, 1, "str_starts_with", &p)) {
+        return false;
+    }
+    if (p->len > s->len) {
+        *x->out = sp_value_bool(false);
+        return true;
+    }
+    *x->out = sp_value_bool(p->len == 0 ||
+                            memcmp(s->bytes, p->bytes, p->len) == 0);
+    return true;
+}
+
+/* str_ends_with(s, suffix) -> bool */
+static bool fn_str_ends_with(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpString *p = NULL;
+
+    if (!str_arg(x, 0, "str_ends_with", &s) ||
+        !str_arg(x, 1, "str_ends_with", &p)) {
+        return false;
+    }
+    if (p->len > s->len) {
+        *x->out = sp_value_bool(false);
+        return true;
+    }
+    *x->out = sp_value_bool(p->len == 0 ||
+                            memcmp(s->bytes + (s->len - p->len), p->bytes,
+                                   p->len) == 0);
+    return true;
+}
+
+/* ---------------------------------------------------------------- */
 /* M1 Stück — JSON (D4) : json_parse(s) -> Hash résultat,            */
 /* json_stringify(value) -> String                                   */
 /* ---------------------------------------------------------------- */
@@ -7483,6 +7737,12 @@ static const SpBuiltinInfo k_builtins[] = {
     { "base64_decode", 13, SP_RECV_NONE, 1, 1, fn_base64_decode, NULL },
     { "json_parse",     10, SP_RECV_NONE, 1, 1, fn_json_parse,      NULL },
     { "json_stringify", 14, SP_RECV_NONE, 1, 1, fn_json_stringify,  NULL },
+    { "str_replace",    11, SP_RECV_NONE, 3, 3, fn_str_replace,     NULL },
+    { "str_index_of",   12, SP_RECV_NONE, 2, 2, fn_str_index_of,    NULL },
+    { "str_join",        8, SP_RECV_NONE, 2, 2, fn_str_join,        NULL },
+    { "str_trim",        8, SP_RECV_NONE, 1, 1, fn_str_trim,        NULL },
+    { "str_starts_with", 15, SP_RECV_NONE, 2, 2, fn_str_starts_with, NULL },
+    { "str_ends_with",   13, SP_RECV_NONE, 2, 2, fn_str_ends_with,  NULL },
     { "base64_encode", 13, SP_RECV_NONE, 1, 1, fn_base64_encode, NULL },
     { "url_decode",    10, SP_RECV_NONE, 1, 1, fn_url_decode,    NULL },
     { "url_encode",    10, SP_RECV_NONE, 1, 1, fn_url_encode,    NULL },

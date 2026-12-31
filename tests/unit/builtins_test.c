@@ -490,6 +490,57 @@ static void test_json(void)
                  "x = json_parse(1)\n", SP_ERR_TYPE);
 }
 
+/* ---------------------------------------------------------------- */
+/* Helpers chaînes (M1 Stück, S1.5)                                  */
+/* ---------------------------------------------------------------- */
+
+static void test_str_helpers(void)
+{
+    expect_true("str_replace toutes occurrences",
+                "s = str_replace(\"a-b-a\", \"a\", \"xy\")\n",
+                "s == \"xy-b-xy\"");
+    expect_true("str_replace old vide = copie inchangee",
+                "s = str_replace(\"abc\", \"\", \"x\")\n", "s == \"abc\"");
+    expect_true("str_replace old absent",
+                "s = str_replace(\"abc\", \"z\", \"x\")\n", "s == \"abc\"");
+    expect_true("str_replace remplacement vide",
+                "s = str_replace(\"a-b\", \"-\", \"\")\n", "s == \"ab\"");
+    expect_true("str_replace octet nul",
+                "s = str_replace(\"a\\0b\", \"\\0\", \"-\")\n",
+                "s == \"a-b\"");
+    expect_true("str_index_of present / vide / absent",
+                "a = str_index_of(\"hello\", \"ll\")\n"
+                "b = str_index_of(\"hello\", \"\")\n"
+                "c = str_index_of(\"hello\", \"z\")\n",
+                "a == 2 && b == 0 && c == -1");
+    expect_true("str_join tableau et vide",
+                "a = str_join([\"a\", \"b\", \"c\"], \",\")\n"
+                "b = str_join([], \",\")\n"
+                "c = str_join([\"x\"], \",\")\n",
+                "a == \"a,b,c\" && b == \"\" && c == \"x\"");
+    expect_true("str_trim espaces ASCII",
+                "s = str_trim(\"  \\t hi \\n \")\n", "s == \"hi\"");
+    expect_true("str_trim vide / tout espaces",
+                "a = str_trim(\"\")\n"
+                "b = str_trim(\"  \\n\\t\")\n",
+                "a == \"\" && b == \"\"");
+    expect_true("str starts/ends with",
+                "a = str_starts_with(\"hello\", \"he\")\n"
+                "b = str_starts_with(\"hello\", \"\")\n"
+                "c = str_starts_with(\"he\", \"hello\")\n"
+                "d = str_ends_with(\"hello\", \"lo\")\n"
+                "e = str_ends_with(\"hello\", \"\")\n"
+                "f = str_ends_with(\"lo\", \"hello\")\n",
+                "a == true && b == true && c == false && "
+                "d == true && e == true && f == false");
+    expect_error("str_join element non String",
+                 "s = str_join([\"a\", 1], \",\")\n", SP_ERR_TYPE);
+    expect_error("str_replace type",
+                 "s = str_replace(1, \"a\", \"b\")\n", SP_ERR_TYPE);
+    expect_error("str_starts_with type",
+                 "s = str_starts_with(\"a\", 1)\n", SP_ERR_TYPE);
+}
+
 int main(void)
 {
     SP_TEST_BEGIN_RUN("builtins_test");
@@ -502,5 +553,6 @@ int main(void)
     test_puts_print();
     test_base64_url();
     test_json();
+    test_str_helpers();
     SP_TEST_END_RUN();
 }

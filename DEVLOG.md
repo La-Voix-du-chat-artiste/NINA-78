@@ -2263,3 +2263,14 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   1 Mio/stringify aller-retour/ordre/échappement/erreurs de type) ;
   `make test` OK (`check-alloc` vert), golden restauré.
 - Docs : `docs/grammar.md` §10.2.
+
+## Stück M1 — helpers chaînes (`str_replace`, `str_index_of`, `str_join`, `str_trim`, `str_starts_with`, `str_ends_with`) (2026-12-31)
+
+- Ajout des 6 builtins sans récepteur dans `src/builtins.c` + whitelist
+  `src/resolve.c` : remplacement littéral global (`old` vide = copie
+  inchangée), recherche par index d'octet (`-1` absent, needle vide = 0),
+  jointure de tableau de String, trim des espaces ASCII, préfixe/suffixe.
+  Littéraux, binaire-compris, arène uniquement ; bornes `SP_MAX_STRING_BYTES`.
+- Tests unitaires `tests/unit/builtins_test.c` (cas de base, vide,
+  octet nul, non-String/type) ; `make test` OK, golden restauré.
+- Docs : `docs/grammar.md` §10.3.
