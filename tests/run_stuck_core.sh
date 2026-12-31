@@ -101,6 +101,20 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 cp -R tests/stuck/site "$WORK/site"
 
+echo "== str_css_balanced / str_js_balanced builtins"
+cat > "$WORK/balance_probe.nina" <<'NINA'
+p(str_css_balanced("a { color: red; }"))
+p(str_css_balanced("a { /* } */ color: \"}\"; }"))
+p(str_css_balanced("a { } }"))
+p(str_css_balanced("a { /* x"))
+p(str_js_balanced("function f(){ return [1,2]; }"))
+p(str_js_balanced("// }\nlet s = \"{\"; ({})"))
+p(str_js_balanced("function f( {"))
+p(str_js_balanced("/* ) x"))
+NINA
+"$BIN" "$WORK/balance_probe.nina" > "$WORK/balance.out" 2> "$WORK/balance.err"
+if [ $? -eq 0 ] && printf 'true\ntrue\nfalse\nfalse\ntrue\ntrue\nfalse\nfalse\n' | cmp -s - "$WORK/balance.out"; then ok "str_*_balanced builtins"; else fail "str_*_balanced builtins"; cat "$WORK/balance.out" "$WORK/balance.err"; fi
+
 echo "== start Stück Core server"
 STUECK_DATA="$WORK/site" STUECK_PORT="$PORT" STUECK_ADMIN_USER=admin \
 STUECK_ADMIN_PASSWORD_HASH="$HASH" STUECK_LOGIN_RATE_MAX=5 \

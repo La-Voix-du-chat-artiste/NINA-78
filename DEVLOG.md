@@ -2575,3 +2575,42 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
 - **Gates:** `tests/run_stuck_studio.sh`, `run_stuck_core.sh`,
   `run_stuck_snippets.sh`, `run_stuck_contracts.sh`, `make test`,
   `make test-asan`, Regal gates unchanged all green.
+
+
+## M5 hardening, security gate, deploy templates, README/screenshots (2026-12-31)
+
+- **Actor step-budget fixes found by browser/real-size demo:** Stück server
+  now answers `Connection: close` with one request per actor message
+  (`@keep_alive_max = 1`) — a browser admin session reusing keep-alive
+  across assets/APIs accumulated >100k steps in one Regal actor message and
+  exited the process. CSS/JS balance validation moved to C builtins
+  `str_css_balanced` / `str_js_balanced` (`src/builtins.c`, `src/resolve.c`,
+  `docs/grammar.md`), replacing per-character NINA scans that made a ~3 KiB
+  CSS publish exceed `SP_ACTOR_STEP_BUDGET` and kill the server. Studio
+  publish large-CSS regression covered by the security gate.
+- **M5 security gate:** new `tests/run_stuck_security.sh` (asset/page
+  traversal + URL-encoding + symlink escape, malformed/oversized HTTP
+  400/431/413/501/417, keep-alive cap regression, malformed JSON, login rate
+  limit + hashed counters, CSRF/Origin, cookie HttpOnly/SameSite/Path/Secure,
+  session fixation/expiry/hashing, XSS escaping + CSP + no innerHTML, large
+  8 KiB snippet save, Studio traversal/state/nina rejection, safe mode,
+  secrets absent from responses/logs/stdio, compiled `--contracts=all`
+  containment) → `STUCK SECURITY: TOUT OK`.
+- **Deploy templates (S5.2):** `stuck/deploy/Caddyfile` (TLS proxy, static
+  `/assets/*`, admin/preview allowlist, security headers, log rotation),
+  `stueck.service` (compiled server `--contracts=all`, `Restart=always`,
+  hardening, MemoryMax), `stueck.env.example`, `backup.sh`/`restore.sh`,
+  `stueck.logrotate`; docs/stuck.md §5bis deployment, upgrade/restart,
+  backup/restore, health/log rotation, migration/non-claims.
+- **Aggregate gate (S5.4):** `make test-stuck` (contracts, core, snippets,
+  studio, security); core gate adds `str_*_balanced` builtin probes;
+  security gate adds keep-alive and large CSS actor-budget regressions.
+- **README (S5.3):** full review with Stück promoted to the top: hero
+  screenshot, WordPress-replacement section with feature table, quick start
+  (server + mock worker + compiled `--contracts=all`), gates, scope/
+  non-claims, migration/license; screenshots in `assets/stuck/` (public
+  home/hello, admin dashboard/snippets, Studio workspace); documentation
+  map and build commands updated (TLS build dir, `make test-stuck`,
+  `check-alloc`, deploy templates, security gate).
+- **UI polish:** admin snippet list button spacing/compact buttons in
+  `stuck/admin/admin.css`.

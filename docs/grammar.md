@@ -506,6 +506,8 @@ graphes/Property/Vector/Bytes.
 | `str_trim(s)` | retire les espaces ASCII (`space`, `\t`, `\n`, `\r`, `\v`, `\f`) au début et à la fin | `SP_ERR_TYPE` |
 | `str_starts_with(s, prefix)` | booléen, comparaison par octets ; préfixe vide → `true` | `SP_ERR_TYPE` |
 | `str_ends_with(s, suffix)` | booléen, comparaison par octets ; suffixe vide → `true` | `SP_ERR_TYPE` |
+| `str_css_balanced(s)` | booléen, accolades CSS `{}` équilibrées en ignorant commentaires `/* */` et chaînes `"`/`'` (échappement `\`) ; M5 Stück | `SP_ERR_TYPE` |
+| `str_js_balanced(s)` | booléen, délimiteurs JS `()[]{}` équilibrés en ignorant chaînes `"`/`'`/`` ` `` et commentaires `//`/`/* */` (échappement `\`) ; M5 Stück | `SP_ERR_TYPE` |
 
 Tous littéraux (pas de regex), binaire-compris (octets nuls conservés),
 allocation arène uniquement.

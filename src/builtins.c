@@ -5550,6 +5550,129 @@ static bool fn_str_ends_with(SpBuiltinCtx *x)
     return true;
 }
 
+/* str_css_balanced(s) -> bool : accolades CSS equilibrees, en ignorant
+ * les commentaires et chaines (meme algorithme que l'ancien scan NINA,
+ * en C pour rester dans le budget de pas acteur). */
+static bool fn_str_css_balanced(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    size_t i = 0;
+    int64_t depth = 0;
+    int quote = 0;
+    bool comment = false;
+
+    if (!str_arg(x, 0, "str_css_balanced", &s)) {
+        return false;
+    }
+    while (i < s->len) {
+        unsigned char c = (unsigned char)s->bytes[i];
+
+        if (comment) {
+            if (c == 42 && i + 1 < s->len && s->bytes[i + 1] == 47) {
+                comment = false;
+                i++;
+            }
+        } else if (quote != 0) {
+            if (c == 92) {
+                i++;
+            } else if (c == (unsigned char)quote) {
+                quote = 0;
+            }
+        } else if (c == 47 && i + 1 < s->len && s->bytes[i + 1] == 42) {
+            comment = true;
+            i++;
+        } else if (c == 34 || c == 39) {
+            quote = (int)c;
+        } else if (c == 123) {
+            depth++;
+        } else if (c == 125) {
+            depth--;
+            if (depth < 0) {
+                *x->out = sp_value_bool(false);
+                return true;
+            }
+        }
+        i++;
+    }
+    *x->out = sp_value_bool(quote == 0 && !comment && depth == 0);
+    return true;
+}
+
+/* str_js_balanced(s) -> bool : ()[]{} equilibres en ignorant chaines et
+ * commentaires JS (meme algorithme que l'ancien scan NINA, en C). */
+static bool fn_str_js_balanced(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    size_t i = 0;
+    int64_t paren = 0;
+    int64_t brack = 0;
+    int64_t brace = 0;
+    int quote = 0;
+    bool comment_line = false;
+    bool comment_block = false;
+
+    if (!str_arg(x, 0, "str_js_balanced", &s)) {
+        return false;
+    }
+    while (i < s->len) {
+        unsigned char c = (unsigned char)s->bytes[i];
+        unsigned char nxt = (unsigned char)((i + 1 < s->len) ? s->bytes[i + 1] : 0);
+
+        if (comment_line) {
+            if (c == 10) {
+                comment_line = false;
+            }
+        } else if (comment_block) {
+            if (c == 42 && i + 1 < s->len && nxt == 47) {
+                comment_block = false;
+                i++;
+            }
+        } else if (quote != 0) {
+            if (c == 92) {
+                i++;
+            } else if (c == (unsigned char)quote) {
+                quote = 0;
+            }
+        } else if (c == 47 && i + 1 < s->len && nxt == 47) {
+            comment_line = true;
+            i++;
+        } else if (c == 47 && i + 1 < s->len && nxt == 42) {
+            comment_block = true;
+            i++;
+        } else if (c == 34 || c == 39 || c == 96) {
+            quote = (int)c;
+        } else if (c == 40) {
+            paren++;
+        } else if (c == 41) {
+            paren--;
+            if (paren < 0) {
+                *x->out = sp_value_bool(false);
+                return true;
+            }
+        } else if (c == 91) {
+            brack++;
+        } else if (c == 93) {
+            brack--;
+            if (brack < 0) {
+                *x->out = sp_value_bool(false);
+                return true;
+            }
+        } else if (c == 123) {
+            brace++;
+        } else if (c == 125) {
+            brace--;
+            if (brace < 0) {
+                *x->out = sp_value_bool(false);
+                return true;
+            }
+        }
+        i++;
+    }
+    *x->out = sp_value_bool(quote == 0 && !comment_block &&
+                            paren == 0 && brack == 0 && brace == 0);
+    return true;
+}
+
 /* ---------------------------------------------------------------- */
 /* M1 Stück — filesystem atomique (D7 / S1.4)                        */
 /* ---------------------------------------------------------------- */
@@ -10257,6 +10380,8 @@ static const SpBuiltinInfo k_builtins[] = {
     { "str_trim",        8, SP_RECV_NONE, 1, 1, fn_str_trim,        NULL },
     { "str_starts_with", 15, SP_RECV_NONE, 2, 2, fn_str_starts_with, NULL },
     { "str_ends_with",   13, SP_RECV_NONE, 2, 2, fn_str_ends_with,  NULL },
+    { "str_css_balanced", 16, SP_RECV_NONE, 1, 1, fn_str_css_balanced, NULL },
+    { "str_js_balanced",  15, SP_RECV_NONE, 1, 1, fn_str_js_balanced,  NULL },
     { "atomic_write_file", 17, SP_RECV_NONE, 2, 3, fn_atomic_write_file, NULL },
     { "mkdir",            5, SP_RECV_NONE, 1, 2, fn_mkdir,           NULL },
     { "remove",           6, SP_RECV_NONE, 1, 1, fn_remove,          NULL },

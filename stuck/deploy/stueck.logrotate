@@ -1,0 +1,14 @@
+# /etc/logrotate.d/stueck — rotate systemd/journal or file logs used by Stück.
+# journald rotation is configured in /etc/systemd/journald.conf
+# (SystemMaxUse=200M, MaxRetentionSec=14day); this file rotates an optional
+# redirected stueck.log / worker.log when not using journald.
+/var/log/stueck/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    create 0640 stueck stueck
+}

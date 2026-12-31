@@ -1,9 +1,10 @@
-# Stück — runtime, admin and operations (M2 Core + M3 Snippets + M4 Studio)
+# Stück — runtime, admin and operations (M2 Core + M3 Snippets + M4 Studio + M5 Hardening)
 
-**Status:** M2 Stück Core, M3 Stück Snippets (front-end `html`/`css`/`js`)
-and M4 Stück Studio (jobs/worker/patch workspace/preview/publish/rollback)
-implemented on branch `Stück`; M5 hardening/deployment is next; `nina`
-snippets remain gated (M3.4 non-claim). See `plans/STUCK_CODING_PLAN.md`.
+**Status:** M2 Stück Core, M3 Stück Snippets (front-end `html`/`css`/`js`),
+M4 Stück Studio (jobs/worker/patch workspace/preview/publish/rollback) and
+M5 hardening/deployment templates/security gate implemented on branch
+`Stück`; `nina` snippets remain gated (M3.4 non-claim). See
+`plans/STUCK_CODING_PLAN.md`. Screenshots: `assets/stuck/*.png` (README).
 **Reference model:** WordPress replacement on Regal/NINA-78, self-contained
 (no WordPress/WPCode/Base44 dependency).
 
@@ -83,8 +84,11 @@ set `STUECK_COOKIE_SECURE=1`, and allowlist `/admin`.
 | `/admin/api/…` | GET/POST/DELETE | JSON API, session cookie required; mutations require `X-CSRF-Token` and Origin check |
 
 Status codes mapped: 200/201/204/301/302/303/304/400/401/403/404/405/
-408/409/413/415/417/429/431/500/501. HTTP/1.1 keep-alive with cap 100
-requests per connection. Request parsing uses `http_read_request`
+408/409/413/415/417/429/431/500/501. HTTP/1.1 keeps browsers working by
+answering with `Connection: close` and one request per connection actor
+(`@keep_alive_max = 1`): a browser reuses connections across admin assets and
+API calls, and chaining several routes in one actor message exhausted the
+Regal 100 000-step message budget, killing the server process. Request parsing uses `http_read_request`
 (max head 16 KiB, max body 64 KiB, read timeout 5000 ms); malformed,
 oversized, chunked (501) and `Expect` (417) inputs produce error responses
 without crashing the actor/server.
@@ -442,6 +446,61 @@ curl -sS -b tmp/cookies.txt -H "X-CSRF-Token: $CSRF" \
 `tests/stuck/admin.hash.example` is the fast fixture hash
 (`pbkdf2$10000$…` for password `stuck-test-pass`, **test only**).
 
+## 5bis. Deployment (M5)
+
+Templates live in `stuck/deploy/`:
+
+- `stuck/deploy/Caddyfile` — Caddy 2 TLS reverse proxy for `stuck.example.com`:
+  HSTS/security headers, static `/assets/*` from `/var/lib/stueck/site/assets`,
+  optional `/admin` IP allowlist (previews stay token-protected/public), loopback upstream `127.0.0.1:18081`,
+  access log rotation. Set `STUECK_COOKIE_SECURE=1` in `stueck.env`.
+- `stuck/deploy/stueck.service` — systemd server unit:
+  `WorkingDirectory=/opt/stueck`, `EnvironmentFile=/etc/stueck/stueck.env`,
+  `ExecStart=/opt/stueck/stueck --contracts=all` (D13), `Restart=always`,
+  hardening, `MemoryMax=512M`, `ReadWritePaths=/var/lib/stueck`.
+- `stuck/deploy/stueck.env.example` -> `/etc/stueck/stueck.env` (mode 0600):
+  data root, loopback port, admin user + PBKDF2 hash, secure cookies,
+  rate limit, Studio daily quota/preview TTL.
+- `stuck/deploy/stueck-worker.service` + `stueck-worker.env.example` — Studio
+  worker unit (`/opt/stueck/stueck-worker --contracts=all`, `Restart=always`,
+  same cwd requirement and data root; provider env, timeout/stale/poll units,
+  optional `STUECK_WORKER_MAX_JOBS` clean exit). Real HTTPS provider calls
+  require the TLS build (`NINA78_TLS=1 BUILD=build/tls all`), which the
+  operator builds/deploys as `/opt/stueck/stueck-worker`; tests use mock
+  fixtures without network.
+- `stuck/deploy/backup.sh` / `restore.sh` — tar.gz of the data root
+  (`config.json`, pages/templates/assets, snippets + revisions, snapshots,
+  drafts/studio history/audit; excludes sessions, rate, in-flight jobs and
+  locks). Stop services before restore into an empty target, verify
+  `config.json`/`snapshots/CURRENT`, then start units.
+- `stuck/deploy/stueck.logrotate` — optional file-log rotation (journald
+  limits recommended: `SystemMaxUse=200M`, `MaxRetentionSec=14day`).
+- Health: `GET /health` (use it from the proxy/uptime check); unit logs:
+  `journalctl -u stueck -u stueck-worker -f`.
+
+Deploy sketch (Linux host):
+
+```
+make -j4 && make NINA78_TLS=1 BUILD=build/tls all
+mkdir -p /opt/stueck /var/lib/stueck/site /etc/stueck
+cp -R examples stuck docs /opt/stueck/
+./build/tls/NINA-78 compile stuck/server.nina -o /opt/stueck/stueck
+./build/tls/NINA-78 compile stuck/worker.nina -o /opt/stueck/stueck-worker
+cp stuck/deploy/stueck.service stuck/deploy/stueck-worker.service /etc/systemd/system/
+cp stuck/deploy/stueck.env.example /etc/stueck/stueck.env
+cp stuck/deploy/stueck-worker.env.example /etc/stueck/stueck-worker.env
+# edit env files (0600, real PBKDF2 hash, provider URL/key or mock fixture)
+systemctl daemon-reload && systemctl enable --now stueck stueck-worker caddy
+```
+
+Restart/deploy rules: snippets (`html`/`css`/`js`) and pages are live data
+(no restart); admin publishes are atomic. Compiled binaries read top-level
+`require` files (`examples/regal.rb`, `stuck/lib/*.nina`) from the working
+directory at runtime, so after updating runtime `.nina` libraries or
+`stuck/admin/*`, recopy `/opt/stueck` and `systemctl restart stueck
+stueck-worker`. No `nina` snippet runner is deployed (disabled). Upgrade
+safety: take a backup before updating; restore follows the script prompt.
+
 ## 6. Tests and gates
 
 - `sh tests/run_stuck_core.sh` — server, pages/SEO/assets/304, malformed/
@@ -464,13 +523,28 @@ curl -sS -b tmp/cookies.txt -H "X-CSRF-Token: $CSRF" \
   worker recovery regressions (`claimed_at`, `.res`-without-`.done`
   promotion, `.done`-without-`.res`, stale clamp) and API-key/context secret
   exclusion; see `docs/stuck_worker_contracts.md`.
+- `sh tests/run_stuck_security.sh` — M5 security gate: asset/page path
+  traversal + URL-encoding + symlink escape, malformed/oversized HTTP
+  (431/413/501/417), keep-alive single-request regression, malformed JSON,
+  login brute-force rate limit + hashed counters, CSRF/Origin, cookie
+  flags/Secure, session fixation/expiry/hashing, XSS escaping + admin CSP +
+  no `innerHTML`, large 8 KiB CSS snippet save inside actor step budget,
+  Studio traversal/nina rejection/state path rejection, safe mode, secrets
+  absent from responses/state/stdout, compiled `--contracts=all` malformed
+  input containment.
 - `sh tests/run_stuck_contracts.sh` — D13 coverage audit, interpreter and
   compiled `--contracts=all`/`--contracts=off` parity, precondition and
   invariant violation fixtures.
-- Existing gates: `make test`, `make test-asan`, `sh tests/run_regal.sh`,
-  `sh tests/run_regal_mvc.sh`, `sh tests/run_regal_ka.sh`.
+- `make test-stuck` — M5 aggregate target: contracts, core, snippets,
+  studio and security shell gates (offline; binds loopback ports so kept
+  out of default `make test`). TLS build smoke: `make NINA78_TLS=1
+  BUILD=build/tls all` plus the Stück gates with `SP_BUILD=build/tls`
+  (`STUECK_*_PORT` overrides available).
+- Existing gates: `make test`, `make test-asan`, `make check-alloc`,
+  `sh tests/run_regal.sh`, `sh tests/run_regal_mvc.sh`,
+  `sh tests/run_regal_ka.sh`.
 
-## 7. Limits and non-claims (M2/M3/M4)
+## 7. Limits and non-claims (M2/M3/M4/M5)
 
 - Login verification currently runs `verify_password` inside the
   connection actor. With the production 600k-iteration hash this blocks
@@ -498,7 +572,16 @@ curl -sS -b tmp/cookies.txt -H "X-CSRF-Token: $CSRF" \
   the practical ceiling per request until an aggregated snippet index/
   cache is added (M4/M5 optimization).
 - CSS/JS validation is a bounded delimiter/balance smoke check, not a full
-  parser; HTML `<script>` only warns (authoring trust: admin only).
+  parser; HTML `<script>` only warns (authoring trust: admin only). The
+  balance scan is implemented in C (`str_css_balanced`/`str_js_balanced`
+  builtins, M5) so large snippets/publish stay inside the 100k actor
+  message budget; without it, a ~3 KiB CSS publish exhausted the budget and
+  exited the server process.
+- The HTTP server closes the connection after each response
+  (`Connection: close`, one request per actor message) to keep browser
+  admin sessions from accumulating steps across keep-alive requests; the
+  trade-off is one TCP handshake per request on localhost/LAN, hidden by
+  the TLS reverse proxy. Plain REGAL examples still demonstrate keep-alive.
 - Import/export bundles embed code in the JSON (`{meta, code}`); no zip/
   multipart archive transport in M3.
 - Studio worker is an MVP single-process loop (claim via atomic rename,
@@ -520,6 +603,16 @@ curl -sS -b tmp/cookies.txt -H "X-CSRF-Token: $CSRF" \
   validation of pages requires page JSON + HTML; templates are not
   independently preview-rendered beyond page overlay.
 - Media upload, comments/accounts, multi-tenant, PHP/WordPress plugins are
-  not part of M2/M3/M4 (later milestones or non-goals).
+  not part of M2/M3/M4/M5 (later milestones or non-goals). Migration from
+  WordPress is manual: copy pages/templates/assets into the data root,
+  recreate WPCode snippets as `html`/`css`/`js` snippets (no PHP, no
+  WordPress shortcode engine beyond `[[stueck:<slug>]]`), recreate menus/
+  widgets as templates/assets; no WordPress importer or `wp_*` table
+  migration is included.
+- M5 deploy templates are documented starting points, not tested on a live
+  distro in this repository; Caddy/systemd syntax and backup/restore were
+  smoke-checked locally (`sh -n`, scratch tar restore). `STUECK_ADMIN_PASSWORD_HASH`
+  is mandatory (no default password). License: MIT + NO CLAUDE
+  (`LICENSE`, MITNC-1.0).
 - Contracts are runtime assertions under NINA-78's expressiveness limits
   and follow `docs/stuck_contracts.md`.

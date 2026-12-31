@@ -1,0 +1,60 @@
+# Stück reverse proxy template (Caddy 2.x) for https://stuck.example.com
+# Replace stuck.example.com, /var/lib/stueck/site and the admin allowlist.
+# Stück itself stays on loopback; Caddy terminates TLS and serves /assets/*
+# straight from the data root (the same allowlisted directory the app uses).
+
+stuck.example.com {
+	encode zstd gzip
+
+	# Admin UI/API allowlist (optional). Previews stay public: their
+	# 256-bit hashed tokens + expiry are the access control (shareable).
+	@admin path /admin /admin/*
+	@admin_allowed {
+		path /admin /admin/*
+		# Replace with your operator IP/CIDR(s); remove to allow admin
+		# from anywhere behind TLS + PBKDF2 login + CSRF.
+		remote_ip 203.0.113.10/32 2001:db8::10/128
+	}
+
+	handle @admin {
+		reverse_proxy @admin_allowed 127.0.0.1:18081 {
+			header_up X-Real-IP {remote_host}
+		}
+		respond "Forbidden" 403
+	}
+
+	# Static assets from the site data root, traversal-safe via file_server.
+	handle_path /assets/* {
+		root * /var/lib/stueck/site/assets
+		file_server
+		header Cache-Control "public, max-age=300"
+	}
+
+	# Everything else: pages, previews, sitemap.xml, robots.txt, health.
+	handle {
+		reverse_proxy 127.0.0.1:18081 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/stuck-access.log {
+			roll_size 10MiB
+			roll_keep 5
+		}
+		format json
+	}
+}
+
+# Rate limiting: use Caddy's standard reverse_proxy + the Stück login rate
+# limiter (STUECK_LOGIN_RATE_MAX) and systemd/firewall limits, or a Caddy
+# rate_limit plugin if your build includes one. The app never trusts
+# X-Forwarded-For for cookies/CSRF; Origin checks remain enforced in NINA.

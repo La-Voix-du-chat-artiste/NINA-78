@@ -794,6 +794,8 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "str_trim",
                                                "str_starts_with",
                                                "str_ends_with",
+                                               "str_css_balanced",
+                                               "str_js_balanced",
                                                "atomic_write_file",
                                                "mkdir", "remove", "rename",
                                                "realpath",

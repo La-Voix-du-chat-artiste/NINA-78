@@ -91,7 +91,7 @@ MAIN_OBJ  := $(BUILD)/main.o
 ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP $(LLVM_CFLAGS) $(TLS_CFLAGS) $(GFX_MACOS_CFLAGS) $(GFX_SDL_CFLAGS)
 DEPS       := $(wildcard $(BUILD)/*.d)
 
-.PHONY: all test test-asan test-macos test-sdl test-rv32 check-alloc fuzz test-compilers print-lib-src clean
+.PHONY: all test test-asan test-stuck test-macos test-sdl test-rv32 check-alloc fuzz test-compilers print-lib-src clean
 
 all: $(BIN) $(LIB)
 
@@ -207,6 +207,15 @@ check-alloc:
 
 # Recompiler tout avec sanitizers ; LSan est actif par défaut avec ASan
 # quand la plateforme le supporte (voir issues.md ISS-011 / RSK-009).
+# Stück M5 aggregate gate (offline shell tests; binds loopback test ports,
+# so it is deliberately separate from the default `make test`).
+test-stuck: $(BIN) $(LIB)
+	sh tests/run_stuck_contracts.sh
+	sh tests/run_stuck_core.sh
+	sh tests/run_stuck_snippets.sh
+	sh tests/run_stuck_studio.sh
+	sh tests/run_stuck_security.sh
+
 test-asan:
 	$(MAKE) clean BUILD=build-asan
 	$(MAKE) test BUILD=build-asan SP_BUILD=build-asan CFLAGS="$(CFLAGS) $(SANFLAGS)"

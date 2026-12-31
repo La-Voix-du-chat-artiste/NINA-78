@@ -142,116 +142,12 @@ class StueckSnippets < StueckUtil
 
   # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
   def css_balanced(code)
-    depth = 0
-    i = 0
-    n = code.length
-    quote = 0
-    comment = false
-    while i < n
-      c = ord(code[i])
-      if comment
-        if c == 42 && i + 1 < n && ord(code[i + 1]) == 47
-          comment = false
-          i += 1
-        end
-      elsif quote != 0
-        if c == 92
-          i += 1
-        elsif c == quote
-          quote = 0
-        end
-      else
-        if c == 47 && i + 1 < n && ord(code[i + 1]) == 42
-          comment = true
-          i += 1
-        elsif c == 34 || c == 39
-          quote = c
-        elsif c == 123
-          depth += 1
-        elsif c == 125
-          depth -= 1
-          if depth < 0
-            return false
-          end
-        end
-      end
-      i += 1
-    end
-    if quote != 0 || comment
-      return false
-    end
-    return depth == 0
+    return str_css_balanced(code)
   end
 
   # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
   def js_balanced(code)
-    paren = 0
-    brack = 0
-    brace = 0
-    i = 0
-    n = code.length
-    quote = 0
-    comment_line = false
-    comment_block = false
-    while i < n
-      c = ord(code[i])
-      nxt = 0
-      if i + 1 < n
-        nxt = ord(code[i + 1])
-      end
-      if comment_line
-        if c == 10
-          comment_line = false
-        end
-      elsif comment_block
-        if c == 42 && nxt == 47
-          comment_block = false
-          i += 1
-        end
-      elsif quote != 0
-        if c == 92
-          i += 1
-        elsif c == quote
-          quote = 0
-        end
-      else
-        if c == 47 && nxt == 47
-          comment_line = true
-          i += 1
-        elsif c == 47 && nxt == 42
-          comment_block = true
-          i += 1
-        elsif c == 34 || c == 39 || c == 96
-          quote = c
-        elsif c == 40
-          paren += 1
-        elsif c == 41
-          paren -= 1
-          if paren < 0
-            return false
-          end
-        elsif c == 91
-          brack += 1
-        elsif c == 93
-          brack -= 1
-          if brack < 0
-            return false
-          end
-        elsif c == 123
-          brace += 1
-        elsif c == 125
-          brace -= 1
-          if brace < 0
-            return false
-          end
-        end
-      end
-      i += 1
-    end
-    if quote != 0 || comment_block
-      return false
-    end
-    return paren == 0 && brack == 0 && brace == 0
+    return str_js_balanced(code)
   end
 
   # Valide le document (champs + code + smoke tests). Retourne

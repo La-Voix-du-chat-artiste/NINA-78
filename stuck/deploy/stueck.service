@@ -1,0 +1,36 @@
+[Unit]
+Description=Stück server (NINA-78)
+Documentation=file:/opt/stueck/docs/stuck.md
+After=network-online.target
+Wants=network-online.target
+# Crashes/contract failures are contained by the process boundary and
+# restarted; the edge proxy provides the public TLS endpoint.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=stueck
+Group=stueck
+# Compiled NINA binaries read top-level require files (examples/regal.rb,
+# stuck/lib/*.nina) from the working directory at runtime: /opt/stueck is
+# read-only, site data is writable under /var/lib/stueck.
+WorkingDirectory=/opt/stueck
+EnvironmentFile=/etc/stueck/stueck.env
+ExecStart=/opt/stueck/stueck --contracts=all
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/stueck
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Bound memory and descriptors; the NINA arena ceiling is also controlled
+# by --heap-max-bytes if you add a flag to ExecStart.
+MemoryMax=512M
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

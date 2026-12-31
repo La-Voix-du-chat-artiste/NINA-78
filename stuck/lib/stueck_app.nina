@@ -1,5 +1,6 @@
-# StueckApp — application Stück (un acteur par connexion, boucle
-# keep-alive via http_read_request).
+# StueckApp — application Stück (un acteur par requête ; le keep-alive
+# navigateur est borné à une requête par acteur pour ne pas cumuler les
+# pas d'évaluation dans le budget de message Regal).
 
 class StueckApp < RegalApp
   # acteur_spawn crée l'instance sans appeler initialize : les
@@ -19,7 +20,10 @@ class StueckApp < RegalApp
   def setup_defaults()
     @max_head = 16384
     @max_body = 65536
-    @keep_alive_max = 100
+    # 1 requête par acteur/message : un navigateur réutilise la connexion
+    # et enchaîner plusieurs routes dans une seule boucle dépassait
+    # SP_ACTOR_STEP_BUDGET (100000 pas), tuant le processus serveur.
+    @keep_alive_max = 1
     @port = 8080
     @data_root = "./site"
     @data_root_len = 6
@@ -775,7 +779,8 @@ class StueckApp < RegalApp
     return self.page_response(sreq, @pages.not_found(self.page_ctx(sreq, "")))
   end
 
-  # Un acteur par connexion ; lit les requêtes en boucle keep-alive.
+  # Un acteur par connexion ; lit au plus @keep_alive_max requête(s) puis
+  # ferme (Connection: close), le client rouvre une connexion par requête.
   # contract: not expressible (entrée réseau non fiable, pas de précondition)
   def handle
     fd = actor_receive()
@@ -804,7 +809,7 @@ class StueckApp < RegalApp
       end
       sreq = StueckRequest.new(req)
       resp = self.call(sreq, fd)
-      close = !sreq.keep_alive()
+      close = !sreq.keep_alive() || n + 1 >= @keep_alive_max
       head_only = sreq.method() == "HEAD"
       self.write_response(fd, resp["status"], resp["headers"], resp["body"], close, head_only)
       n += 1

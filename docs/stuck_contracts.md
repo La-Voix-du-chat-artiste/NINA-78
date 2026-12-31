@@ -1,12 +1,13 @@
 # Stück — Eiffel / Design by Contract policy and coverage
 
-**Status:** v0.4 (M2 Core + M3 Snippets front-end + M4 Studio/Worker audited) · 2026-12-31 · **Branch:** `Stück`
+**Status:** v0.5 (M2 Core + M3 Snippets front-end + M4 Studio/Worker + M5 hardening audited) · 2026-12-31 · **Branch:** `Stück`
 **Normative references:** `docs/contracts.md` (NINA-78 semantics),
 `docs/contracts-for-llm.md` (authoring recipe), `plans/STUCK_CODING_PLAN.md`
 v2 D13 + §1.1, review `plans/STUCK_CODING_PLAN_REVIEW.md` R1–R4/R15.
-**Scope:** all Stück NINA classes under `stuck/` (M2–M4 / Worker MVP) and
-admin-authored `nina` snippets (`StueckSnippet_<slug>_<rev>`). Worker-specific
-specification: `docs/stuck_worker_contracts.md`. No Stück NINA class exists
+**Scope:** all Stück NINA classes under `stuck/` (M2–M4 / Worker MVP / M5
+hardening) and admin-authored `nina` snippets (`StueckSnippet_<slug>_<rev>`).
+Worker-specific specification: `docs/stuck_worker_contracts.md`; M5 security
+gate: `tests/run_stuck_security.sh` and `docs/stuck.md` §6. No Stück NINA class exists
 yet at S1.7; this table is filled as classes land. `nina` snippets remain
 gated by M3.4 (Phase 0 E3/E4/E9/S0.7).
 
