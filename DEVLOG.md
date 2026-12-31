@@ -2373,3 +2373,14 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   (`http_request` vers serveur TLS local avec `NINA78_HTTP_CA`,
   certificat non fiable → `error:"tls"`) validé.
 - Notes : M1 livré (S1.1–S1.7) ; M2 (Stück Core) reste à démarrer.
+
+## Stück M1 — S1.7 suite : nettoyage grammaire/README (2026-12-31)
+
+- `docs/grammar.md` : tableau des refus MVP nettoyé (Hash CP-49 et
+  Float CP-60 existent ; exemple `require` remplacé par
+  `x = require("file")` → `SP_ERR_SYNTAX`), paragraphe tokens mis à
+  jour (Hash §9bis, `require` top-level CP-74, `require` en méthode
+  non résolu), §12.1 règle de lancement `--contracts=all` pour
+  `stueck`/`stueck-worker` compilés.
+- `README.md` : liens `docs/stuck_phase0_findings.md` et
+  `docs/stuck_contracts.md` ajoutés à la liste des docs Stück.

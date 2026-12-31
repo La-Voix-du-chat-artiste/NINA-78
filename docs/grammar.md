@@ -260,11 +260,9 @@ puts(f(21))               # 42
 
 | Source | Catégorie | Raison |
 |---|---|---|
-| `h = { "a" => 1 }` | `SP_ERR_SYNTAX` | pas de Hash : `{` ouvre un bloc, `"a" => 1` n'est pas une cible légale (CP-23) |
-| `x = 1.5` | `SP_ERR_SYNTAX` | pas de Float |
 | `super` | `SP_ERR_SYNTAX` | mot réservé sans production |
 | `eval("1")` | `SP_ERR_NAME` | nom non résolu ; pas de méta-programmation |
-| `require "file"` dans un prologue | `SP_ERR_UNSUPPORTED` | une clause `require` dont l'expression est un littéral chaîne est la forme de chargement Ruby, refusée au resolver |
+| `x = require("file")` | `SP_ERR_SYNTAX` | `require` n'est pas une expression ; seul `require "file"` top-level est accepté (CP-74, voir §12.1/Phase 0) |
 | `def f(a, a)` | `SP_ERR_RESOLVE` | paramètre dupliqué |
 | `class A; end` puis `class A; end` | `SP_ERR_RESOLVE` | réouverture |
 | `foo.bar 1` | `SP_ERR_SYNTAX` | appel avec argument sans parenthèses |
@@ -274,7 +272,7 @@ puts(f(21))               # 42
 
 ### Tokens reconnus mais non supportés
 
-`&`, `;` et `<` en dehors de `class A < B` n'ont aucune production (caractères inconnus -> `SP_ERR_SYNTAX`). Depuis CP-23, `{`, `}` et `|` sont des tokens de bloc valides (§9) ; il n'existe pas de Hash (`h = { "a" => 1 }` échoue au parse, `SP_ERR_SYNTAX`). Le resolver refuse `require "…"` au prologue (chargement de fichier) avec `SP_ERR_UNSUPPORTED`, avant toute évaluation.
+`&`, `;` et `<` en dehors de `class A < B` n'ont aucune production (caractères inconnus -> `SP_ERR_SYNTAX`). Depuis CP-23, `{`, `}` et `|` sont des tokens de bloc valides (§9) ; depuis CP-49, `{}` et `{ "a" => 1 }` sont aussi des littéraux de Hash (`§9bis`, `=>` distingue du bloc). `require "…"` top-level est accepté depuis CP-74 (fichier chargé une fois avant le programme principal) ; `require` n'est pas une expression (`r = require(...)` -> `SP_ERR_SYNTAX`) et un `require` dans une méthode ne rend pas les classes visibles au resolver (`docs/stuck_phase0_findings.md`, E3).
 
 `eval`, `send`, `method_missing` ne sont pas des mots réservés : ce sont des appels à des noms inconnus, rejetés au resolver avec `SP_ERR_NAME`.
 
@@ -676,7 +674,12 @@ mêmes diagnostics, mêmes codes de sortie.
 Un binaire produit par `NINA-78 compile` démarre avec
 `--contracts=off` (défaut) ; passer `--contracts=all` (ou
 `--contracts=off`) en argument de l'exécutable change le mode.
-L'interpréteur CLI garde `all` par défaut.
+L'interpréteur CLI garde `all` par défaut. Pour Stück (D13,
+`docs/stuck_contracts.md`), les services compilés `stueck` et
+`stueck-worker` doivent être lancés avec `--contracts=all` (dev, tests,
+staging et production recommandée) ; les tests comparent les sorties
+`--contracts=all` et `--contracts=off` et aucune fixture/gate n'utilise
+`off` pour masquer un échec de contrat.
 
 ## 11. Graph natif C (CP-62)
 
