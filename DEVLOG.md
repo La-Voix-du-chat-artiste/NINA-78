@@ -2349,3 +2349,27 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   connexion refusée, mauvais méthode, en-tête réservé, erreurs de
   type) ; `make test` OK, golden restauré.
 - Docs : `docs/grammar.md` §10.6.
+
+## Stück M1 — S1.7 docs cleanup + politique contrats Eiffel (`docs/stuck_contracts.md`) (2026-12-31)
+
+- Création `docs/stuck_contracts.md` (v0.1 skeleton S1.7) : règles D13
+  (whitelist pure, vérité explicite, `old` superficiel, jamais de
+  contrat sur entrée non fiable, crash acteur via `actor_drain`),
+  couverture par méthode publique ou commentaire `# contract: not
+  expressible`, convention `StueckSnippet_<slug>_<rev>#render(ctx)`,
+  lancement compilé `--contracts=all` (LIM-046), plan de tests
+  `tests/run_stuck_contracts.sh`, tableau de couverture par classe
+  (StueckApp/Store/Pages/Auth/Snippets/Studio/Worker, statut planned),
+  exemple légal + contre-exemple interdit.
+- Corrections docs obsolètes : `docs/regal_spec.md` (Hash CP-49,
+  `require` CP-74, header Array choix Regal, limites réelles) ;
+  `docs/grammar.md` §12.1 (règle de lancement `--contracts=all` pour
+  les services Stück compilés) ; `README.md` (liens
+  `docs/stuck_phase0_findings.md` et `docs/stuck_contracts.md`).
+- Gates M1 exécutés : `make test` OK (dont `check-alloc`), `make
+  test-asan` OK, `sh tests/run_regal.sh` / `run_regal_mvc.sh` /
+  `run_regal_ka.sh` OK, `sh tests/run_ninaps_tls.sh` OK ; build TLS
+  `NINA78_TLS=1 BUILD=build/tls all` OK et smoke HTTPS réel
+  (`http_request` vers serveur TLS local avec `NINA78_HTTP_CA`,
+  certificat non fiable → `error:"tls"`) validé.
+- Notes : M1 livré (S1.1–S1.7) ; M2 (Stück Core) reste à démarrer.

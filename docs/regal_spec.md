@@ -1,8 +1,12 @@
 # SPEC REGAL — mini-framework web « Rack-like » pour NINA-78 (CP-31)
 
 Inspiré de la [SPEC Rack](https://rack.github.io/rack/main/SPEC_rdoc.html),
-adaptée à la grammaire NINA-78 (pas de Hash, pas de `def self`, pas de
-`require`, les objets ne passent pas entre acteurs).
+adapté à NINA-78 (pas de `def self`, les objets ne passent pas entre
+acteurs). Regal utilise volontairement des `headers` en `Array` de paires
+plutôt qu'un Hash ; le langage dispose depuis CP-49 d'un `Hash`, d'un
+`require` top-level (CP-74) et de builtins JSON/HTTP/FS pour Stück, mais
+Regal reste compatible avec les scripts concaténés existants (voir
+`plans/STUCK_CODING_PLAN.md`).
 
 ## 1. Contrat d'application
 
@@ -14,7 +18,7 @@ call(env) -> [status, headers, body]
 ```
 
 - `status` : entier (ex. `200`, `404`).
-- `headers` : `Array` de paires `["Nom", "valeur"]` (remplace le Hash Rack).
+- `headers` : `Array` de paires `["Nom", "valeur"]` (choix Regal ; Hash existe depuis CP-49 mais Regal garde ce format).
 - `body` : `Array` de `String` — répond à `each`, comme le body Rack.
 - `env` : objet `Request` (§2).
 
@@ -51,10 +55,14 @@ Nouveau builtin : `"a,b".split(",")` -> `["a", "b"]`. Séparateur littéral
 
 ## 4. Limitations propres à REGAL
 
-- Pas de Hash : headers en `Array` de paires, lookup linéaire (`LIM-042`).
+- Pas de Hash dans l'API Regal : headers en `Array` de paires, lookup
+  linéaire (`LIM-042`), même si `Hash` existe depuis CP-49 ; les couches
+  Stück utilisent Hash/JSON via les nouveaux builtins.
 - Valeur d'header tronquée au premier `':'` après le nom (`LIM-042`).
-- Pas de `require` : `tests/run_regal.sh` concatène `examples/regal.rb`
-  + `examples/regal_app.rb` (LIM-043).
+- `require` top-level existe depuis CP-74, mais les tests Regal
+  concatènent encore `examples/regal.rb` + `examples/regal_app.rb`
+  (LIM-043) et les connexions bloquantes restent un paquet `tcp_read`
+  sans parseur de Content-Length (Stück ajoute `http_read_request`).
 - Sockets bloquants, un seul thread OS (LIM-041).
 - CP-55 : **keep-alive HTTP/1.1** — la connexion reste ouverte tant que le
   client n'envoie pas `Connection: close` (plafond 100 requêtes/connexion) ;
