@@ -8789,10 +8789,10 @@ static bool json_write_string(SpJsonWriter *w, const SpString *s,
                 return false;
             }
         } else {
-            char esc[6];
+            char esc[8];
+            int en = snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
 
-            (void)snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
-            if (!json_emit(w, esc, 6, x)) {
+            if (en < 0 || en != 6 || !json_emit(w, esc, 6, x)) {
                 return false;
             }
         }

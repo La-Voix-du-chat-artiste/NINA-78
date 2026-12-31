@@ -493,6 +493,9 @@ static void test_json(void)
                 "s = json_stringify(nil) + \",\" + json_stringify(true) + "
                 "\",\" + json_stringify(3)\n",
                 "s == \"null,true,3\"");
+    expect_true("json stringify controle \\u00XX",
+                "s = json_stringify(\"a\" + char_by_code(1) + \"b\")\n",
+                "s == \"\\\"a\\u0001b\\\"\"");
     expect_error("json stringify chaine non UTF-8 refusee",
                  "x = json_stringify(base64_decode(\"/w==\"))\n",
                  SP_ERR_UNSUPPORTED);
