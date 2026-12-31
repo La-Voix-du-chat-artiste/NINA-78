@@ -1,0 +1,20 @@
+# Stück Core contract probe: output must be identical with
+# --contracts=all and --contracts=off (successful paths).
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_request.nina"
+require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_pages.nina"
+require "stuck/lib/stueck_auth.nina"
+
+u = StueckUtil.new
+puts(u.u_sub("abcdef", 2, 3))
+puts(to_s(u.u_valid_slug("hello-world")))
+puts(to_s(u.u_valid_slug("Bad_Slug")))
+puts(to_s(u.u_cookie_get("a=1; stueck_session=xyz; b=2", "stueck_session")))
+puts(u.u_param("user=alice&p=a%20b", "p"))
+st = StueckStore.new("tmp/stuck_test/contracts_site")
+st.init_store()
+pg = StueckPages.new(st)
+rendered = pg.render_live("hello")
+puts(to_s(rendered["status"]))
+puts(sha256_hex(rendered["html"]))

@@ -1,0 +1,298 @@
+# StueckAdmin — UI admin, login/logout, API JSON pages/drafts/publish/
+# rollback/preview, assets statiques locaux.
+
+class StueckAdmin < StueckUtil
+  invariant store_present: @store != nil
+  invariant pages_present: @pages != nil
+  invariant auth_present: @auth != nil
+  invariant limits_positive: @max_content_bytes > 0 && @max_title_len > 0 && @max_slug_len > 0
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def initialize(store, pages, auth)
+    @store = store
+    @pages = pages
+    @auth = auth
+    @max_content_bytes = 1048576
+    @max_title_len = 200
+    @max_description_len = 1000
+    @max_slug_len = 64
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def admin_csp
+    return "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'; script-src 'self'; style-src 'self'"
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def login_html(error_msg)
+    err = ""
+    if error_msg != ""
+      err = "<p class=\"error\">" + u_escape(error_msg) + "</p>\n"
+    end
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Stück Admin — Login</title>\n<link rel=\"stylesheet\" href=\"/admin/assets/admin.css\">\n</head>\n<body class=\"login\">\n<main class=\"login-box\">\n<h1>Stück Admin</h1>\n" + err + "<form method=\"post\" action=\"/admin/login\">\n<label>User <input name=\"user\" autocomplete=\"username\"></label>\n<label>Password <input type=\"password\" name=\"password\" autocomplete=\"current-password\"></label>\n<button type=\"submit\">Log in</button>\n</form>\n</main>\n</body>\n</html>\n"
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def dashboard_html(session)
+    csrf = u_str(session, "csrf")
+    user = u_str(session, "user")
+    rev = @store.current_rev()
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"csrf-token\" content=\"" + u_escape(csrf) + "\">\n<title>Stück Admin</title>\n<link rel=\"stylesheet\" href=\"/admin/assets/admin.css\">\n<script src=\"/admin/assets/admin.js\" defer></script>\n</head>\n<body>\n<header><h1>Stück Admin</h1><p>Signed in as <strong>" + u_escape(user) + "</strong> · revision <code>" + u_escape(rev) + "</code></p></header>\n<nav>\n<a href=\"/admin\">Dashboard</a>\n<a href=\"/admin#pages\">Pages</a>\n<a href=\"/admin#snippets\">Snippets</a>\n<a href=\"/admin#studio\">Studio</a>\n<a href=\"/admin#settings\">Settings</a>\n<a href=\"/admin#safe-mode\">Safe mode</a>\n</nav>\n<main>\n<section id=\"pages\"><h2>Pages</h2><div id=\"pages-list\" data-src=\"/admin/api/pages\">Loading…</div></section>\n<section id=\"snippets\"><h2>Snippets</h2><p>Stück Snippets arrive in M3.</p></section>\n<section id=\"studio\"><h2>Studio</h2><p>Stück Studio arrive in M4.</p></section>\n<section id=\"settings\"><h2>Settings</h2><p>Site data root is file-backed.</p></section>\n<section id=\"safe-mode\"><h2>Safe mode</h2><p>Status: normal.</p></section>\n<form method=\"post\" action=\"/admin/logout\" id=\"logout-form\"><button type=\"submit\">Log out</button></form>\n</main>\n</body>\n</html>\n"
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def login_response(sreq, ip)
+    is_json = sreq.is_json()
+    b = str_trim(sreq.body())
+    if b != "" && str_starts_with(b, "{")
+      is_json = true
+    end
+    if !@auth.rate_allowed(ip)
+      if is_json
+        r = self.u_api_error(429, "rate_limited")
+        r["headers"].push(["Retry-After", "60"])
+        return r
+      end
+      return self.u_html_response(429, self.login_html("Too many attempts. Retry later."))
+    end
+    user = ""
+    pass = ""
+    if is_json
+      doc = sreq.json_body()
+      if doc == nil || value_type(doc) != "hash"
+        return self.u_api_error(400, "bad_json")
+      end
+      user = u_str(doc, "user")
+      pass = u_str(doc, "password")
+    else
+      user = sreq.form_param("user")
+      pass = sreq.form_param("password")
+    end
+    if !@auth.check_credentials(user, pass)
+      @auth.rate_record_failure(ip)
+      if is_json
+        return self.u_api_error(401, "invalid_credentials")
+      end
+      return self.u_html_response(401, self.login_html("Invalid credentials"))
+    end
+    @auth.rate_reset(ip)
+    sess = @auth.create_session(user)
+    cookie = @auth.set_cookie(u_str(sess, "token"))
+    if is_json
+      body = {"ok" => true, "user" => user, "csrf" => u_str(sess, "csrf"), "expires" => u_int(sess, "expires")}
+      r = self.u_json_response(200, body)
+      r["headers"].push(["Set-Cookie", cookie])
+      return r
+    end
+    r2 = self.u_redirect("/admin")
+    r2["headers"].push(["Set-Cookie", cookie])
+    return r2
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def logout_response(sreq, session)
+    token = @auth.cookie_token(sreq.headers())
+    @auth.destroy_session(token)
+    cookie = @auth.clear_cookie()
+    if sreq.is_json()
+      r = self.u_json_response(200, {"ok" => true})
+      r["headers"].push(["Set-Cookie", cookie])
+      return r
+    end
+    r2 = self.u_redirect("/admin/login")
+    r2["headers"].push(["Set-Cookie", cookie])
+    return r2
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def api_session(session)
+    return self.u_json_response(200, {"ok" => true, "user" => u_str(session, "user"), "csrf" => u_str(session, "csrf"), "expires" => u_int(session, "expires"), "rev" => @store.current_rev()})
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def api_list_pages
+    names = @store.snapshot_list("pages")
+    pages = []
+    seen = {}
+    i = 0
+    while i < names.length
+      n = names[i]
+      if str_ends_with(n, ".json")
+        slug = u_sub(n, 0, n.length - 5)
+        meta = @pages.page_meta(slug)
+        if meta != nil
+          pages.push({"slug" => slug, "title" => u_str(meta, "title"), "description" => u_str(meta, "description"), "template" => u_str(meta, "template"), "has_draft" => @store.draft_exists(slug)})
+          seen[slug] = true
+        end
+      end
+      i += 1
+    end
+    ddir = @store.root() + "/state/drafts"
+    if path_kind(ddir) == "dir"
+      dnames = u_sort_strings(list_dir(ddir))
+      j = 0
+      while j < dnames.length
+        ds = dnames[j]
+        if seen[ds] == nil && @store.draft_exists(ds)
+          dm = @store.read_draft_meta(ds)
+          if dm != nil
+            pages.push({"slug" => ds, "title" => u_str(dm, "title"), "description" => u_str(dm, "description"), "template" => u_str(dm, "template"), "has_draft" => true})
+            seen[ds] = true
+          end
+        end
+        j += 1
+      end
+    end
+    return self.u_json_response(200, {"ok" => true, "rev" => @store.current_rev(), "pages" => pages})
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def api_get_page(slug)
+    if !@auth.u_valid_slug(slug)
+      return self.u_api_error(400, "bad_slug")
+    end
+    meta = nil
+    content = ""
+    source = "live"
+    if @store.draft_exists(slug)
+      meta = @store.read_draft_meta(slug)
+      content = @store.read_draft_content(slug)
+      source = "draft"
+    else
+      meta = @pages.page_meta(slug)
+      content = @pages.page_content(slug)
+    end
+    if meta == nil
+      return self.u_api_error(404, "page_not_found")
+    end
+    return self.u_json_response(200, {"ok" => true, "slug" => slug, "source" => source, "meta" => meta, "content" => content})
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def api_save_draft(slug, doc, username)
+    if !@auth.u_valid_slug(slug)
+      return self.u_api_error(400, "bad_slug")
+    end
+    if doc == nil || value_type(doc) != "hash"
+      return self.u_api_error(400, "bad_json")
+    end
+    title = u_str(doc, "title")
+    if title == ""
+      return self.u_api_error(400, "title_required")
+    end
+    if title.length > @max_title_len
+      return self.u_api_error(400, "title_too_long")
+    end
+    cv = u_hget(doc, "content")
+    if cv == nil || value_type(cv) != "string"
+      return self.u_api_error(400, "content_required")
+    end
+    if cv.length > @max_content_bytes
+      return self.u_api_error(413, "content_too_large")
+    end
+    desc = u_str(doc, "description")
+    if desc.length > @max_description_len
+      return self.u_api_error(400, "description_too_long")
+    end
+    tmpl = u_str(doc, "template")
+    if tmpl == ""
+      tmpl = "default"
+    end
+    meta = {"slug" => slug, "title" => title, "description" => desc, "template" => tmpl, "canonical" => u_str(doc, "canonical"), "og_image" => u_str(doc, "og_image"), "updated_at" => time_now(), "updated_by" => username}
+    @store.write_draft(slug, meta, cv)
+    return self.u_json_response(200, {"ok" => true, "slug" => slug, "source" => "draft", "meta" => meta})
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def api_publish(slug, username)
+    if !@auth.u_valid_slug(slug)
+      return self.u_api_error(400, "bad_slug")
+    end
+    if !@store.draft_exists(slug)
+      return self.u_api_error(409, "no_draft")
+    end
+    meta = @store.read_draft_meta(slug)
+    if meta == nil
+      return self.u_api_error(409, "invalid_draft")
+    end
+    content = @store.read_draft_content(slug)
+    meta["slug"] = slug
+    if u_str(meta, "title") == "" || content.length > @max_content_bytes
+      return self.u_api_error(409, "invalid_draft")
+    end
+    meta["published_at"] = time_now()
+    meta["published_by"] = username
+    rev = @store.publish_page(slug, meta, content)
+    return self.u_json_response(200, {"ok" => true, "slug" => slug, "rev" => rev})
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def api_rollback(doc, username)
+    target = ""
+    if doc != nil && value_type(doc) == "hash"
+      target = u_str(doc, "rev")
+    end
+    if target != "" && !@store.safe_rev(target)
+      return self.u_api_error(400, "bad_rev")
+    end
+    chosen = @store.rollback_snapshot(target)
+    if chosen == ""
+      return self.u_api_error(409, "no_previous")
+    end
+    return self.u_json_response(200, {"ok" => true, "rev" => chosen, "by" => username})
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def api_preview(doc)
+    if doc == nil || value_type(doc) != "hash"
+      return self.u_api_error(400, "bad_json")
+    end
+    slug = u_str(doc, "slug")
+    if !@auth.u_valid_slug(slug)
+      return self.u_api_error(400, "bad_slug")
+    end
+    if !@store.draft_exists(slug) && @pages.page_meta(slug) == nil
+      return self.u_api_error(404, "page_not_found")
+    end
+    p = @store.create_preview(slug)
+    return self.u_json_response(200, {"ok" => true, "token" => u_str(p, "token"), "url" => u_str(p, "url"), "expires" => u_int(p, "expires")})
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def api_revisions(slug)
+    if !@auth.u_valid_slug(slug)
+      return self.u_api_error(400, "bad_slug")
+    end
+    revs = @store.history_revs()
+    cur = @store.current_rev()
+    out = []
+    i = 0
+    while i < revs.length
+      r = revs[i]
+      present = false
+      if path_kind(@store.snapshot_dir(r) + "/pages/" + slug + ".json") == "file"
+        present = true
+      end
+      out.push({"rev" => r, "current" => r == cur, "has_page" => present})
+      i += 1
+    end
+    return self.u_json_response(200, {"ok" => true, "slug" => slug, "revisions" => out})
+  end
+
+  # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
+  def static_asset(name)
+    if name != "admin.css" && name != "admin.js"
+      return {"status" => 404, "body" => "", "content_type" => "text/plain; charset=utf-8"}
+    end
+    p = "stuck/admin/" + name
+    if path_kind(p) != "file"
+      return {"status" => 404, "body" => "", "content_type" => "text/plain; charset=utf-8"}
+    end
+    body = read_file(p)
+    ct = "text/css; charset=utf-8"
+    if name == "admin.js"
+      ct = "application/javascript; charset=utf-8"
+    end
+    return {"status" => 200, "body" => body, "content_type" => ct}
+  end
+end

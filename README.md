@@ -111,7 +111,9 @@ yields. Honest caveats are documented, not hidden: `docs/limitations.md`.
 - `plans/STUCK_CODING_PLAN.md` — Stück coding plan v2: locked decisions D1–D13 (incl. Eiffel/DbC contracts), milestones M0 (Phase 0 spikes incl. S0.7 contract spike) → M1 runtime builtins (request reader, JSON, helpers, filesystem, HTTP client) → M2 Stück Core → M3 Stück Snippets → M4 Stück Studio → M5 hardening/docs, traceability matrix and gates.
 - `plans/STUCK_CODING_PLAN_REVIEW.md` — review of coding plan v1 (findings R1–R15) + Eiffel contract plan: contract purity/truthiness rules, actor crash constraints, per-class coverage targets, compiled `--contracts=all` launch policy, contract tests and gates.
 - `docs/stuck_phase0_findings.md` — Phase 0 (M0) spike findings: `require` lifecycle (top-level only, compiled binaries read required files at runtime), contract failures in actors/compiled binaries (`--contracts=off` default → `--contracts=all`), PBKDF2 login cost (~1 s), decision sign-off for D3/D4/D8/D9/D13.
-- `docs/stuck_contracts.md` — Stück D13 Eiffel/DbC policy + per-class coverage table (skeleton S1.7, updated each milestone): contract purity/truthiness, untrusted-input rule, `render(ctx)` snippet convention, compiled `--contracts=all` launch rule, contract tests (`tests/run_stuck_contracts.sh`).
+- `docs/stuck_contracts.md` — Stück D13 Eiffel/DbC policy + per-class coverage table (updated at M2 Core): contract purity/truthiness, untrusted-input rule, `render(ctx)` snippet convention, compiled `--contracts=all` launch rule, contract tests (`tests/run_stuck_contracts.sh`).
+- `docs/stuck.md` — Stück runtime/admin/operations guide (M2 Core): quick start, env vars, routes, page/SEO rendering, admin JSON API, file/snapshot layout, manual `curl` smoke, limits and non-claims.
+- `stuck/` — Stück runtime (`server.nina`, `lib/stueck_{util,request,store,pages,auth,admin,app}.nina`, admin CSS/JS), plus `tests/run_stuck_core.sh` and `tests/run_stuck_contracts.sh`.
 - `assets/NeXS31.png` — NeXS31 banner used at the top of this README.
 
 ## Build

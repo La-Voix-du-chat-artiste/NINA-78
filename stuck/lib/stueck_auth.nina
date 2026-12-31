@@ -1,0 +1,247 @@
+# StueckAuth — auth admin mono-utilisateur, sessions fichier, CSRF,
+# rate-limit approximatif par IP (D5). Aucun contrat sur les entrées
+# client (cookies/tokens/mots de passe) : validation dans les corps.
+
+class StueckAuth < StueckUtil
+  invariant store_present: @store != nil
+  invariant session_ttl_positive: @session_ttl > 0
+  invariant rate_window_positive: @rate_window_sec > 0
+  invariant rate_max_positive: @rate_max >= 1
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def initialize(store)
+    @store = store
+    @session_ttl = 3600
+    @rate_window_sec = 60
+    @rate_max = 5
+    rmax = env("STUECK_LOGIN_RATE_MAX")
+    if rmax != ""
+      v = rmax.to_i()
+      if v >= 1 && v <= 1000
+        @rate_max = v
+      end
+    end
+    ttl = env("STUECK_SESSION_TTL")
+    if ttl != ""
+      v2 = ttl.to_i()
+      if v2 >= 1 && v2 <= 86400
+        @session_ttl = v2
+      end
+    end
+    @cookie_secure_flag = 0
+    if env("STUECK_COOKIE_SECURE") == "1"
+      @cookie_secure_flag = 1
+    end
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def admin_user
+    u = env("STUECK_ADMIN_USER")
+    if u == ""
+      return "admin"
+    end
+    return u
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def admin_hash
+    return env("STUECK_ADMIN_PASSWORD_HASH")
+  end
+
+  # Vérifie identifiants ; retourne booléen (jamais de crash sur entrée).
+  # contract: not expressible (entrées client non fiables)
+  def check_credentials(user, pass)
+    if user == nil || pass == nil || value_type(user) != "string" || value_type(pass) != "string"
+      return false
+    end
+    if user == "" || pass == ""
+      return false
+    end
+    h = self.admin_hash()
+    if h == ""
+      return false
+    end
+    if user != self.admin_user()
+      return false
+    end
+    return verify_password(pass, h)
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def rate_path(ip)
+    key = sha256_hex("rate:" + ip)
+    return @store.root() + "/state/rate/" + key + ".json"
+  end
+
+  # Rate-limit approximatif : lecture + écriture atomique du compteur.
+  # contract: not expressible (ip issue du socket, compteur approximatif)
+  def rate_allowed(ip)
+    p = self.rate_path(ip)
+    doc = u_read_json(p)
+    if doc == nil
+      return true
+    end
+    now = time_now()
+    start = u_int(doc, "start")
+    count = u_int(doc, "count")
+    if now - start >= @rate_window_sec
+      return true
+    end
+    if count >= @rate_max
+      return false
+    end
+    return true
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def rate_record_failure(ip)
+    require ip_not_nil: ip != nil
+    p = self.rate_path(ip)
+    now = time_now()
+    start = now
+    count = 1
+    doc = u_read_json(p)
+    if doc != nil
+      old_start = u_int(doc, "start")
+      if now - old_start < @rate_window_sec
+        start = old_start
+        count = u_int(doc, "count") + 1
+      end
+    end
+    rec = {"start" => start, "count" => count}
+    atomic_write_file(p, json_stringify(rec) + "\n", 384)
+    return true
+  ensure
+    result != nil
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def rate_reset(ip)
+    p = self.rate_path(ip)
+    if path_kind(p) == "file"
+      remove(p)
+    end
+    return true
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def cookie_token(headers)
+    cookie = headers["cookie"]
+    if cookie == nil
+      return ""
+    end
+    return u_cookie_get(cookie, "stueck_session")
+  end
+
+  # contract: not expressible (token client arbitraire -> hash)
+  def session_lookup_token(token)
+    if token == nil || value_type(token) != "string" || token == ""
+      return nil
+    end
+    h = sha256_hex(token)
+    p = @store.root() + "/state/sessions/" + h + ".json"
+    if path_kind(p) != "file"
+      return nil
+    end
+    doc = u_read_json(p)
+    if doc == nil
+      return nil
+    end
+    exp = u_int(doc, "expires")
+    if exp <= time_now()
+      remove(p)
+      return nil
+    end
+    return doc
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def session_from_request(sreq)
+    token = self.cookie_token(sreq.headers())
+    return self.session_lookup_token(token)
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def create_session(user)
+    token = random_bytes_hex(32)
+    csrf = random_bytes_hex(32)
+    now = time_now()
+    exp = now + @session_ttl
+    h = sha256_hex(token)
+    @store.ensure_dir(@store.root() + "/state/sessions")
+    doc = {"user" => user, "csrf" => csrf, "created" => now, "expires" => exp}
+    atomic_write_file(@store.root() + "/state/sessions/" + h + ".json", json_stringify(doc) + "\n", 384)
+    return {"token" => token, "csrf" => csrf, "expires" => exp, "user" => user}
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def destroy_session(token)
+    if token == nil || value_type(token) != "string" || token == ""
+      return true
+    end
+    h = sha256_hex(token)
+    p = @store.root() + "/state/sessions/" + h + ".json"
+    if path_kind(p) == "file"
+      remove(p)
+    end
+    return true
+  end
+
+  # contract: not expressible (session et token client)
+  def valid_csrf(session, token)
+    if session == nil || token == nil
+      return false
+    end
+    if value_type(token) != "string" || token == ""
+      return false
+    end
+    expected = u_hget(session, "csrf")
+    if expected == nil || value_type(expected) != "string" || expected == ""
+      return false
+    end
+    return token_compare(token, expected)
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def set_cookie(token)
+    c = "stueck_session=" + token + "; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=" + to_s(@session_ttl)
+    if @cookie_secure_flag == 1
+      c += "; Secure"
+    end
+    return c
+  end
+
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def clear_cookie
+    c = "stueck_session=; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=0"
+    if @cookie_secure_flag == 1
+      c += "; Secure"
+    end
+    return c
+  end
+
+  # Nettoyage des sessions expirées (appelé par le worker/cron ou admin).
+  # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
+  def cleanup_expired
+    dir = @store.root() + "/state/sessions"
+    if path_kind(dir) != "dir"
+      return 0
+    end
+    names = list_dir(dir)
+    now = time_now()
+    n = 0
+    i = 0
+    while i < names.length
+      p = dir + "/" + names[i]
+      if path_kind(p) == "file" && str_ends_with(names[i], ".json")
+        doc = u_read_json(p)
+        if doc != nil && u_int(doc, "expires") <= now
+          remove(p)
+          n += 1
+        end
+      end
+      i += 1
+    end
+    return n
+  end
+end

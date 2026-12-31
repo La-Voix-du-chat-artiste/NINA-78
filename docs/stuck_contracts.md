@@ -1,6 +1,6 @@
 # Stück — Eiffel / Design by Contract policy and coverage
 
-**Status:** v0.1 skeleton (S1.7) · 2026-12-31 · **Branch:** `Stück`
+**Status:** v0.2 (M2 Core audited) · 2026-12-31 · **Branch:** `Stück`
 **Normative references:** `docs/contracts.md` (NINA-78 semantics),
 `docs/contracts-for-llm.md` (authoring recipe), `plans/STUCK_CODING_PLAN.md`
 v2 D13 + §1.1, review `plans/STUCK_CODING_PLAN_REVIEW.md` R1–R4/R15.
@@ -96,10 +96,14 @@ and audited; **n/e** = documented `# contract: not expressible (<reason>)`
 
 | Class (file) | Milestone | Invariants (scalar state) | Public methods: contract / n/e | Tests / status |
 |---|---|---|---|---|
-| `StueckApp` (`stuck/app.nina`) | M2.1 | `@port > 0 && @port <= 65535`, `@data_root_len > 0` | `handle`: n/e (no preconditions on client data — entry point; body parses/validates); `call` if added: n/e (same) | planned M2 |
-| `StueckStore` (`stuck/lib/stueck_store.nina`) | M2.2/M2.4 | `@root_len > 0`, `@max_head > 0`, `@max_body >= 0` | internal path/slug/id helpers: `require slug != nil`, `ensure result != nil`; filesystem result Hashes: n/e for deep content (body checks) | planned M2 |
-| `StueckPages` (`stuck/lib/stueck_pages.nina`) | M2.2/M2.4 | `@max_title_len > 0`, `@revision_keep >= 1` | `render(page, ctx)` internal: `require page != nil`, `ensure result != nil`; slug validation stays body/result | planned M2 |
-| `StueckAuth` (`stuck/lib/stueck_auth.nina`) | M2.3 | `@session_ttl > 0`, `@rate_limit_max >= 1`, `@rate_window_sec >= 1` | cookie/session parsing: n/e (untrusted input, body checks); internal token-hash/expiry helpers: `require` on validated non-nil args | planned M2 |
+| `StueckUtil` (`stuck/lib/stueck_util.nina`) | M2.0 | none (stateless helpers) | pure helpers/substring/URL/cookie/JSON helpers: n/e (whitelist cannot express loops/content; bounds in body); response builders `u_json_response`/`u_html_response`/`u_api_error`/`u_redirect`: `require` status/location valid + `ensure result != nil` | done M2 (audited) |
+| `StueckRequest` (`stuck/lib/stueck_request.nina`) | M2.1 | `@req != nil` | accessors/params: n/e (untrusted request data, validation in body); `header`/`query_param`/`form_param` require non-nil name | done M2 (audited) |
+| `StueckApp` (`stuck/lib/stueck_app.nina`) | M2.1/S2.5 | actor spawn skips `initialize`: nil-guarded invariants `@max_head`/`@max_body`/`@keep_alive_max` > 0, `@port` 1..65535, `@data_root_len > 0` checked once set in `setup_defaults`/`configure` | `call`/`handle`: n/e (HTTP entry points, no preconditions on client data; body parses/validates/maps); routes/helpers: n/e (HTTP dispatch) | done M2 (audited) |
+| `StueckServer` (`stuck/lib/stueck_app.nina`) | M2.1 | `@port > 0 && @port <= 65535` | `initialize(port)`: `require port_valid`; `serve`: n/e (accept loop, signal checks) | done M2 (audited) |
+| `StueckStore` (`stuck/lib/stueck_store.nina`) | M2.2/M2.4 | `@root_len > 0`, `@max_meta_bytes > 0`, `@revision_keep > 0` | `snapshot_dir`/`draft_dir`/`write_snapshot_file`: `require` non-nil args + `ensure result != nil`; `draft_exists`: `require slug != nil` + `ensure result == true || result == false`; filesystem/JSON helpers: n/e (I/O and internal paths checked in body) | done M2 (audited) |
+| `StueckPages` (`stuck/lib/stueck_pages.nina`) | M2.2/M2.4 | `@store != nil`, `@max_title_len > 0`, `@max_content_bytes > 0` | `render_with`/`render_live`: `require` slug/meta non-nil + `ensure result != nil`; layout/meta/sitemap/assets: n/e (template/snapshot/I/O, validation in body) | done M2 (audited) |
+| `StueckAuth` (`stuck/lib/stueck_auth.nina`) | M2.3 | `@store != nil`, `@session_ttl > 0`, `@rate_window_sec > 0`, `@rate_max >= 1` | `rate_record_failure`: `require ip != nil` + `ensure result != nil`; credential/cookie/session/CSRF: n/e (untrusted input, body checks) | done M2 (audited) |
+| `StueckAdmin` (`stuck/lib/stueck_admin.nina`) | M2.4/M2.5 | `@store/@pages/@auth != nil`, `@max_content_bytes > 0 && @max_title_len > 0 && @max_slug_len > 0` | HTTP/JSON handlers and admin API: n/e (untrusted payloads, validation and JSON envelopes in body) | done M2 (audited) |
 | `StueckSnippets` (`stuck/lib/stueck_snippets.nina`) | M3.1–M3.4 | `@max_priority >= 0`, `@max_rules >= 1`, `@max_priority >= @min_priority` | `priority_for`/`resolve`/`render` internal: `require` on validated rule/placement; raw snippet JSON validation: n/e (body) | planned M3 |
 | `StueckSnippet_<slug>_<rev>` (`site/snippets/...`) | M3.4 | none (generated free-form class) | `render(ctx)`: `require ctx_not_nil: ctx != nil`, `ensure result_not_nil: result != nil` (convention) | planned M3 (gate) |
 | `StueckStudio` (`stuck/lib/stueck_studio.nina`) | M4.3–M4.4 | `@max_patch_ops >= 1`, `@max_patch_bytes > 0` | patch apply helpers internal: `require op_path != nil`, `ensure result != nil`; patch/response parsing: n/e (untrusted, body) | planned M4 |

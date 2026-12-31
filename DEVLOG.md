@@ -2384,3 +2384,48 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `stueck`/`stueck-worker` compilés.
 - `README.md` : liens `docs/stuck_phase0_findings.md` et
   `docs/stuck_contracts.md` ajoutés à la liste des docs Stück.
+
+## Stück M2 — Stück Core MVP (serveur, pages/store/templates/SEO, auth/admin, drafts/publish/rollback/preview) (2026-12-31)
+
+- **Correctif NINA-78 (prérequis)** : héritage de classes à travers
+  plusieurs fichiers `require` top-level (`src/resolve.c`) — index parent
+  global unifié, plus de cycle infini ni de parent perdu ; fixture golden
+  `core_require_inherit` (+ `lib_parent.nina`/`lib_child.nina`).
+- **Runtime Stück** (`stuck/`) : `server.nina` (requires top-level,
+  `STUECK_PORT`/`STUECK_DATA`, init store, boucle `StueckServer#serve`
+  avec `shutdown()`/`hot_restart()`), `lib/stueck_util.nina` (helpers purs
+  + réponses JSON/HTML/CSRF), `stueck_request.nina`,
+  `stueck_store.nina` (snapshots + `CURRENT` atomique + manifest hashes
+  + historique + audit + brouillons + sessions/rate/previews + verrou
+  court publish), `stueck_pages.nina` (templates/slots, SEO/OpenGraph,
+  canonical, 404, fallback template, sitemap.xml, robots.txt, assets
+  avec realpath/anti-traversée, ETag/304), `stueck_auth.nina` (login
+  mono-admin `verify_password`, cookie `HttpOnly; SameSite=Lax; Path=/admin`
+  + `Secure` optionnel, sessions hashées en fichiers 0600, CSRF
+  `token_compare`, rate-limit approché par IP en fichiers atomiques,
+  nettoyage sessions), `stueck_admin.nina` (login/logout, dashboard shell
+  + CSP, API JSON `session/pages/pages/<slug>/draft/publish/rollback/
+  preview/revisions`, assets admin locaux), `stueck_app.nina`
+  (`StueckApp < RegalApp`, `http_read_request` + keep-alive 100,
+  mapping statuts/erreurs, routes publiques/admin/preview, Origin+CSRF,
+  invariants nil-tolérants car `actor_spawn` n'appelle pas `initialize`).
+- **Fixture** `tests/stuck/site` (config, default template, home/hello/
+  about, CSS) + `tests/stuck/admin.hash.example` (pbkdf2 10k itérations,
+  tests uniquement).
+- **Contrats D13** : invariants par classe, clauses `require`/`ensure`
+  sur méthodes internes stables, commentaires `# contract: not
+  expressible (...)` sur toutes les autres méthodes publiques (audit
+  automatique dans `tests/run_stuck_contracts.sh`).
+- **Tests** : `tests/run_stuck_core.sh` (health, pages/SEO/404/HEAD/405,
+  sitemap/robots/assets/traversées, requêtes malformées/trop
+  grandes/fragmentées, login faux/JSON/cookie, dashboard/CSP/CSRF/Origin,
+  draft/preview isolé/publish/manifest/CURRENT/audit/rollback/révisions,
+  lecteur concurrent, rate-limit 429, logout, binaire compilé
+  `--contracts=all`) ; `tests/run_stuck_contracts.sh` (audit couverture,
+  parité all/off interpréteur + compilé, violations précondition 13 /
+  invariant 15, skip sous off) ; `docs/stuck.md` + `docs/stuck_contracts.md`
+  mis à jour ; README.
+- **Limites assumées M2** : `verify_password` (600k itérations en prod
+  ~1 s) tourne encore dans l'acteur de connexion (fixture tests 10k) ;
+  job auth worker à faire en M4/S5 ; rétention keep-N des snapshots et
+  cron de nettoyage sessions non planifiés ; snippets/Studio non inclus.

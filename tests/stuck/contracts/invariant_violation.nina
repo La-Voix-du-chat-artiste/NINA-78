@@ -1,0 +1,5 @@
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_store.nina"
+# root vide viole l'invariant root_non_empty de StueckStore (SP_ERR_INVARIANT)
+st = StueckStore.new("")
+puts("created")

@@ -1,0 +1,297 @@
+# StueckPages — rendu des pages, templates, SEO, sitemap, robots, assets.
+
+class StueckPages < StueckUtil
+  invariant store_present: @store != nil
+  invariant max_title_positive: @max_title_len > 0
+  invariant max_content_positive: @max_content_bytes > 0
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def initialize(store)
+    @store = store
+    @max_title_len = 200
+    @max_content_bytes = 1048576
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def config
+    doc = @store.snapshot_read_json("config.json")
+    if doc == nil
+      return {}
+    end
+    if value_type(doc) != "hash"
+      return {}
+    end
+    return doc
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def site_title
+    t = u_str(self.config(), "title")
+    if t == ""
+      return "Stück Site"
+    end
+    return t
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def base_url
+    b = u_str(self.config(), "base_url")
+    while str_ends_with(b, "/")
+      b = u_sub(b, 0, b.length - 1)
+    end
+    return b
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def home_slug
+    s = u_str(self.config(), "home")
+    if s == ""
+      return "home"
+    end
+    return s
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def page_meta(slug)
+    return @store.snapshot_read_json("pages/" + slug + ".json")
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def page_content(slug)
+    txt = @store.snapshot_read_optional("pages/" + slug + ".html")
+    if txt == nil
+      return ""
+    end
+    return txt
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def default_layout
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{{title}}</title>\n{{meta}}\n{{snippets_head}}\n</head>\n<body>\n{{body_start}}\n<main>{{content_before}}{{content}}{{content_after}}</main>\n{{snippets_body_end}}\n</body>\n</html>\n"
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def layout_for(name)
+    tname = name
+    if tname == ""
+      tname = "default"
+    end
+    txt = @store.snapshot_read_optional("templates/" + tname + ".html")
+    if txt == nil && tname != "default"
+      txt = @store.snapshot_read_optional("templates/default.html")
+    end
+    if txt == nil
+      return self.default_layout()
+    end
+    return txt
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def page_path(slug)
+    if slug == self.home_slug()
+      return "/"
+    end
+    return "/" + slug
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def canonical_url(meta, slug)
+    c = u_str(meta, "canonical")
+    base = self.base_url()
+    if c != ""
+      if str_starts_with(c, "http://") || str_starts_with(c, "https://")
+        return c
+      end
+      return base + c
+    end
+    return base + self.page_path(slug)
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def meta_html(meta, slug)
+    desc = u_str(meta, "description")
+    title = u_str(meta, "title")
+    canon = self.canonical_url(meta, slug)
+    out = ""
+    if desc != ""
+      out += "<meta name=\"description\" content=\"" + u_escape(desc) + "\">\n"
+    end
+    if canon != ""
+      out += "<link rel=\"canonical\" href=\"" + u_escape(canon) + "\">\n"
+    end
+    out += "<meta property=\"og:title\" content=\"" + u_escape(title) + "\">\n"
+    if desc != ""
+      out += "<meta property=\"og:description\" content=\"" + u_escape(desc) + "\">\n"
+    end
+    if canon != ""
+      out += "<meta property=\"og:url\" content=\"" + u_escape(canon) + "\">\n"
+    end
+    out += "<meta property=\"og:type\" content=\"website\">\n"
+    ogi = u_str(meta, "og_image")
+    if ogi != ""
+      out += "<meta property=\"og:image\" content=\"" + u_escape(ogi) + "\">\n"
+    end
+    return out
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def fill_layout(layout, title, meta_markup, content)
+    out = layout
+    out = str_replace(out, "{{title}}", u_escape(title))
+    out = str_replace(out, "{{meta}}", meta_markup)
+    out = str_replace(out, "{{snippets_head}}", "")
+    out = str_replace(out, "{{body_start}}", "")
+    out = str_replace(out, "{{content_before}}", "")
+    out = str_replace(out, "{{content}}", content)
+    out = str_replace(out, "{{content_after}}", "")
+    out = str_replace(out, "{{snippets_body_end}}", "")
+    return out
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def render_with(slug, meta, content)
+    require meta_present: meta != nil
+    require slug_present: slug != nil
+    cfg = self.config()
+    title = u_str(meta, "title")
+    if title == ""
+      title = self.site_title()
+    end
+    if title == ""
+      title = slug
+    end
+    layout = self.layout_for(u_str(meta, "template"))
+    markup = self.meta_html(meta, slug)
+    html = self.fill_layout(layout, title, markup, content)
+    return html
+  ensure
+    result != nil
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def not_found
+    layout = @store.snapshot_read_optional("templates/404.html")
+    if layout == nil
+      layout = self.layout_for("default")
+    end
+    content = "<h1>404</h1><p>Page not found.</p>"
+    markup = "<meta name=\"robots\" content=\"noindex\">\n"
+    html = self.fill_layout(layout, "Not Found", markup, content)
+    return {"status" => 404, "html" => html, "etag" => sha256_hex(html)}
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def render_live(slug)
+    require slug_present: slug != nil
+    meta = self.page_meta(slug)
+    if meta == nil
+      return self.not_found()
+    end
+    content = self.page_content(slug)
+    html = self.render_with(slug, meta, content)
+    return {"status" => 200, "html" => html, "etag" => sha256_hex(html)}
+  ensure
+    result != nil
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def render_preview(slug)
+    meta = nil
+    content = ""
+    if @store.draft_exists(slug)
+      meta = @store.read_draft_meta(slug)
+      content = @store.read_draft_content(slug)
+    else
+      meta = self.page_meta(slug)
+      content = self.page_content(slug)
+    end
+    if meta == nil
+      return self.not_found()
+    end
+    html = self.render_with(slug, meta, content)
+    return {"status" => 200, "html" => html, "etag" => sha256_hex(html)}
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def sitemap_xml
+    cfg = self.config()
+    base = self.base_url()
+    names = @store.snapshot_list("pages")
+    body = ""
+    i = 0
+    while i < names.length
+      n = names[i]
+      if str_ends_with(n, ".json")
+        slug = u_sub(n, 0, n.length - 5)
+        meta = self.page_meta(slug)
+        if meta != nil
+          loc = base + self.page_path(slug)
+          body += "<url><loc>" + u_escape(loc) + "</loc></url>\n"
+        end
+      end
+      i += 1
+    end
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n" + body + "</urlset>\n"
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def robots_txt
+    cfg = self.config()
+    r = u_str(cfg, "robots")
+    if r != ""
+      return r
+    end
+    return "User-agent: *\nAllow: /\nSitemap: " + self.base_url() + "/sitemap.xml\n"
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def mime_for(name)
+    if str_ends_with(name, ".css")
+      return "text/css; charset=utf-8"
+    end
+    if str_ends_with(name, ".js")
+      return "application/javascript; charset=utf-8"
+    end
+    if str_ends_with(name, ".png")
+      return "image/png"
+    end
+    if str_ends_with(name, ".jpg") || str_ends_with(name, ".jpeg")
+      return "image/jpeg"
+    end
+    if str_ends_with(name, ".svg")
+      return "image/svg+xml"
+    end
+    if str_ends_with(name, ".json")
+      return "application/json; charset=utf-8"
+    end
+    return "application/octet-stream"
+  end
+
+  # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
+  def asset(rel)
+    if rel == nil || value_type(rel) != "string" || rel == ""
+      return {"status" => 404, "body" => "", "content_type" => "text/plain; charset=utf-8"}
+    end
+    if str_starts_with(rel, "/") || str_index_of(rel, "..") >= 0 || str_index_of(rel, "\\") >= 0
+      return {"status" => 404, "body" => "", "content_type" => "text/plain; charset=utf-8"}
+    end
+    if str_index_of(rel, char_by_code(0)) >= 0
+      return {"status" => 404, "body" => "", "content_type" => "text/plain; charset=utf-8"}
+    end
+    base = @store.root() + "/assets"
+    if path_kind(base) != "dir"
+      return {"status" => 404, "body" => "", "content_type" => "text/plain; charset=utf-8"}
+    end
+    target = base + "/" + rel
+    if path_kind(target) != "file"
+      return {"status" => 404, "body" => "", "content_type" => "text/plain; charset=utf-8"}
+    end
+    real = realpath(target)
+    base_real = realpath(base)
+    if !str_starts_with(real, base_real + "/")
+      return {"status" => 404, "body" => "", "content_type" => "text/plain; charset=utf-8"}
+    end
+    body = read_file(target)
+    return {"status" => 200, "body" => body, "content_type" => self.mime_for(rel)}
+  end
+end

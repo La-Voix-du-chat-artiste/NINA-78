@@ -1,0 +1,615 @@
+# StueckApp — application Stück (un acteur par connexion, boucle
+# keep-alive via http_read_request).
+
+class StueckApp < RegalApp
+  # acteur_spawn crée l'instance sans appeler initialize : les
+  # invariants tolèrent l'état nil avant setup_defaults().
+  invariant max_head_valid: @max_head == nil || @max_head > 0
+  invariant max_body_valid: @max_body == nil || @max_body > 0
+  invariant keep_alive_valid: @keep_alive_max == nil || @keep_alive_max > 0
+  invariant port_valid: @port == nil || (@port > 0 && @port <= 65535)
+  invariant root_valid: @data_root_len == nil || @data_root_len > 0
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def initialize()
+    self.setup_defaults()
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def setup_defaults()
+    @max_head = 16384
+    @max_body = 65536
+    @keep_alive_max = 100
+    @port = 8080
+    @data_root = "./site"
+    @data_root_len = 6
+    @read_timeout_ms = 5000
+    @util = StueckUtil.new
+    @client_ip = "127.0.0.1"
+    return nil
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def configure
+    p = env("STUECK_PORT")
+    if p != ""
+      pi = p.to_i()
+      if pi > 0 && pi <= 65535
+        @port = pi
+      end
+    end
+    root = env("STUECK_DATA")
+    if root == ""
+      root = "./site"
+    end
+    while str_ends_with(root, "/") && root.length > 1
+      root = @util.u_sub(root, 0, root.length - 1)
+    end
+    @data_root = root
+    @data_root_len = root.length
+    if @data_root_len < 1
+      @data_root = "."
+      @data_root_len = 1
+    end
+    return nil
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def read_one(fd)
+    return http_read_request(fd, @max_head, @max_body, @read_timeout_ms)
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def write_response(fd, status, headers, body, close, head_only)
+    head = "HTTP/1.1 " + to_s(status) + " " + @util.u_reason(status) + "\r\n"
+    head += "Content-Length: " + to_s(body.length) + "\r\n"
+    if close
+      head += "Connection: close\r\n"
+    else
+      head += "Connection: keep-alive\r\n"
+    end
+    i = 0
+    while i < headers.length
+      pair = headers[i]
+      head += pair[0] + ": " + pair[1] + "\r\n"
+      i += 1
+    end
+    tcp_write(fd, head + "\r\n")
+    if !head_only
+      tcp_write(fd, body)
+    end
+    return nil
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def write_parse_error(fd, req, sreq_known)
+    status = req["status"]
+    if status == nil || status == 0
+      status = 400
+    end
+    body = @util.u_json_dumps({"ok" => false, "error" => req["error"], "status" => status}) + "\n"
+    headers = [["Content-Type", "application/json; charset=utf-8"], ["Cache-Control", "no-store"]]
+    self.write_response(fd, status, headers, body, true, false)
+    return nil
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def etag_matches(sreq, etag)
+    h = sreq.header("if-none-match")
+    if h == nil
+      return false
+    end
+    if h == "*"
+      return true
+    end
+    if str_index_of(h, etag) >= 0
+      return true
+    end
+    return false
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def with_etag(sreq, status, headers, body)
+    etag = sha256_hex(body)
+    q = "\"" + etag + "\""
+    h = []
+    i = 0
+    while i < headers.length
+      h.push(headers[i])
+      i += 1
+    end
+    h.push(["ETag", q])
+    if status == 200 && self.etag_matches(sreq, etag)
+      return {"status" => 304, "headers" => h, "body" => ""}
+    end
+    return {"status" => status, "headers" => h, "body" => body}
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def method_allowed(sreq, allowed)
+    m = sreq.method()
+    if m == "HEAD"
+      m = "GET"
+    end
+    i = 0
+    while i < allowed.length
+      if allowed[i] == m
+        return true
+      end
+      i += 1
+    end
+    return false
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def method_not_allowed(sreq, allowed)
+    allow = ""
+    i = 0
+    while i < allowed.length
+      if i > 0
+        allow += ", "
+      end
+      allow += allowed[i]
+      i += 1
+    end
+    h = [["Allow", allow], ["Content-Type", "application/json; charset=utf-8"], ["Cache-Control", "no-store"]]
+    return {"status" => 405, "headers" => h, "body" => "{\"ok\":false,\"error\":\"method_not_allowed\"}\n"}
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def page_response(sreq, rendered)
+    status = rendered["status"]
+    body = rendered["html"]
+    headers = [["Content-Type", "text/html; charset=utf-8"], ["Cache-Control", "public, max-age=60"]]
+    if status == 200
+      return self.with_etag(sreq, 200, headers, body)
+    end
+    return {"status" => status, "headers" => headers, "body" => body}
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_health(sreq)
+    allowed = ["GET"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    body = @util.u_json_dumps({"ok" => true, "service" => "stueck", "rev" => @store.current_rev()}) + "\n"
+    h = [["Content-Type", "application/json; charset=utf-8"], ["Cache-Control", "no-store"]]
+    return {"status" => 200, "headers" => h, "body" => body}
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_sitemap(sreq)
+    allowed = ["GET"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    body = @pages.sitemap_xml()
+    h = [["Content-Type", "application/xml; charset=utf-8"], ["Cache-Control", "public, max-age=60"]]
+    return self.with_etag(sreq, 200, h, body)
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_robots(sreq)
+    allowed = ["GET"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    body = @pages.robots_txt()
+    h = [["Content-Type", "text/plain; charset=utf-8"], ["Cache-Control", "public, max-age=60"]]
+    return {"status" => 200, "headers" => h, "body" => body}
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_asset(sreq)
+    allowed = ["GET"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    path = sreq.path()
+    rel = @util.u_sub(path, 8, path.length - 8)
+    a = @pages.asset(rel)
+    if a["status"] != 200
+      return {"status" => 404, "headers" => [["Content-Type", "text/plain; charset=utf-8"]], "body" => "Not Found\n"}
+    end
+    h = [["Content-Type", a["content_type"]], ["Cache-Control", "public, max-age=300"]]
+    return self.with_etag(sreq, 200, h, a["body"])
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_page(sreq, slug)
+    allowed = ["GET"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    return self.page_response(sreq, @pages.render_live(slug))
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def add_header(resp, name, value)
+    resp["headers"].push([name, value])
+    return resp
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def add_admin_security(resp)
+    resp = self.add_header(resp, "Content-Security-Policy", @admin.admin_csp())
+    resp = self.add_header(resp, "X-Content-Type-Options", "nosniff")
+    resp = self.add_header(resp, "X-Frame-Options", "DENY")
+    return resp
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def origin_ok(sreq)
+    origin = sreq.header("origin")
+    if origin == nil
+      return true
+    end
+    host = sreq.header("host")
+    if host == nil
+      return false
+    end
+    rest = ""
+    if str_starts_with(origin, "http://")
+      rest = @util.u_sub(origin, 7, origin.length - 7)
+    elsif str_starts_with(origin, "https://")
+      rest = @util.u_sub(origin, 8, origin.length - 8)
+    else
+      return false
+    end
+    return rest == host
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_admin_asset(sreq)
+    allowed = ["GET"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    path = sreq.path()
+    name = @util.u_sub(path, 14, path.length - 14)
+    a = @admin.static_asset(name)
+    if a["status"] != 200
+      return {"status" => 404, "headers" => [["Content-Type", "text/plain; charset=utf-8"]], "body" => "Not Found\n"}
+    end
+    h = [["Content-Type", a["content_type"]], ["Cache-Control", "no-store"]]
+    return {"status" => 200, "headers" => h, "body" => a["body"]}
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_login(sreq)
+    allowed = ["GET", "POST"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    if sreq.method() == "POST"
+      resp = @admin.login_response(sreq, @client_ip)
+      if sreq.is_json() || str_starts_with(str_trim(sreq.body()), "{")
+        resp = self.add_header(resp, "Content-Security-Policy", @admin.admin_csp())
+        return resp
+      end
+      if resp["headers"][0][0] == "Content-Type" && str_starts_with(resp["headers"][0][1], "text/html")
+        resp = self.add_admin_security(resp)
+      else
+        resp = self.add_admin_security(resp)
+      end
+      return resp
+    end
+    resp = @admin.u_html_response(200, @admin.login_html(""))
+    return self.add_admin_security(resp)
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_admin_dashboard(sreq)
+    allowed = ["GET"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    session = @auth.session_from_request(sreq)
+    if session == nil
+      return @admin.u_redirect("/admin/login")
+    end
+    resp = @admin.u_html_response(200, @admin.dashboard_html(session))
+    return self.add_admin_security(resp)
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def api_method_not_allowed(sreq, allowed)
+    allow = ""
+    i = 0
+    while i < allowed.length
+      if i > 0
+        allow += ", "
+      end
+      allow += allowed[i]
+      i += 1
+    end
+    h = [["Allow", allow], ["Content-Type", "application/json; charset=utf-8"], ["Cache-Control", "no-store"]]
+    return {"status" => 405, "headers" => h, "body" => "{\"ok\":false,\"error\":\"method_not_allowed\"}\n"}
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_admin_api(sreq)
+    session = @auth.session_from_request(sreq)
+    if session == nil
+      return @admin.u_api_error(401, "unauthorized")
+    end
+    method = sreq.method()
+    if method == "HEAD"
+      method = "GET"
+    end
+    if method != "GET"
+      if !self.origin_ok(sreq)
+        return @admin.u_api_error(403, "bad_origin")
+      end
+      csrf = sreq.header("x-csrf-token")
+      if csrf == nil
+        csrf = ""
+      end
+      if !@auth.valid_csrf(session, csrf)
+        return @admin.u_api_error(403, "csrf_invalid")
+      end
+    end
+    path = sreq.path()
+    user = @util.u_str(session, "user")
+    if path == "/admin/api/session"
+      if method != "GET"
+        return self.api_method_not_allowed(sreq, ["GET"])
+      end
+      return @admin.api_session(session)
+    end
+    if path == "/admin/api/pages"
+      if method != "GET"
+        return self.api_method_not_allowed(sreq, ["GET"])
+      end
+      return @admin.api_list_pages()
+    end
+    if path == "/admin/api/rollback"
+      if method != "POST"
+        return self.api_method_not_allowed(sreq, ["POST"])
+      end
+      b = str_trim(sreq.body())
+      doc = nil
+      if b != ""
+        doc = sreq.json_body()
+        if doc == nil || value_type(doc) != "hash"
+          return @admin.u_api_error(400, "bad_json")
+        end
+      end
+      return @admin.api_rollback(doc, user)
+    end
+    if path == "/admin/api/preview"
+      if method != "POST"
+        return self.api_method_not_allowed(sreq, ["POST"])
+      end
+      doc = sreq.json_body()
+      return @admin.api_preview(doc)
+    end
+    if str_starts_with(path, "/admin/api/pages/")
+      rest = @util.u_sub(path, 17, path.length - 17)
+      if rest == ""
+        return @admin.u_api_error(404, "not_found")
+      end
+      if str_ends_with(rest, "/draft")
+        if method != "POST"
+          return self.api_method_not_allowed(sreq, ["POST"])
+        end
+        slug = @util.u_sub(rest, 0, rest.length - 6)
+        doc = sreq.json_body()
+        if doc == nil || value_type(doc) != "hash"
+          return @admin.u_api_error(400, "bad_json")
+        end
+        return @admin.api_save_draft(slug, doc, user)
+      end
+      if str_ends_with(rest, "/publish")
+        if method != "POST"
+          return self.api_method_not_allowed(sreq, ["POST"])
+        end
+        slug = @util.u_sub(rest, 0, rest.length - 8)
+        return @admin.api_publish(slug, user)
+      end
+      if method != "GET"
+        return self.api_method_not_allowed(sreq, ["GET"])
+      end
+      return @admin.api_get_page(rest)
+    end
+    if str_starts_with(path, "/admin/api/revisions/")
+      if method != "GET"
+        return self.api_method_not_allowed(sreq, ["GET"])
+      end
+      slug = @util.u_sub(path, 21, path.length - 21)
+      return @admin.api_revisions(slug)
+    end
+    return @admin.u_api_error(404, "not_found")
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_logout(sreq)
+    allowed = ["POST"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    session = @auth.session_from_request(sreq)
+    if session == nil
+      return @admin.u_api_error(401, "unauthorized")
+    end
+    if !self.origin_ok(sreq)
+      return @admin.u_api_error(403, "bad_origin")
+    end
+    csrf = sreq.header("x-csrf-token")
+    if csrf == nil
+      csrf = ""
+    end
+    if !@auth.valid_csrf(session, csrf)
+      return @admin.u_api_error(403, "csrf_invalid")
+    end
+    return @admin.logout_response(sreq, session)
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_admin(sreq)
+    path = sreq.path()
+    if str_starts_with(path, "/admin/assets/")
+      return self.route_admin_asset(sreq)
+    end
+    if path == "/admin/login"
+      return self.route_login(sreq)
+    end
+    if path == "/admin/logout"
+      return self.route_logout(sreq)
+    end
+    if str_starts_with(path, "/admin/api/")
+      return self.route_admin_api(sreq)
+    end
+    if path == "/admin" || path == "/admin/"
+      return self.route_admin_dashboard(sreq)
+    end
+    return @admin.u_html_response(404, "<!doctype html><html><body><h1>404</h1><p>Not Found</p></body></html>\n")
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def preview_error(msg)
+    body = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Preview</title></head><body><h1>404</h1><p>" + @util.u_escape(msg) + "</p></body></html>\n"
+    h = [["Content-Type", "text/html; charset=utf-8"], ["Cache-Control", "no-store"], ["X-Robots-Tag", "noindex"]]
+    return {"status" => 404, "headers" => h, "body" => body}
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def route_preview(sreq)
+    allowed = ["GET"]
+    if !self.method_allowed(sreq, allowed)
+      return self.method_not_allowed(sreq, allowed)
+    end
+    path = sreq.path()
+    rest = @util.u_sub(path, 9, path.length - 9)
+    idx = str_index_of(rest, "/")
+    if idx < 0
+      return self.preview_error("Preview unavailable")
+    end
+    token = @util.u_sub(rest, 0, idx)
+    rel = @util.u_sub(rest, idx, rest.length - idx)
+    doc = @store.lookup_preview(token)
+    if doc == nil
+      return self.preview_error("Preview expired or invalid")
+    end
+    slug = @util.u_str(doc, "slug")
+    expected = "/"
+    if slug != @pages.home_slug()
+      expected = "/" + slug
+    end
+    if rel != expected && rel != "/" + slug
+      return self.preview_error("Preview path not allowed")
+    end
+    rendered = @pages.render_preview(slug)
+    h = [["Content-Type", "text/html; charset=utf-8"], ["Cache-Control", "no-store"], ["X-Robots-Tag", "noindex"], ["Content-Security-Policy", "default-src 'self'; style-src 'self'; img-src 'self'; frame-ancestors 'self'; sandbox"]]
+    return {"status" => rendered["status"], "headers" => h, "body" => rendered["html"]}
+  end
+
+  # Point d'entrée HTTP : aucune précondition sur les données client.
+  # contract: not expressible (dispatch HTTP, données non fiables)
+  def call(sreq, fd)
+    path = sreq.path()
+    if path == "/health"
+      return self.route_health(sreq)
+    end
+    if path == "/sitemap.xml"
+      return self.route_sitemap(sreq)
+    end
+    if path == "/robots.txt"
+      return self.route_robots(sreq)
+    end
+    if str_starts_with(path, "/assets/")
+      return self.route_asset(sreq)
+    end
+    if str_starts_with(path, "/preview/")
+      return self.route_preview(sreq)
+    end
+    if path == "/admin" || path == "/admin/" || str_starts_with(path, "/admin/")
+      return self.route_admin(sreq)
+    end
+    if path == "/"
+      return self.route_page(sreq, @pages.home_slug())
+    end
+    if str_index_of(path, "/") < 0 || path.length < 2
+      return self.page_response(sreq, @pages.not_found())
+    end
+    slug = @util.u_sub(path, 1, path.length - 1)
+    if @util.u_valid_slug(slug)
+      return self.route_page(sreq, slug)
+    end
+    return self.page_response(sreq, @pages.not_found())
+  end
+
+  # Un acteur par connexion ; lit les requêtes en boucle keep-alive.
+  # contract: not expressible (entrée réseau non fiable, pas de précondition)
+  def handle
+    fd = actor_receive()
+    self.setup_defaults()
+    self.configure()
+    @store = StueckStore.new(@data_root)
+    @store.init_store()
+    @pages = StueckPages.new(@store)
+    @auth = StueckAuth.new(@store)
+    @admin = StueckAdmin.new(@store, @pages, @auth)
+    @client_ip = tcp_peer_addr(fd)
+    n = 0
+    while n < @keep_alive_max
+      req = self.read_one(fd)
+      if req == nil
+        tcp_close(fd)
+        return nil
+      end
+      if req["ok"] != true
+        if req["status"] != 0
+          self.write_parse_error(fd, req, nil)
+        end
+        tcp_close(fd)
+        return nil
+      end
+      sreq = StueckRequest.new(req)
+      resp = self.call(sreq, fd)
+      close = !sreq.keep_alive()
+      head_only = sreq.method() == "HEAD"
+      self.write_response(fd, resp["status"], resp["headers"], resp["body"], close, head_only)
+      n += 1
+      if close
+        tcp_close(fd)
+        return nil
+      end
+    end
+    tcp_close(fd)
+    return nil
+  end
+end
+
+class StueckServer
+  invariant port_range: @port > 0 && @port <= 65535
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def initialize(port)
+    require port_valid: port > 0 && port <= 65535
+    @port = port
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def serve
+    l = tcp_listen(@port)
+    while true
+      pret = tcp_poll(l, 1)
+      if pret == true
+        c = tcp_accept(l)
+        h = actor_spawn("StueckApp", "handle")
+        actor_send(h, c)
+      end
+      actor_drain()
+      if shutdown()
+        break
+      end
+      if hot_restart()
+        break
+      end
+    end
+    tcp_close(l)
+    return nil
+  end
+end

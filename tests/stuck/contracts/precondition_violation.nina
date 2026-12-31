@@ -1,0 +1,5 @@
+require "stuck/lib/stueck_util.nina"
+# statut 99 viole require status_valid de StueckUtil#u_json_response
+u = StueckUtil.new
+r = u.u_json_response(99, {})
+puts(to_s(r["status"]))

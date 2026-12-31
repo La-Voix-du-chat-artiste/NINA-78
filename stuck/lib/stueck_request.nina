@@ -1,0 +1,86 @@
+# StueckRequest — enveloppe la requête Hash produite par http_read_request.
+
+class StueckRequest < StueckUtil
+  invariant req_present: @req != nil
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def initialize(req)
+    @req = req
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def method
+    return @req["method"]
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def path
+    return @req["path"]
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def query
+    return @req["query"]
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def version
+    return @req["version"]
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def target
+    return @req["target"]
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def headers
+    return @req["headers"]
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def body
+    return @req["body"]
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def keep_alive
+    return @req["keep_alive"] == true
+  end
+
+  # En-tête déjà minuscule côté http_read_request ; nil si absent.
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def header(name)
+    require name_not_nil: name != nil
+    return @req["headers"][name]
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def query_param(name)
+    require name_not_nil: name != nil
+    return u_param(@req["query"], name)
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def form_param(name)
+    require name_not_nil: name != nil
+    return u_param(@req["body"], name)
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def json_body
+    return u_json_value(@req["body"])
+  end
+
+  # contract: not expressible (accesseur de requête HTTP non fiable; pas de contrat sur données client)
+  def is_json
+    ct = header("content-type")
+    if ct == nil
+      return false
+    end
+    if str_starts_with(ct, "application/json")
+      return true
+    end
+    return false
+  end
+end

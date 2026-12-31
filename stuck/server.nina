@@ -1,0 +1,27 @@
+# Stück server entry point. Top-level requires load Regal + Stück libs;
+# compiled binaries read required files relative to the working directory.
+require "examples/regal.rb"
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_request.nina"
+require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_pages.nina"
+require "stuck/lib/stueck_auth.nina"
+require "stuck/lib/stueck_admin.nina"
+require "stuck/lib/stueck_app.nina"
+
+port = 8080
+p = env("STUECK_PORT")
+if p != ""
+  pi = p.to_i()
+  if pi > 0 && pi <= 65535
+    port = pi
+  end
+end
+root = env("STUECK_DATA")
+if root == ""
+  root = "./site"
+end
+st = StueckStore.new(root)
+st.init_store()
+srv = StueckServer.new(port)
+srv.serve()

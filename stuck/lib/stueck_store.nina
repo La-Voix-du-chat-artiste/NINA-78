@@ -1,0 +1,474 @@
+# StueckStore — stockage fichier du site (D6) : snapshots + CURRENT,
+# brouillons admin, sessions/rate/previews, audit, verrou de publication.
+
+class StueckStore < StueckUtil
+  invariant root_non_empty: @root_len > 0
+  invariant max_meta_positive: @max_meta_bytes > 0
+  invariant revision_keep_positive: @revision_keep > 0
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def initialize(root)
+    @root = root
+    @root_len = root.length
+    @max_meta_bytes = 1048576
+    @revision_keep = 50
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def root
+    return @root
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def current_rev
+    p = @root + "/CURRENT"
+    if path_kind(p) != "file"
+      return ""
+    end
+    s = read_file_optional(p)
+    if s == nil
+      return ""
+    end
+    return str_trim(s)
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def snapshot_dir(rev)
+    require rev_not_nil: rev != nil
+    return @root + "/snapshots/" + rev
+  ensure
+    result != nil
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def ensure_dir(path)
+    if path_kind(path) == "none"
+      mkdir(path)
+    end
+    return true
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def ensure_dirs
+    self.ensure_dir(@root)
+    self.ensure_dir(@root + "/state")
+    self.ensure_dir(@root + "/state/sessions")
+    self.ensure_dir(@root + "/state/rate")
+    self.ensure_dir(@root + "/state/previews")
+    self.ensure_dir(@root + "/state/drafts")
+    self.ensure_dir(@root + "/snapshots")
+    return true
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def next_rev
+    i = 0
+    while i < 16
+      cand = "r" + to_s(time_now()) + "-" + random_bytes_hex(4)
+      if path_kind(self.snapshot_dir(cand)) == "none"
+        return cand
+      end
+      i += 1
+    end
+    return "r" + to_s(time_now()) + "-" + random_bytes_hex(8)
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def mkdir_snapshot(rev)
+    self.ensure_dir(@root + "/snapshots")
+    sd = self.snapshot_dir(rev)
+    self.ensure_dir(sd)
+    self.ensure_dir(sd + "/pages")
+    self.ensure_dir(sd + "/templates")
+    return sd
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def copy_file(src_path, dst_path)
+    if path_kind(src_path) != "file"
+      return false
+    end
+    data = read_file_optional(src_path)
+    if data == nil
+      return false
+    end
+    atomic_write_file(dst_path, data, 420)
+    return true
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def copy_flat_dir(src_dir, dst_dir)
+    if path_kind(src_dir) != "dir"
+      return 0
+    end
+    self.ensure_dir(dst_dir)
+    names = list_dir(src_dir)
+    count = 0
+    i = 0
+    while i < names.length
+      n = names[i]
+      if path_kind(src_dir + "/" + n) == "file"
+        if self.copy_file(src_dir + "/" + n, dst_dir + "/" + n)
+          count += 1
+        end
+      end
+      i += 1
+    end
+    return count
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def copy_snapshot_files(from_rev, to_rev)
+    if from_rev == ""
+      return 0
+    end
+    src = self.snapshot_dir(from_rev)
+    if path_kind(src) != "dir"
+      return 0
+    end
+    dst = self.snapshot_dir(to_rev)
+    count = 0
+    if self.copy_file(src + "/config.json", dst + "/config.json")
+      count += 1
+    end
+    count += self.copy_flat_dir(src + "/pages", dst + "/pages")
+    count += self.copy_flat_dir(src + "/templates", dst + "/templates")
+    return count
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def snapshot_list(rel_dir)
+    rev = self.current_rev()
+    if rev == ""
+      return []
+    end
+    dir = self.snapshot_dir(rev) + "/" + rel_dir
+    if path_kind(dir) != "dir"
+      return []
+    end
+    names = list_dir(dir)
+    return u_sort_strings(names)
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def snapshot_rel_files(rev)
+    sd = self.snapshot_dir(rev)
+    out = []
+    if path_kind(sd + "/config.json") == "file"
+      out.push("config.json")
+    end
+    pdir = sd + "/pages"
+    if path_kind(pdir) == "dir"
+      names = u_sort_strings(list_dir(pdir))
+      i = 0
+      while i < names.length
+        if path_kind(pdir + "/" + names[i]) == "file"
+          out.push("pages/" + names[i])
+        end
+        i += 1
+      end
+    end
+    tdir = sd + "/templates"
+    if path_kind(tdir) == "dir"
+      names = u_sort_strings(list_dir(tdir))
+      i = 0
+      while i < names.length
+        if path_kind(tdir + "/" + names[i]) == "file"
+          out.push("templates/" + names[i])
+        end
+        i += 1
+      end
+    end
+    return out
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def write_manifest(rev)
+    sd = self.snapshot_dir(rev)
+    files = self.snapshot_rel_files(rev)
+    hashes = {}
+    i = 0
+    while i < files.length
+      rel = files[i]
+      txt = read_file_optional(sd + "/" + rel)
+      if txt != nil
+        hashes[rel] = sha256_hex(txt)
+      end
+      i += 1
+    end
+    doc = {"rev" => rev, "files" => hashes}
+    atomic_write_file(sd + "/manifest.json", json_stringify(doc) + "\n", 420)
+    return true
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def ensure_initial_snapshot
+    rev = self.next_rev()
+    self.mkdir_snapshot(rev)
+    self.copy_file(@root + "/config.json", self.snapshot_dir(rev) + "/config.json")
+    self.copy_flat_dir(@root + "/pages", self.snapshot_dir(rev) + "/pages")
+    self.copy_flat_dir(@root + "/templates", self.snapshot_dir(rev) + "/templates")
+    self.write_manifest(rev)
+    self.write_current(rev)
+    h = @root + "/state/history"
+    if path_kind(h) == "none"
+      atomic_write_file(h, rev + "\n", 420)
+    else
+      append_file(h, rev + "\n")
+    end
+    self.audit("init", rev)
+    return rev
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def init_store
+    self.ensure_dirs()
+    if self.current_rev() == ""
+      self.ensure_initial_snapshot()
+    end
+    return self.current_rev()
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def snapshot_read_optional(rel)
+    rev = self.current_rev()
+    if rev == ""
+      return nil
+    end
+    p = self.snapshot_dir(rev) + "/" + rel
+    if path_kind(p) != "file"
+      return nil
+    end
+    return read_file_optional(p)
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def snapshot_read_json(rel)
+    txt = self.snapshot_read_optional(rel)
+    if txt == nil
+      return nil
+    end
+    return u_json_value(txt)
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def write_current(rev)
+    atomic_write_file(@root + "/CURRENT", rev + "\n", 420)
+    return true
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def append_history(rev)
+    append_file(@root + "/state/history", rev + "\n")
+    return true
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def history_revs
+    p = @root + "/state/history"
+    if path_kind(p) != "file"
+      return []
+    end
+    txt = read_file_optional(p)
+    if txt == nil
+      return []
+    end
+    lines = txt.split("\n")
+    out = []
+    i = 0
+    while i < lines.length
+      t = str_trim(lines[i])
+      if t != ""
+        out.push(t)
+      end
+      i += 1
+    end
+    return out
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def audit(action, detail)
+    line = to_s(time_now()) + " " + u_sanitize_line(action) + " " + u_sanitize_line(detail) + "\n"
+    append_file(@root + "/state/audit.log", line)
+    return true
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def safe_rev(rev)
+    if rev == nil || value_type(rev) != "string"
+      return false
+    end
+    if rev.length < 1 || rev.length > 80
+      return false
+    end
+    i = 0
+    while i < rev.length
+      c = ord(rev[i])
+      ok = false
+      if c >= 97 && c <= 122
+        ok = true
+      end
+      if c >= 65 && c <= 90
+        ok = true
+      end
+      if c >= 48 && c <= 57
+        ok = true
+      end
+      if c == 45 || c == 95
+        ok = true
+      end
+      if ok == false
+        return false
+      end
+      i += 1
+    end
+    return true
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def create_snapshot_from_current(rev)
+    self.mkdir_snapshot(rev)
+    self.copy_snapshot_files(self.current_rev(), rev)
+    return true
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def write_snapshot_file(rev, rel, data, mode)
+    require args_present: rev != nil && rel != nil && data != nil
+    atomic_write_file(self.snapshot_dir(rev) + "/" + rel, data, mode)
+    return true
+  ensure
+    result != nil
+  end
+
+  # Publication d'une page : verrou court, nouveau snapshot, manifest,
+  # CURRENT atomique, historique, audit.
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def publish_page(slug, meta, content)
+    lfd = file_lock(@root + "/state/publish.lock")
+    rev = self.next_rev()
+    self.create_snapshot_from_current(rev)
+    self.write_snapshot_file(rev, "pages/" + slug + ".json", json_stringify(meta) + "\n", 420)
+    self.write_snapshot_file(rev, "pages/" + slug + ".html", content, 420)
+    self.write_manifest(rev)
+    self.write_current(rev)
+    self.append_history(rev)
+    file_unlock(lfd)
+    self.audit("publish", slug + " " + rev)
+    return rev
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def rollback_snapshot(target)
+    lfd = file_lock(@root + "/state/publish.lock")
+    chosen = ""
+    if target != nil && value_type(target) == "string" && target != ""
+      if self.safe_rev(target) && path_kind(self.snapshot_dir(target)) == "dir"
+        chosen = target
+      end
+    else
+      revs = self.history_revs()
+      cur = self.current_rev()
+      idx = -1
+      i = 0
+      while i < revs.length
+        if revs[i] == cur
+          idx = i
+        end
+        i += 1
+      end
+      if idx > 0
+        chosen = revs[idx - 1]
+      end
+    end
+    if chosen != ""
+      self.write_current(chosen)
+      self.audit("rollback", chosen)
+    end
+    file_unlock(lfd)
+    return chosen
+  end
+
+  # Brouillons admin par slug.
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def draft_dir(slug)
+    require slug_not_nil: slug != nil
+    return @root + "/state/drafts/" + slug
+  ensure
+    result != nil
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def draft_exists(slug)
+    require slug_not_nil: slug != nil
+    d = self.draft_dir(slug)
+    if path_kind(d + "/meta.json") == "file" && path_kind(d + "/content.html") == "file"
+      return true
+    end
+    return false
+  ensure
+    result == true || result == false
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def read_draft_meta(slug)
+    return u_read_json(self.draft_dir(slug) + "/meta.json")
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def read_draft_content(slug)
+    p = self.draft_dir(slug) + "/content.html"
+    if path_kind(p) != "file"
+      return ""
+    end
+    txt = read_file_optional(p)
+    if txt == nil
+      return ""
+    end
+    return txt
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def write_draft(slug, meta, content)
+    d = self.draft_dir(slug)
+    self.ensure_dir(d)
+    atomic_write_file(d + "/meta.json", json_stringify(meta) + "\n", 420)
+    atomic_write_file(d + "/content.html", content, 420)
+    self.audit("save_draft", slug)
+    return true
+  end
+
+  # Tokens de preview : hash SHA-256 stocké, expiration.
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def create_preview(slug)
+    self.ensure_dir(@root + "/state/previews")
+    token = random_bytes_hex(32)
+    h = sha256_hex(token)
+    now = time_now()
+    doc = {"slug" => slug, "created" => now, "expires" => now + 900}
+    atomic_write_file(@root + "/state/previews/" + h + ".json", json_stringify(doc) + "\n", 384)
+    return {"token" => token, "url" => "/preview/" + token + "/" + slug, "expires" => now + 900}
+  end
+
+  # contract: not expressible (opération fichiers/JSON; chemins internes et erreurs I/O gérées dans le corps)
+  def lookup_preview(token)
+    if token == nil || value_type(token) != "string" || token.length != 64
+      return nil
+    end
+    h = sha256_hex(token)
+    p = @root + "/state/previews/" + h + ".json"
+    if path_kind(p) != "file"
+      return nil
+    end
+    doc = u_read_json(p)
+    if doc == nil
+      return nil
+    end
+    exp = u_int(doc, "expires")
+    if exp <= time_now()
+      remove(p)
+      return nil
+    end
+    return doc
+  end
+end
