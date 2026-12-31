@@ -102,6 +102,28 @@ static void expect_true(const char *what, const char *setup,
     expect_ok(what, src);
 }
 
+static void expect_true_arena(const char *what, const char *setup,
+                              const char *expr, size_t bytes)
+{
+    char src[2048];
+    SpArena a;
+    SpDiag diag = {0};
+
+    snprintf(src, sizeof(src),
+             "%sif (%s)\n"
+             "else\n"
+             "  z = 1 / 0\n"
+             "end\n",
+             setup != NULL ? setup : "", expr);
+    ASSERT_TRUE(sp_arena_init(&a, bytes));
+    if (!run(&a, &diag, src)) {
+        printf("ECHEC %s : %s\n", what,
+               diag.has_error ? diag.msg : "(sans diagnostic)");
+        sp_test_failures++;
+    }
+    sp_arena_destroy(&a);
+}
+
 /* ---------------------------------------------------------------- */
 /* String                                                            */
 /* ---------------------------------------------------------------- */
@@ -389,6 +411,85 @@ static void test_base64_url(void)
                  "x = url_decode()\n", SP_ERR_ARITY);
 }
 
+/* ---------------------------------------------------------------- */
+/* JSON (M1 Stück, D4)                                               */
+/* ---------------------------------------------------------------- */
+
+static void test_json(void)
+{
+    expect_true("json parse objet + tableau",
+                "r = json_parse(\"{\\\"a\\\": 1, \\\"b\\\": [true, "
+                "false, null, \\\"x\\\"]}\")\n"
+                "v = r[\"value\"]\n",
+                "r[\"ok\"] == true && v[\"a\"] == 1 && "
+                "v[\"b\"][0] == true && v[\"b\"][1] == false && "
+                "v[\"b\"][2] == nil && v[\"b\"][3] == \"x\"");
+    expect_true("json parse nombres",
+                "r = json_parse(\"[-0, 1.5, 2e3, 9223372036854775807, "
+                "-9223372036854775808]\")\n"
+                "v = r[\"value\"]\n",
+                "r[\"ok\"] == true && json_stringify(v) == "
+                "\"[0,1.5,2e+03,9223372036854775807,"
+                "-9223372036854775808]\"");
+    expect_true("json parse chaine echappee",
+                "r = json_parse(\"\\\"a\\\\nb\\\\u00e9\\\"\")\n",
+                "r[\"ok\"] == true && "
+                "r[\"value\"] == \"a\\nb\" + "
+                "url_decode(\"%C3%A9\")");
+    expect_true("json parse surrogate pair",
+                "r = json_parse(\"\\\"\\\\ud83d\\\\ude00\\\"\")\n"
+                "e = url_decode(\"%F0%9F%98%80\")\n",
+                "r[\"ok\"] == true && r[\"value\"] == e");
+    expect_true("json parse cle dupliquee refusee",
+                "r = json_parse(\"{\\\"a\\\":1,\\\"a\\\":2}\")\n",
+                "r[\"ok\"] == false && r[\"error\"] != nil");
+    expect_true("json parse octets apres valeur refuses",
+                "r = json_parse(\"1 2\")\n", "r[\"ok\"] == false");
+    expect_true("json parse zero en tete refuse",
+                "r = json_parse(\"01\")\n", "r[\"ok\"] == false");
+    expect_true("json parse controle refuse",
+                "r = json_parse(\"\\\"a\" + char_by_code(1) + \"b\\\"\")\n",
+                "r[\"ok\"] == false");
+    expect_true("json parse utf-8 invalide refuse",
+                "bad = \"\\\"\" + base64_decode(\"/w==\") + \"\\\"\"\n"
+                "r = json_parse(bad)\n", "r[\"ok\"] == false");
+    expect_true("json parse surrogate isole refuse",
+                "r = json_parse(\"\\\"\\\\ud800\\\"\")\n",
+                "r[\"ok\"] == false");
+    expect_true("json parse entier hors int64 refuse",
+                "r = json_parse(\"9223372036854775808\")\n",
+                "r[\"ok\"] == false");
+    expect_true("json parse profondeur 64 ok / 65 refusee",
+                "s = \"1\"\ni = 0\n"
+                "while i < 64\n  s = \"[\" + s + \"]\"\n  i += 1\nend\n"
+                "r = json_parse(s)\n"
+                "s2 = \"[\" + s + \"]\"\n"
+                "r2 = json_parse(s2)\n",
+                "r[\"ok\"] == true && r2[\"ok\"] == false");
+    expect_true_arena("json parse entree > 1 Mio refusee",
+                      "s = \"1\"\ni = 0\n"
+                      "while i < 21\n  s = s + s\n  i += 1\nend\n"
+                      "r = json_parse(s)\n",
+                      "r[\"ok\"] == false", (size_t)16 << 20);
+    expect_true("json stringify ordre + echappement",
+                "h = {}\nh[\"z\"] = 1\nh[\"a\"] = \"x\\ny\\\"\"\n",
+                "json_stringify(h) == \"{\\\"z\\\":1,\\\"a\\\":"
+                "\\\"x\\\\ny\\\\\\\"\\\"}\"");
+    expect_true("json roundtrip objet",
+                "src = \"{\\\"a\\\":[1,true,null],\\\"b\\\":1.5}\"\n"
+                "r = json_parse(src)\n",
+                "r[\"ok\"] == true && json_stringify(r[\"value\"]) == src");
+    expect_true("json stringify types simples",
+                "s = json_stringify(nil) + \",\" + json_stringify(true) + "
+                "\",\" + json_stringify(3)\n",
+                "s == \"null,true,3\"");
+    expect_error("json stringify chaine non UTF-8 refusee",
+                 "x = json_stringify(base64_decode(\"/w==\"))\n",
+                 SP_ERR_UNSUPPORTED);
+    expect_error("json parse type",
+                 "x = json_parse(1)\n", SP_ERR_TYPE);
+}
+
 int main(void)
 {
     SP_TEST_BEGIN_RUN("builtins_test");
@@ -400,5 +501,6 @@ int main(void)
     test_growth_and_oom();
     test_puts_print();
     test_base64_url();
+    test_json();
     SP_TEST_END_RUN();
 }

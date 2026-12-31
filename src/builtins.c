@@ -5275,6 +5275,948 @@ static bool fn_url_encode(SpBuiltinCtx *x)
     return true;
 }
 
+/* ---------------------------------------------------------------- */
+/* M1 Stück — JSON (D4) : json_parse(s) -> Hash résultat,            */
+/* json_stringify(value) -> String                                   */
+/* ---------------------------------------------------------------- */
+
+#define SP_JSON_MAX_INPUT ((size_t)1024 * 1024)
+#define SP_JSON_MAX_DEPTH ((size_t)64)
+#define SP_JSON_MAX_NODES ((size_t)65536)
+
+typedef struct SpJsonParser {
+    SpArena *arena;
+    const char *src;
+    size_t len;
+    size_t pos;
+    size_t depth;
+    size_t nodes;
+    bool oom;
+    char err[160];
+} SpJsonParser;
+
+static void json_fail(SpJsonParser *p, const char *msg)
+{
+    if (p->err[0] == '\0') {
+        (void)snprintf(p->err, sizeof(p->err), "%s (octet %zu)", msg,
+                       p->pos);
+    }
+}
+
+static void json_fail_oom(SpJsonParser *p)
+{
+    p->oom = true;
+    json_fail(p, "memoire epuisee");
+}
+
+static void json_skip_ws(SpJsonParser *p)
+{
+    while (p->pos < p->len) {
+        char c = p->src[p->pos];
+
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+            break;
+        }
+        p->pos++;
+    }
+}
+
+/* Valide une séquence UTF-8 complète. */
+static bool json_utf8_valid(const unsigned char *bytes, size_t n)
+{
+    size_t i = 0;
+
+    while (i < n) {
+        unsigned char c = bytes[i];
+
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        if (c >= 0xc2 && c <= 0xdf) {
+            if (i + 1 >= n || (bytes[i + 1] & 0xc0) != 0x80) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if (c >= 0xe0 && c <= 0xef) {
+            unsigned char c1;
+            unsigned char c2;
+
+            if (i + 2 >= n) {
+                return false;
+            }
+            c1 = bytes[i + 1];
+            c2 = bytes[i + 2];
+            if ((c1 & 0xc0) != 0x80 || (c2 & 0xc0) != 0x80) {
+                return false;
+            }
+            if (c == 0xe0 && c1 < 0xa0) {
+                return false;
+            }
+            if (c == 0xed && c1 >= 0xa0) {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if (c >= 0xf0 && c <= 0xf4) {
+            unsigned char c1;
+            unsigned char c2;
+            unsigned char c3;
+
+            if (i + 3 >= n) {
+                return false;
+            }
+            c1 = bytes[i + 1];
+            c2 = bytes[i + 2];
+            c3 = bytes[i + 3];
+            if ((c1 & 0xc0) != 0x80 || (c2 & 0xc0) != 0x80 ||
+                (c3 & 0xc0) != 0x80) {
+                return false;
+            }
+            if (c == 0xf0 && c1 < 0x90) {
+                return false;
+            }
+            if (c == 0xf4 && c1 >= 0x90) {
+                return false;
+            }
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static size_t json_utf8_put(char *buf, uint32_t cp)
+{
+    if (cp < 0x80) {
+        buf[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        buf[0] = (char)(0xc0 | (cp >> 6));
+        buf[1] = (char)(0x80 | (cp & 0x3f));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        buf[0] = (char)(0xe0 | (cp >> 12));
+        buf[1] = (char)(0x80 | ((cp >> 6) & 0x3f));
+        buf[2] = (char)(0x80 | (cp & 0x3f));
+        return 3;
+    }
+    buf[0] = (char)(0xf0 | (cp >> 18));
+    buf[1] = (char)(0x80 | ((cp >> 12) & 0x3f));
+    buf[2] = (char)(0x80 | ((cp >> 6) & 0x3f));
+    buf[3] = (char)(0x80 | (cp & 0x3f));
+    return 4;
+}
+
+static int json_hex_val(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+/* Lit 4 chiffres hex après \u ; p->pos pointe sur le premier chiffre. */
+static bool json_read_u4(SpJsonParser *p, uint32_t *out)
+{
+    uint32_t v = 0;
+    size_t k;
+
+    if (p->len - p->pos < 4) {
+        json_fail(p, "echappement \\u incomplet");
+        return false;
+    }
+    for (k = 0; k < 4; k++) {
+        int h = json_hex_val(p->src[p->pos + k]);
+
+        if (h < 0) {
+            json_fail(p, "echappement \\u invalide");
+            return false;
+        }
+        v = (v << 4) | (uint32_t)h;
+    }
+    p->pos += 4;
+    *out = v;
+    return true;
+}
+
+static bool json_parse_string(SpJsonParser *p, SpString **out)
+{
+    char *buf;
+    size_t j = 0;
+
+    if (p->pos >= p->len || p->src[p->pos] != '"') {
+        json_fail(p, "chaine JSON attendue");
+        return false;
+    }
+    p->pos++;
+    buf = sp_arena_alloc(p->arena, p->len - p->pos + 1);
+    if (buf == NULL) {
+        json_fail_oom(p);
+        return false;
+    }
+    while (p->pos < p->len) {
+        unsigned char c = (unsigned char)p->src[p->pos++];
+
+        if (c == '"') {
+            if (!sp_string_from_bytes(p->arena, buf, j, out)) {
+                json_fail_oom(p);
+                return false;
+            }
+            return true;
+        }
+        if (c == '\\') {
+            unsigned char esc;
+
+            if (p->pos >= p->len) {
+                json_fail(p, "echappement incomplet");
+                return false;
+            }
+            esc = (unsigned char)p->src[p->pos++];
+            if (esc == '"' || esc == '\\' || esc == '/') {
+                buf[j++] = (char)esc;
+            } else if (esc == 'b') {
+                buf[j++] = '\b';
+            } else if (esc == 'f') {
+                buf[j++] = '\f';
+            } else if (esc == 'n') {
+                buf[j++] = '\n';
+            } else if (esc == 'r') {
+                buf[j++] = '\r';
+            } else if (esc == 't') {
+                buf[j++] = '\t';
+            } else if (esc == 'u') {
+                uint32_t cp = 0;
+                char enc[4];
+                size_t enc_len;
+
+                if (!json_read_u4(p, &cp)) {
+                    return false;
+                }
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    uint32_t lo = 0;
+
+                    if (p->len - p->pos < 2 || p->src[p->pos] != '\\' ||
+                        p->src[p->pos + 1] != 'u') {
+                        json_fail(p, "surrogate haut isole");
+                        return false;
+                    }
+                    p->pos += 2;
+                    if (!json_read_u4(p, &lo)) {
+                        return false;
+                    }
+                    if (lo < 0xdc00 || lo > 0xdfff) {
+                        json_fail(p, "surrogate bas invalide");
+                        return false;
+                    }
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                    json_fail(p, "surrogate bas isole");
+                    return false;
+                }
+                enc_len = json_utf8_put(enc, cp);
+                memcpy(buf + j, enc, enc_len);
+                j += enc_len;
+            } else {
+                json_fail(p, "echappement inconnu");
+                return false;
+            }
+            continue;
+        }
+        if (c < 0x20) {
+            json_fail(p, "caractere de controle dans une chaine");
+            return false;
+        }
+        if (c < 0x80) {
+            buf[j++] = (char)c;
+            continue;
+        }
+        /* Multibyte UTF-8 : valider et copier la séquence. */
+        {
+            size_t need = 0;
+            size_t k;
+
+            if (c >= 0xc2 && c <= 0xdf) {
+                need = 2;
+            } else if (c >= 0xe0 && c <= 0xef) {
+                need = 3;
+            } else if (c >= 0xf0 && c <= 0xf4) {
+                need = 4;
+            } else {
+                json_fail(p, "UTF-8 invalide");
+                return false;
+            }
+            if (p->len - p->pos < need - 1) {
+                json_fail(p, "UTF-8 tronque");
+                return false;
+            }
+            buf[j] = (char)c;
+            for (k = 1; k < need; k++) {
+                unsigned char cc = (unsigned char)p->src[p->pos + k - 1];
+
+                if ((cc & 0xc0) != 0x80) {
+                    json_fail(p, "UTF-8 invalide");
+                    return false;
+                }
+                if (k == 1 && c == 0xe0 && cc < 0xa0) {
+                    json_fail(p, "UTF-8 surlong");
+                    return false;
+                }
+                if (k == 1 && c == 0xed && cc >= 0xa0) {
+                    json_fail(p, "UTF-8 surrogate");
+                    return false;
+                }
+                if (k == 1 && c == 0xf0 && cc < 0x90) {
+                    json_fail(p, "UTF-8 surlong");
+                    return false;
+                }
+                if (k == 1 && c == 0xf4 && cc >= 0x90) {
+                    json_fail(p, "UTF-8 hors plage");
+                    return false;
+                }
+                buf[j + k] = (char)cc;
+            }
+            j += need;
+            p->pos += need - 1;
+        }
+    }
+    json_fail(p, "chaine non terminee");
+    return false;
+}
+
+static bool json_parse_value(SpJsonParser *p, SpValue *out)
+{
+    char c;
+
+    p->nodes++;
+    if (p->nodes > SP_JSON_MAX_NODES) {
+        json_fail(p, "trop de valeurs JSON");
+        return false;
+    }
+    json_skip_ws(p);
+    if (p->pos >= p->len) {
+        json_fail(p, "valeur JSON attendue");
+        return false;
+    }
+    c = p->src[p->pos];
+    if (c == '{') {
+        SpHash *h;
+
+        if (p->depth + 1 > SP_JSON_MAX_DEPTH) {
+            json_fail(p, "profondeur JSON depassee");
+            return false;
+        }
+        p->depth++;
+        p->pos++;
+        h = sp_hash_new(p->arena);
+        if (h == NULL) {
+            json_fail_oom(p);
+            return false;
+        }
+        json_skip_ws(p);
+        if (p->pos < p->len && p->src[p->pos] == '}') {
+            p->pos++;
+            p->depth--;
+            *out = sp_value_hash(h);
+            return true;
+        }
+        for (;;) {
+            SpString *key = NULL;
+            SpValue val;
+
+            json_skip_ws(p);
+            if (!json_parse_string(p, &key)) {
+                return false;
+            }
+            json_skip_ws(p);
+            if (p->pos >= p->len || p->src[p->pos] != ':') {
+                json_fail(p, "':' attendu");
+                return false;
+            }
+            p->pos++;
+            if (!json_parse_value(p, &val)) {
+                return false;
+            }
+            if (sp_hash_has_key(h, key)) {
+                json_fail(p, "cle JSON dupliquee");
+                return false;
+            }
+            if (!sp_hash_set(p->arena, h, key, val)) {
+                json_fail_oom(p);
+                return false;
+            }
+            json_skip_ws(p);
+            if (p->pos < p->len && p->src[p->pos] == ',') {
+                p->pos++;
+                continue;
+            }
+            if (p->pos < p->len && p->src[p->pos] == '}') {
+                p->pos++;
+                break;
+            }
+            json_fail(p, "',' ou '}' attendu");
+            return false;
+        }
+        p->depth--;
+        *out = sp_value_hash(h);
+        return true;
+    }
+    if (c == '[') {
+        SpArray *arr;
+
+        if (p->depth + 1 > SP_JSON_MAX_DEPTH) {
+            json_fail(p, "profondeur JSON depassee");
+            return false;
+        }
+        p->depth++;
+        p->pos++;
+        arr = sp_array_new(p->arena);
+        if (arr == NULL) {
+            json_fail_oom(p);
+            return false;
+        }
+        json_skip_ws(p);
+        if (p->pos < p->len && p->src[p->pos] == ']') {
+            p->pos++;
+            p->depth--;
+            *out = sp_value_array(arr);
+            return true;
+        }
+        for (;;) {
+            SpValue val;
+
+            if (!json_parse_value(p, &val)) {
+                return false;
+            }
+            if (!sp_array_push(p->arena, arr, val)) {
+                json_fail_oom(p);
+                return false;
+            }
+            json_skip_ws(p);
+            if (p->pos < p->len && p->src[p->pos] == ',') {
+                p->pos++;
+                continue;
+            }
+            if (p->pos < p->len && p->src[p->pos] == ']') {
+                p->pos++;
+                break;
+            }
+            json_fail(p, "',' ou ']' attendu");
+            return false;
+        }
+        p->depth--;
+        *out = sp_value_array(arr);
+        return true;
+    }
+    if (c == '"') {
+        SpString *str = NULL;
+
+        if (!json_parse_string(p, &str)) {
+            return false;
+        }
+        *out = sp_value_string(str);
+        return true;
+    }
+    if (c == 't') {
+        if (p->len - p->pos >= 4 && memcmp(p->src + p->pos, "true", 4) == 0) {
+            p->pos += 4;
+            *out = sp_value_bool(true);
+            return true;
+        }
+        json_fail(p, "litteral JSON invalide");
+        return false;
+    }
+    if (c == 'f') {
+        if (p->len - p->pos >= 5 &&
+            memcmp(p->src + p->pos, "false", 5) == 0) {
+            p->pos += 5;
+            *out = sp_value_bool(false);
+            return true;
+        }
+        json_fail(p, "litteral JSON invalide");
+        return false;
+    }
+    if (c == 'n') {
+        if (p->len - p->pos >= 4 && memcmp(p->src + p->pos, "null", 4) == 0) {
+            p->pos += 4;
+            *out = sp_value_nil();
+            return true;
+        }
+        json_fail(p, "litteral JSON invalide");
+        return false;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        size_t start = p->pos;
+        size_t tok_len;
+        bool is_float = false;
+
+        if (p->src[p->pos] == '-') {
+            p->pos++;
+        }
+        if (p->pos >= p->len) {
+            json_fail(p, "nombre JSON invalide");
+            return false;
+        }
+        c = p->src[p->pos];
+        if (c == '0') {
+            p->pos++;
+            if (p->pos < p->len && p->src[p->pos] >= '0' &&
+                p->src[p->pos] <= '9') {
+                json_fail(p, "zero en tete interdit");
+                return false;
+            }
+        } else if (c >= '1' && c <= '9') {
+            while (p->pos < p->len && p->src[p->pos] >= '0' &&
+                   p->src[p->pos] <= '9') {
+                p->pos++;
+            }
+        } else {
+            json_fail(p, "nombre JSON invalide");
+            return false;
+        }
+        if (p->pos < p->len && p->src[p->pos] == '.') {
+            is_float = true;
+            p->pos++;
+            if (p->pos >= p->len || p->src[p->pos] < '0' ||
+                p->src[p->pos] > '9') {
+                json_fail(p, "fraction JSON invalide");
+                return false;
+            }
+            while (p->pos < p->len && p->src[p->pos] >= '0' &&
+                   p->src[p->pos] <= '9') {
+                p->pos++;
+            }
+        }
+        if (p->pos < p->len &&
+            (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
+            is_float = true;
+            p->pos++;
+            if (p->pos < p->len &&
+                (p->src[p->pos] == '+' || p->src[p->pos] == '-')) {
+                p->pos++;
+            }
+            if (p->pos >= p->len || p->src[p->pos] < '0' ||
+                p->src[p->pos] > '9') {
+                json_fail(p, "exposant JSON invalide");
+                return false;
+            }
+            while (p->pos < p->len && p->src[p->pos] >= '0' &&
+                   p->src[p->pos] <= '9') {
+                p->pos++;
+            }
+        }
+        tok_len = p->pos - start;
+        if (!is_float) {
+            uint64_t acc = 0;
+            uint64_t limit;
+            size_t k = 0;
+            bool neg = false;
+
+            if (tok_len > 20) {
+                json_fail(p, "entier JSON hors limites int64");
+                return false;
+            }
+            if (p->src[start] == '-') {
+                neg = true;
+                k = 1;
+            }
+            limit = neg ? (uint64_t)INT64_MAX + 1u : (uint64_t)INT64_MAX;
+            for (; k < tok_len; k++) {
+                uint64_t d = (uint64_t)(p->src[start + k] - '0');
+
+                if (acc > (limit - d) / 10u) {
+                    json_fail(p, "entier JSON hors limites int64");
+                    return false;
+                }
+                acc = acc * 10u + d;
+            }
+            if (!neg) {
+                *out = sp_value_int((int64_t)acc);
+            } else if (acc == (uint64_t)INT64_MAX + 1u) {
+                *out = sp_value_int(INT64_MIN);
+            } else {
+                *out = sp_value_int(-(int64_t)acc);
+            }
+            return true;
+        } else {
+            char buf[128];
+            char *endp = NULL;
+            double d;
+
+            if (tok_len >= sizeof(buf)) {
+                json_fail(p, "nombre JSON trop long");
+                return false;
+            }
+            memcpy(buf, p->src + start, tok_len);
+            buf[tok_len] = '\0';
+            errno = 0;
+            d = strtod(buf, &endp);
+            if (endp == NULL || *endp != '\0' || !isfinite(d)) {
+                json_fail(p, "nombre flottant JSON invalide");
+                return false;
+            }
+            *out = sp_value_float(d);
+            return true;
+        }
+    }
+    json_fail(p, "caractere JSON inattendu");
+    return false;
+}
+
+static bool json_result_hash(SpArena *a, bool ok, SpValue value,
+                             const char *err, SpHash **out)
+{
+    SpHash *h = sp_hash_new(a);
+    SpString *k_ok = NULL;
+    SpString *k_val = NULL;
+    SpString *k_err = NULL;
+
+    if (h == NULL) {
+        return false;
+    }
+    if (!sp_string_from_bytes(a, "ok", 2, &k_ok) ||
+        !sp_string_from_bytes(a, "value", 5, &k_val) ||
+        !sp_string_from_bytes(a, "error", 5, &k_err)) {
+        return false;
+    }
+    if (!sp_hash_set(a, h, k_ok, sp_value_bool(ok))) {
+        return false;
+    }
+    if (ok) {
+        if (!sp_hash_set(a, h, k_val, value)) {
+            return false;
+        }
+    } else {
+        SpString *es = NULL;
+
+        if (!sp_string_from_bytes(a, err, strlen(err), &es)) {
+            return false;
+        }
+        if (!sp_hash_set(a, h, k_err, sp_value_string(es))) {
+            return false;
+        }
+    }
+    *out = h;
+    return true;
+}
+
+static bool fn_json_parse(SpBuiltinCtx *x)
+{
+    SpString *s = NULL;
+    SpJsonParser p;
+    SpValue value = sp_value_nil();
+    SpHash *res = NULL;
+    const char *err = NULL;
+
+    memset(&p, 0, sizeof(p));
+    if (x->argc != 1 || !sp_value_as_string(x->args[0], &s) || s == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "json_parse attend une String");
+        return false;
+    }
+    if (s->len > SP_JSON_MAX_INPUT) {
+        if (!json_result_hash(x->arena, false, sp_value_nil(),
+                              "entree JSON trop grande", &res)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (json_parse)");
+            return false;
+        }
+        *x->out = sp_value_hash(res);
+        return true;
+    }
+    p.arena = x->arena;
+    p.src = s->bytes;
+    p.len = s->len;
+    if (!json_parse_value(&p, &value)) {
+        if (p.oom) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (json_parse)");
+            return false;
+        }
+        err = p.err;
+    } else {
+        json_skip_ws(&p);
+        if (p.pos != p.len) {
+            json_fail(&p, "octets apres la valeur JSON");
+            err = p.err;
+        }
+    }
+    if (err != NULL) {
+        if (!json_result_hash(x->arena, false, sp_value_nil(), err, &res)) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (json_parse)");
+            return false;
+        }
+        *x->out = sp_value_hash(res);
+        return true;
+    }
+    if (!json_result_hash(x->arena, true, value, NULL, &res)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (json_parse)");
+        return false;
+    }
+    *x->out = sp_value_hash(res);
+    return true;
+}
+
+typedef struct SpJsonWriter {
+    SpArena *arena;
+    SpString *out;
+} SpJsonWriter;
+
+static bool json_emit(SpJsonWriter *w, const char *bytes, size_t len,
+                      SpBuiltinCtx *x)
+{
+    if (len > SP_MAX_STRING_BYTES - w->out->len) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "json_stringify: sortie trop grande");
+        return false;
+    }
+    if (!sp_string_append(w->arena, w->out, bytes, len)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (json_stringify)");
+        return false;
+    }
+    return true;
+}
+
+static bool json_emit_cstr(SpJsonWriter *w, const char *cstr,
+                           SpBuiltinCtx *x)
+{
+    return json_emit(w, cstr, strlen(cstr), x);
+}
+
+static bool json_write_string(SpJsonWriter *w, const SpString *s,
+                              SpBuiltinCtx *x)
+{
+    size_t i = 0;
+
+    if (s != NULL && !json_utf8_valid((const unsigned char *)s->bytes,
+                                      s->len)) {
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "json_stringify: chaine non UTF-8");
+        return false;
+    }
+    if (!json_emit(w, "\"", 1, x)) {
+        return false;
+    }
+    while (i < s->len) {
+        size_t start = i;
+        unsigned char c;
+
+        while (i < s->len) {
+            c = (unsigned char)s->bytes[i];
+            if (c == '"' || c == '\\' || c < 0x20) {
+                break;
+            }
+            i++;
+        }
+        if (i > start && !json_emit(w, s->bytes + start, i - start, x)) {
+            return false;
+        }
+        if (i >= s->len) {
+            break;
+        }
+        c = (unsigned char)s->bytes[i++];
+        if (c == '"') {
+            if (!json_emit(w, "\\\"", 2, x)) {
+                return false;
+            }
+        } else if (c == '\\') {
+            if (!json_emit(w, "\\\\", 2, x)) {
+                return false;
+            }
+        } else if (c == '\b') {
+            if (!json_emit(w, "\\b", 2, x)) {
+                return false;
+            }
+        } else if (c == '\f') {
+            if (!json_emit(w, "\\f", 2, x)) {
+                return false;
+            }
+        } else if (c == '\n') {
+            if (!json_emit(w, "\\n", 2, x)) {
+                return false;
+            }
+        } else if (c == '\r') {
+            if (!json_emit(w, "\\r", 2, x)) {
+                return false;
+            }
+        } else if (c == '\t') {
+            if (!json_emit(w, "\\t", 2, x)) {
+                return false;
+            }
+        } else {
+            char esc[6];
+
+            (void)snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+            if (!json_emit(w, esc, 6, x)) {
+                return false;
+            }
+        }
+    }
+    return json_emit(w, "\"", 1, x);
+}
+
+static bool json_write_value(SpJsonWriter *w, SpValue v, size_t depth,
+                             size_t *nodes, SpBuiltinCtx *x)
+{
+    (*nodes)++;
+    if (*nodes > SP_JSON_MAX_NODES) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "json_stringify: trop de valeurs");
+        return false;
+    }
+    switch (v.tag) {
+    case SP_VAL_NIL:
+        return json_emit_cstr(w, "null", x);
+    case SP_VAL_BOOL:
+        return json_emit_cstr(w, v.as.boolean ? "true" : "false", x);
+    case SP_VAL_INT: {
+        char buf[32];
+        int n = snprintf(buf, sizeof(buf), "%" PRId64, v.as.integer);
+
+        if (n < 0 || (size_t)n >= sizeof(buf)) {
+            sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                        "json_stringify: formatage entier impossible");
+            return false;
+        }
+        return json_emit(w, buf, (size_t)n, x);
+    }
+    case SP_VAL_FLOAT: {
+        double d = v.as.floating;
+        char buf[64];
+        int prec = 0;
+        int n = -1;
+
+        if (!isfinite(d)) {
+            sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                        "json_stringify: float non fini");
+            return false;
+        }
+        for (prec = 1; prec <= 17; prec++) {
+            n = snprintf(buf, sizeof(buf), "%.*g", prec, d);
+            if (n > 0 && (size_t)n < sizeof(buf) && strtod(buf, NULL) == d) {
+                break;
+            }
+        }
+        if (n < 0 || (size_t)n >= sizeof(buf)) {
+            sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                        "json_stringify: formatage float impossible");
+            return false;
+        }
+        if (strchr(buf, '.') == NULL && strchr(buf, 'e') == NULL &&
+            strchr(buf, 'E') == NULL) {
+            if ((size_t)n + 2 >= sizeof(buf)) {
+                sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                            "json_stringify: formatage float impossible");
+                return false;
+            }
+            buf[n++] = '.';
+            buf[n++] = '0';
+            buf[n] = '\0';
+        }
+        return json_emit(w, buf, (size_t)n, x);
+    }
+    case SP_VAL_STRING:
+        if (v.as.string == NULL) {
+            sp_diag_set(x->diag, SP_ERR_INTERNAL, x->line, x->col,
+                        "json_stringify: chaine nulle");
+            return false;
+        }
+        return json_write_string(w, v.as.string, x);
+    case SP_VAL_ARRAY: {
+        size_t i;
+
+        if (depth + 1 > SP_JSON_MAX_DEPTH) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "json_stringify: profondeur depassee");
+            return false;
+        }
+        if (!json_emit(w, "[", 1, x)) {
+            return false;
+        }
+        for (i = 0; i < v.as.array->len; i++) {
+            if (i > 0 && !json_emit(w, ",", 1, x)) {
+                return false;
+            }
+            if (!json_write_value(w, v.as.array->items[i], depth + 1,
+                                  nodes, x)) {
+                return false;
+            }
+        }
+        return json_emit(w, "]", 1, x);
+    }
+    case SP_VAL_HASH: {
+        const SpHashNode *node;
+
+        if (depth + 1 > SP_JSON_MAX_DEPTH) {
+            sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                        "json_stringify: profondeur depassee");
+            return false;
+        }
+        if (!json_emit(w, "{", 1, x)) {
+            return false;
+        }
+        node = v.as.hash->head;
+        while (node != NULL) {
+            if (node != v.as.hash->head && !json_emit(w, ",", 1, x)) {
+                return false;
+            }
+            if (!json_write_string(w, node->key, x) ||
+                !json_emit(w, ":", 1, x) ||
+                !json_write_value(w, node->value, depth + 1, nodes, x)) {
+                return false;
+            }
+            node = node->order_next;
+        }
+        return json_emit(w, "}", 1, x);
+    }
+    default:
+        sp_diag_set(x->diag, SP_ERR_UNSUPPORTED, x->line, x->col,
+                    "json_stringify: type non supporte");
+        return false;
+    }
+}
+
+static bool fn_json_stringify(SpBuiltinCtx *x)
+{
+    SpJsonWriter w;
+    SpString *out = NULL;
+    size_t nodes = 0;
+
+    if (x->argc != 1) {
+        sp_diag_set(x->diag, SP_ERR_ARITY, x->line, x->col,
+                    "json_stringify attend 1 argument");
+        return false;
+    }
+    out = sp_string_new(x->arena);
+    if (out == NULL) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (json_stringify)");
+        return false;
+    }
+    w.arena = x->arena;
+    w.out = out;
+    if (!json_write_value(&w, x->args[0], 0, &nodes, x)) {
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
 /* exit(code) -> nil : sortie immédiate du processus (code 0..255). */
 static bool fn_exit(SpBuiltinCtx *x)
 {
@@ -6539,6 +7481,8 @@ static const SpBuiltinInfo k_builtins[] = {
     { "ord", 3, SP_RECV_NONE, 1, 1, fn_ord, NULL },
     { "char_by_code", 12, SP_RECV_NONE, 1, 1, fn_char_by_code, NULL },
     { "base64_decode", 13, SP_RECV_NONE, 1, 1, fn_base64_decode, NULL },
+    { "json_parse",     10, SP_RECV_NONE, 1, 1, fn_json_parse,      NULL },
+    { "json_stringify", 14, SP_RECV_NONE, 1, 1, fn_json_stringify,  NULL },
     { "base64_encode", 13, SP_RECV_NONE, 1, 1, fn_base64_encode, NULL },
     { "url_decode",    10, SP_RECV_NONE, 1, 1, fn_url_decode,    NULL },
     { "url_encode",    10, SP_RECV_NONE, 1, 1, fn_url_encode,    NULL },

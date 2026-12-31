@@ -782,6 +782,8 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "value_type",
                                                "char_by_code",
                                                "base64_decode",
+                                               "json_parse",
+                                               "json_stringify",
                                                "base64_encode",
                                                "url_decode",
                                                "url_encode",

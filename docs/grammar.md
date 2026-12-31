@@ -474,6 +474,30 @@ source (déjà en arène) est écrite d'un coup, aucun tampon intermédiaire
 (`make check-alloc` reste vert). C'est le premier pas vers la
 persistance (WAL append-only, snapshots) — voir `DISCOVERY.md` §29.
 
+### 10.2 JSON (M1 Stück, D4)
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `json_parse(s)` | parse JSON depuis une String → Hash résultat `{"ok": true, "value": v}` ou `{"ok": false, "error": "message"}` (jamais de crash pour entrée invalide/trop grande) | `SP_ERR_TYPE` si `s` non-String ; `SP_ERR_OUT_OF_MEMORY` (arène) |
+| `json_stringify(value)` | sérialise nil/bool/Integer/Float/String/Array/Hash (clés String, ordre d'insertion) en JSON compact | `SP_ERR_UNSUPPORTED` (type non supporté, Float non fini, String non UTF-8), `SP_ERR_LIMIT` (profondeur/trop de valeurs/sortie trop grande) |
+
+Règles de `json_parse` : objet ↔ Hash (clés String dans l'ordre
+d'insertion, **clés dupliquées refusées**), tableau ↔ Array, entier ↔
+Integer int64 (débordement → erreur résultat), fraction/exposant ↔
+Float binary64, `true`/`false`/`null` ↔ bool/`nil`. Limites : entrée
+≤ 1 Mio, profondeur ≤ 64, ≤ 65536 valeurs. Sont refusés (erreur
+résultat) : octets après la valeur, zéro en tête (`01`), caractères de
+contrôle bruts dans une chaîne, échappements invalides, surrogates
+isolés, **UTF-8 invalide** ; `\uXXXX` et paires de surrogates sont
+décodés en UTF-8.
+
+Règles de `json_stringify` : compact sans espaces, ordre d'insertion
+des Hash conservé, échappe `"`, `\` et les contrôles (`\b \f \n \r
+\t`, sinon `\u00XX`). Les Float finis sont formatés au plus court
+aller-retour avec `.0`/exposant pour rester des nombres JSON ;
+`SP_ERR_UNSUPPORTED` pour NaN/Inf, Decimal, objets/classes/blocs/
+graphes/Property/Vector/Bytes.
+
 ## 11. REGAL : mini-framework web « Rack-like » (CP-31)
 
 Nouveau builtin String : `s.split(sep)` -> Array de String (séparateur

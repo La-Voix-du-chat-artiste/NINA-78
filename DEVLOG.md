@@ -2239,3 +2239,27 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   roundtrip avec octet nul, URL roundtrip, `%` invalide, erreurs de type/
   arité) ; `make test` OK (dont `check-alloc`), fichier golden restauré.
 - Docs : `docs/grammar.md` §10.1 (table des helpers encodage/URL).
+
+## Stück M1 — JSON (`json_parse`, `json_stringify`) (2026-12-31)
+
+- Ajout des builtins `json_parse(s) -> Hash` (résultat `{"ok":true,
+  "value":…}` / `{"ok":false,"error":"…"}`, jamais de crash pour entrée
+  invalide/trop grande) et `json_stringify(value) -> String` dans
+  `src/builtins.c` + whitelist `src/resolve.c`. Zéro malloc (arène).
+- `json_parse` : objets ↔ Hash (ordre d'insertion, clés dupliquées
+  refusées), tableaux ↔ Array, entiers int64 (débordement → erreur
+  résultat), fractions/exposants ↔ Float binary64, `true/false/null` ↔
+  bool/nil. Limites : entrée ≤ 1 Mio, profondeur 64, ≤ 65536 valeurs ;
+  refus des octets après valeur, zéro en tête, contrôles bruts,
+  échappements invalides, surrogates isolés, UTF-8 invalide ; `\uXXXX`
+  et paires de surrogates décodés en UTF-8.
+- `json_stringify` : compact, ordre d'insertion des Hash, échappement
+  `"`/`\`/contrôles (`\u00XX`), Float fini au plus court aller-retour
+  avec `.0`/exposant, erreurs `SP_ERR_UNSUPPORTED` (type non supporté,
+  Float non fini, String non UTF-8) et `SP_ERR_LIMIT` (profondeur,
+  nombre de valeurs, sortie).
+- Tests unitaires `tests/unit/builtins_test.c` (objet/tableau/nombres/
+  chaînes/surrogates/clés dupliquées/UTF-8 invalide/profondeur/limite
+  1 Mio/stringify aller-retour/ordre/échappement/erreurs de type) ;
+  `make test` OK (`check-alloc` vert), golden restauré.
+- Docs : `docs/grammar.md` §10.2.
