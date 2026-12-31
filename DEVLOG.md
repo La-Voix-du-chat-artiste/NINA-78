@@ -2321,3 +2321,31 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   431, 413, EOF corps/avant requête, timeout 408, type) ; `make test`
   OK, golden restauré.
 - Docs : `docs/grammar.md` §10.5.
+
+## Stück M1 — client HTTP `http_request` (S1.6/W1) (2026-12-31)
+
+- Ajout `http_request(method, url, headers, body, timeout_ms) -> Hash`
+  dans `src/builtins.c` + whitelist `src/resolve.c`, arène uniquement.
+- Client HTTP/1.1 (http/https via `sp_tls_client_start`, CA override
+  `NINA78_HTTP_CA`, vérification CP-82) : parsing URL (host[:port],
+  origin-form, fragment ignoré, userinfo/IPv6/contrôles refusés),
+  en-têtes fournis Hash/nil avec réservation de Host/Content-Length/
+  Transfer-Encoding/Connection, `Content-Length` + `Connection: close`
+  ajoutés, échéance globale monotone (connexion non bloquante + poll,
+  écriture, lecture), lecture du corps `Content-Length`, chunked
+  (tailles hex, extensions, trailers ≤ 8 Kio) ou jusqu'à EOF ;
+  HEAD/204/304 sans corps ; 1xx ignorés (101 refusé).
+- Résultat succès `{"ok":true,"status","headers" minuscules last-wins,
+  "body"}` même pour 4xx/5xx ; erreurs résultat `bad_url`,
+  `bad_method`, `bad_header`, `resolve`, `connect`, `timeout`, `tls`,
+  `io`, `too_large`, `bad_response`, `unsupported` avec statut connu
+  et `detail` ; `SP_ERR_TYPE` seulement pour les types d'arguments.
+  Limites : URL 8192, en-têtes réponse 64 Kio, corps réponse/requête
+  16 Mio. Bloquant / non coopératif `--io=reactor` documenté.
+- Tests unitaires `tests/unit/builtins_test.c` via serveur loopback
+  éphémère + fork (GET 200, POST avec en-tête+corps et vérification
+  exacte de la requête, chunked simple et fragmenté, 204, 404, corps
+  jusqu'à EOF, corps tronqué, chunk invalide, timeout, bad_url,
+  connexion refusée, mauvais méthode, en-tête réservé, erreurs de
+  type) ; `make test` OK, golden restauré.
+- Docs : `docs/grammar.md` §10.6.

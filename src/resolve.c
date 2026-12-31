@@ -795,6 +795,7 @@ static bool is_builtin_name(const SpAstNode *n)
                                                "realpath",
                                                "read_file_optional",
                                                "http_read_request",
+                                               "http_request",
                                                "base64_encode",
                                                "url_decode",
                                                "url_encode",

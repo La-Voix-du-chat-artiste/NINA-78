@@ -20,6 +20,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <signal.h>
+#include <errno.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -842,6 +847,238 @@ static void test_http_read_request(void)
                  "r = http_read_request(0, \"x\", 1, 1)\n", SP_ERR_TYPE);
 }
 
+/* ---------------------------------------------------------------- */
+/* http_request (M1 Stück, S1.6)                                     */
+/* ---------------------------------------------------------------- */
+
+static void run_http_client_case(const char *what, const char *method,
+                                 const char *path,
+                                 const char *nina_headers,
+                                 const char *nina_body,
+                                 const char *body_raw,
+                                 const char *req_headers,
+                                 int timeout_ms, int delay_us,
+                                 int nres, const char *const *res_chunks,
+                                 const size_t *res_lens, const char *expr)
+{
+    int ls;
+    struct sockaddr_in addr;
+    socklen_t alen = (socklen_t)sizeof(addr);
+    int port;
+    pid_t pid;
+    char expected[4096];
+    int elen;
+    char setup[1024];
+    int status = 0;
+
+    ls = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(ls >= 0);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ(bind(ls, (struct sockaddr *)&addr, sizeof(addr)), 0);
+    ASSERT_EQ(getsockname(ls, (struct sockaddr *)&addr, &alen), 0);
+    port = (int)ntohs(addr.sin_port);
+    ASSERT_EQ(listen(ls, 1), 0);
+    elen = snprintf(expected, sizeof(expected),
+                    "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n%s"
+                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                    method, path, port, req_headers, strlen(body_raw),
+                    body_raw);
+    ASSERT_TRUE(elen > 0 && (size_t)elen < sizeof(expected));
+    pid = fork();
+    ASSERT_TRUE(pid >= 0);
+    if (pid == 0) {
+        int cfd;
+        char rbuf[4096];
+        size_t rlen = 0;
+        int match = 1;
+        int i;
+        struct timeval tv;
+
+        (void)signal(SIGPIPE, SIG_IGN);
+        cfd = accept(ls, NULL, NULL);
+        if (cfd < 0) {
+            _exit(3);
+        }
+        (void)close(ls);
+        tv.tv_sec = 2;
+        tv.tv_usec = 0;
+        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        while (rlen < sizeof(rbuf) - 1) {
+            ssize_t n = recv(cfd, rbuf + rlen, sizeof(rbuf) - 1 - rlen, 0);
+
+            if (n <= 0) {
+                break;
+            }
+            rlen += (size_t)n;
+            if (rlen >= (size_t)elen) {
+                break;
+            }
+        }
+        if (rlen != (size_t)elen || memcmp(rbuf, expected, (size_t)elen) != 0) {
+            match = 0;
+        }
+        if (delay_us > 0) {
+            (void)usleep((useconds_t)delay_us);
+        }
+        for (i = 0; i < nres; i++) {
+            ssize_t w = write(cfd, res_chunks[i], res_lens[i]);
+
+            (void)w;
+            if (i + 1 < nres) {
+                (void)usleep(1000);
+            }
+        }
+        (void)close(cfd);
+        _exit(match ? 0 : 2);
+    }
+    (void)close(ls);
+    snprintf(setup, sizeof(setup),
+             "r = http_request(\"%s\", \"http://127.0.0.1:%d%s\", %s, %s, "
+             "%d)\n", method, port, path, nina_headers, nina_body,
+             timeout_ms);
+    expect_true(what, setup, expr);
+    (void)waitpid(pid, &status, 0);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+}
+
+static void test_http_request(void)
+{
+    {
+        const char *res[] = {"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"};
+        size_t lens[] = {sizeof("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello") - 1};
+
+        run_http_client_case("http_request GET 200",
+                             "GET", "/path?a=1", "{}", "\"\"", "",
+                             "", 1000, 0, 1, res, lens,
+                             "r[\"ok\"] == true && r[\"status\"] == 200 && "
+                             "r[\"headers\"][\"content-type\"] == "
+                             "\"text/plain\" && "
+                             "r[\"headers\"][\"content-length\"] == \"5\" && "
+                             "r[\"body\"] == \"hello\"");
+    }
+    {
+        const char *res[] = {"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"};
+        size_t lens[] = {sizeof("HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok") - 1};
+
+        run_http_client_case("http_request POST en-tetes + corps",
+                             "POST", "/p", "{\"X-Custom\" => \"v\"}",
+                             "\"abc\"", "abc", "X-Custom: v\r\n", 1000, 0,
+                             1, res, lens,
+                             "r[\"ok\"] == true && r[\"status\"] == 201 && "
+                             "r[\"body\"] == \"ok\"");
+    }
+    {
+        const char *res[] = {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;e=1\r\n world\r\n0\r\nX-T: y\r\n\r\n"};
+        size_t lens[] = {sizeof("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;e=1\r\n world\r\n0\r\nX-T: y\r\n\r\n") - 1};
+
+        run_http_client_case("http_request chunked",
+                             "GET", "/c", "nil", "\"\"", "", "", 1000, 0,
+                             1, res, lens,
+                             "r[\"ok\"] == true && r[\"body\"] == "
+                             "\"hello world\"");
+    }
+    {
+        const char *res[] = {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "5\r\nhello\r\n6;e=1\r\n",
+            " world\r\n0\r\nX-T: y\r\n\r\n"
+        };
+        size_t lens[] = {
+            sizeof("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                   "5\r\nhello\r\n6;e=1\r\n") - 1,
+            sizeof(" world\r\n0\r\nX-T: y\r\n\r\n") - 1
+        };
+
+        run_http_client_case("http_request chunked fragmente",
+                             "GET", "/c2", "nil", "\"\"", "", "", 1000, 0,
+                             2, res, lens,
+                             "r[\"ok\"] == true && r[\"body\"] == "
+                             "\"hello world\"");
+    }
+    {
+        const char *res[] = {"HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n"};
+        size_t lens[] = {sizeof("HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n") - 1};
+
+        run_http_client_case("http_request 204 sans corps",
+                             "GET", "/empty", "{}", "\"\"", "", "", 1000,
+                             0, 1, res, lens,
+                             "r[\"ok\"] == true && r[\"status\"] == 204 && "
+                             "r[\"body\"] == \"\"");
+    }
+    {
+        const char *res[] = {"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope"};
+        size_t lens[] = {sizeof("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope") - 1};
+
+        run_http_client_case("http_request 404 reste ok",
+                             "GET", "/nope", "{}", "\"\"", "", "", 1000,
+                             0, 1, res, lens,
+                             "r[\"ok\"] == true && r[\"status\"] == 404 && "
+                             "r[\"body\"] == \"nope\"");
+    }
+    {
+        const char *res[] = {"HTTP/1.1 200 OK\r\n\r\nclosebody"};
+        size_t lens[] = {sizeof("HTTP/1.1 200 OK\r\n\r\nclosebody") - 1};
+
+        run_http_client_case("http_request corps jusqu'a EOF",
+                             "GET", "/eof", "{}", "\"\"", "", "", 1000, 0,
+                             1, res, lens,
+                             "r[\"ok\"] == true && r[\"body\"] == "
+                             "\"closebody\"");
+    }
+    {
+        const char *res[] = {"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\ntrunc"};
+        size_t lens[] = {sizeof("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\ntrunc") - 1};
+
+        run_http_client_case("http_request corps tronque",
+                             "GET", "/bad", "{}", "\"\"", "", "", 1000, 0,
+                             1, res, lens,
+                             "r[\"ok\"] == false && r[\"error\"] == "
+                             "\"bad_response\" && r[\"status\"] == 200");
+    }
+    {
+        const char *res[] = {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"};
+        size_t lens[] = {sizeof("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n") - 1};
+
+        run_http_client_case("http_request chunk invalide",
+                             "GET", "/badchunk", "{}", "\"\"", "", "", 1000,
+                             0, 1, res, lens,
+                             "r[\"ok\"] == false && r[\"error\"] == "
+                             "\"bad_response\"");
+    }
+    {
+        const char *res[] = {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"};
+        size_t lens[] = {sizeof("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") - 1};
+
+        run_http_client_case("http_request timeout",
+                             "GET", "/slow", "{}", "\"\"", "", "", 50,
+                             150000, 1, res, lens,
+                             "r[\"ok\"] == false && r[\"error\"] == "
+                             "\"timeout\"");
+    }
+    expect_true("http_request bad_url / refused / type",
+                "a = http_request(\"GET\", \"ftp://x/y\", {}, \"\", 100)\n"
+                "b = http_request(\"GET\", \"http://127.0.0.1:1/\", {}, "
+                "\"\", 2000)\n"
+                "c = http_request(\"BAD METHOD\", \"http://127.0.0.1/\", {}, "
+                "\"\", 100)\n"
+                "d = http_request(\"GET\", \"http://127.0.0.1/\", "
+                "{\"Host\" => \"x\"}, \"\", 100)\n",
+                "a[\"ok\"] == false && a[\"error\"] == \"bad_url\" && "
+                "b[\"ok\"] == false && b[\"error\"] == \"connect\" && "
+                "c[\"ok\"] == false && c[\"error\"] == \"bad_method\" && "
+                "d[\"ok\"] == false && d[\"error\"] == \"bad_header\"");
+    expect_error("http_request type method",
+                 "r = http_request(1, \"http://x/\", {}, \"\", 1)\n",
+                 SP_ERR_TYPE);
+    expect_error("http_request type headers",
+                 "r = http_request(\"GET\", \"http://x/\", [], \"\", 1)\n",
+                 SP_ERR_TYPE);
+}
+
 int main(void)
 {
     SP_TEST_BEGIN_RUN("builtins_test");
@@ -857,5 +1094,6 @@ int main(void)
     test_str_helpers();
     test_fs_builtins();
     test_http_read_request();
+    test_http_request();
     SP_TEST_END_RUN();
 }

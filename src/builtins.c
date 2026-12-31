@@ -6699,6 +6699,1313 @@ static bool fn_http_read_request(SpBuiltinCtx *x)
 }
 
 /* ---------------------------------------------------------------- */
+/* M1 Stück — client HTTP/1.1 (D9 W1 / S1.6) :                       */
+/* http_request(method, url, headers, body, timeout_ms) -> Hash      */
+/* ---------------------------------------------------------------- */
+
+#define SP_HTTPC_MAX_HEAD ((size_t)65536)
+#define SP_HTTPC_MAX_BODY ((size_t)16 * 1024 * 1024)
+#define SP_HTTPC_MAX_URL ((size_t)8192)
+
+typedef struct SpHttpClient {
+    int fd;
+    int tls;
+    int64_t deadline;
+} SpHttpClient;
+
+/* 1 = pret, 0 = timeout, -1 = erreur. */
+static int httpc_wait(SpHttpClient *c, short events)
+{
+    struct pollfd pfd;
+
+    pfd.fd = c->fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    for (;;) {
+        int64_t now = http_now_ms();
+        int64_t rem;
+        int pr;
+
+        if (now < 0) {
+            return -1;
+        }
+        rem = c->deadline - now;
+        if (rem < 0) {
+            rem = 0;
+        }
+        pr = poll(&pfd, 1, (int)rem);
+        if (pr > 0) {
+            if ((pfd.revents & (events | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                return 1;
+            }
+            continue;
+        }
+        if (pr == 0) {
+            now = http_now_ms();
+            if (now < 0 || now >= c->deadline) {
+                return 0;
+            }
+            continue;
+        }
+        if (errno == EINTR) {
+            now = http_now_ms();
+            if (now < 0 || now >= c->deadline) {
+                return 0;
+            }
+            continue;
+        }
+        return -1;
+    }
+}
+
+/* 1 = octet lu, 0 = EOF, -2 = timeout, -1 = io. */
+static int httpc_read_byte(SpHttpClient *c, unsigned char *out)
+{
+    for (;;) {
+        int w = httpc_wait(c, POLLIN);
+        ssize_t n;
+
+        if (w == 0) {
+            return -2;
+        }
+        if (w < 0) {
+            return -1;
+        }
+        if (c->tls) {
+            n = sp_tls_read(c->fd, out, 1);
+        } else {
+            n = read(c->fd, out, 1);
+        }
+        if (n == 1) {
+            return 1;
+        }
+        if (n == 0) {
+            return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+        }
+        if (errno == ECONNRESET || errno == EPIPE) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+/* >0 octets lus, 0 = EOF, -2 = timeout, -1 = io. */
+static ssize_t httpc_read_chunk(SpHttpClient *c, void *buf, size_t want)
+{
+    for (;;) {
+        int w = httpc_wait(c, POLLIN);
+        ssize_t n;
+
+        if (w == 0) {
+            return -2;
+        }
+        if (w < 0) {
+            return -1;
+        }
+        if (c->tls) {
+            n = sp_tls_read(c->fd, buf, want);
+        } else {
+            n = read(c->fd, buf, want);
+        }
+        if (n > 0) {
+            return n;
+        }
+        if (n == 0) {
+            return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+        }
+        if (errno == ECONNRESET || errno == EPIPE) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+/* 1 = ok, -2 = timeout, -1 = io. */
+static int httpc_write_all(SpHttpClient *c, const char *bytes, size_t len)
+{
+    size_t off = 0;
+
+    while (off < len) {
+        ssize_t n;
+        int w;
+
+        w = httpc_wait(c, POLLOUT);
+        if (w == 0) {
+            return -2;
+        }
+        if (w < 0) {
+            return -1;
+        }
+        if (c->tls) {
+            n = sp_tls_write(c->fd, bytes + off, len - off);
+        } else {
+            n = write(c->fd, bytes + off, len - off);
+        }
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && (errno == EINTR || errno == EAGAIN ||
+                      errno == EWOULDBLOCK)) {
+            continue;
+        }
+        return -1;
+    }
+    return 1;
+}
+
+/* Lit jusqu'a CRLFCRLF ; 1 ok, 0 EOF avant tout, 2 EOF partiel,
+ * -2 timeout, -1 io, -3 trop grand. */
+static int httpc_read_head(SpHttpClient *c, char *buf, size_t cap,
+                           size_t *out_len)
+{
+    size_t len = 0;
+
+    while (len < cap) {
+        unsigned char ch = 0;
+        int rb = httpc_read_byte(c, &ch);
+
+        if (rb == -2) {
+            return -2;
+        }
+        if (rb == 0) {
+            return len == 0 ? 0 : 2;
+        }
+        if (rb < 0) {
+            return -1;
+        }
+        buf[len++] = (char)ch;
+        if (len >= 4 && memcmp(buf + len - 4, "\r\n\r\n", 4) == 0) {
+            *out_len = len;
+            return 1;
+        }
+    }
+    return -3;
+}
+
+/* 1 = ok, 0 = EOF, -2 = timeout, -1 = io. */
+static int httpc_read_exact(SpHttpClient *c, char *buf, size_t n)
+{
+    size_t off = 0;
+
+    while (off < n) {
+        ssize_t r = httpc_read_chunk(c, buf + off, n - off);
+
+        if (r == -2) {
+            return -2;
+        }
+        if (r < 0) {
+            return -1;
+        }
+        if (r == 0) {
+            return 0;
+        }
+        off += (size_t)r;
+    }
+    return 1;
+}
+
+static void httpc_set_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
+
+static void httpc_set_block(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    }
+}
+
+static bool httpc_is_token_ci(const SpString *s, const char *lower)
+{
+    size_t n = strlen(lower);
+    size_t i;
+
+    if (s->len != n) {
+        return false;
+    }
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s->bytes[i];
+
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c + 32);
+        }
+        if (c != (unsigned char)lower[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Resultat erreur sans statut HTTP (ou avec statut si deja recu). */
+static bool httpc_fail_result(SpBuiltinCtx *x, const char *error,
+                              int64_t status, const char *detail,
+                              SpValue *out)
+{
+    SpHttpErr e;
+
+    e.error = error;
+    e.status = status;
+    e.detail = detail;
+    return http_result_error(x, &e, out);
+}
+
+/* Connexion TCP avec echeance ; renvoie fd dans *out_fd. En cas d'echec
+ * remplit err et renvoie false. */
+static bool httpc_connect(const char *host, int64_t port, SpHttpClient *c,
+                          SpHttpErr *err, char *detail_buf, size_t dbcap)
+{
+    char pbuf[16];
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    struct addrinfo *ai;
+    int fd = -1;
+    int saved_errno = 0;
+
+    (void)snprintf(pbuf, sizeof(pbuf), "%lld", (long long)port);
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, pbuf, &hints, &res) != 0) {
+        err->error = "resolve";
+        err->status = 0;
+        err->detail = "resolution DNS echouee";
+        return false;
+    }
+    for (ai = res; ai != NULL; ai = ai->ai_next) {
+        int rc;
+        int flags;
+
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0) {
+            (void)close(fd);
+            fd = -1;
+            continue;
+        }
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc != 0 && errno == EINPROGRESS) {
+            int w;
+            int soerr = 0;
+            socklen_t slen = (socklen_t)sizeof(soerr);
+
+            c->fd = fd;
+            w = httpc_wait(c, POLLOUT);
+            if (w == 0) {
+                (void)close(fd);
+                freeaddrinfo(res);
+                err->error = "timeout";
+                err->status = 0;
+                err->detail = "delai de connexion depasse";
+                return false;
+            }
+            if (w > 0 &&
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 &&
+                soerr == 0) {
+                rc = 0;
+            } else {
+                saved_errno = soerr != 0 ? soerr : errno;
+                rc = -1;
+            }
+        } else if (rc != 0) {
+            saved_errno = errno;
+        }
+        if (rc == 0) {
+            break;
+        }
+        (void)close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        err->error = "connect";
+        err->status = 0;
+        (void)snprintf(detail_buf, dbcap, "connexion echouee: %s",
+                       strerror(saved_errno != 0 ? saved_errno : ECONNREFUSED));
+        err->detail = detail_buf;
+        return false;
+    }
+    (void)fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+    c->fd = fd;
+    return true;
+}
+
+static bool fn_http_request(SpBuiltinCtx *x)
+{
+    SpString *method = NULL;
+    SpString *url = NULL;
+    SpString *body = NULL;
+    SpHash *hdrs_in = NULL;
+    int64_t timeout_i = 0;
+    SpHttpClient c;
+    SpHttpErr err;
+    char dbuf[256];
+    bool https = false;
+    char host[256];
+    size_t host_len = 0;
+    int64_t port = 80;
+    bool explicit_port = false;
+    char target[SP_HTTPC_MAX_URL + 2];
+    size_t target_len = 0;
+    char *headbuf;
+    size_t head_len = 0;
+    int status = 0;
+    SpHash *rhdrs = NULL;
+    bool cl_seen = false;
+    int64_t cl_val = 0;
+    bool te_present = false;
+    SpString *te_val = NULL;
+    bool te_chunked = false;
+    bool is_head = false;
+    char *bodybuf = NULL;
+    size_t body_len = 0;
+    size_t body_cap = 0;
+    SpString *body_s = NULL;
+    SpString *req = NULL;
+    int wr;
+    int64_t now;
+
+    if (!sp_value_as_string(x->args[0], &method) || method == NULL ||
+        method->len == 0) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "http_request attend method String non vide");
+        return false;
+    }
+    if (!sp_value_as_string(x->args[1], &url) || url == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "http_request attend url String");
+        return false;
+    }
+    if (x->args[2].tag != SP_VAL_NIL) {
+        if (x->args[2].tag != SP_VAL_HASH || x->args[2].as.hash == NULL) {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "http_request attend headers Hash ou nil");
+            return false;
+        }
+        hdrs_in = x->args[2].as.hash;
+    }
+    if (!sp_value_as_string(x->args[3], &body) || body == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "http_request attend body String");
+        return false;
+    }
+    if (!sp_value_as_int(x->args[4], &timeout_i) || timeout_i < 0 ||
+        timeout_i > SP_HTTP_TIMEOUT_MAX) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "http_request attend timeout_ms entier 0..%lld",
+                    (long long)SP_HTTP_TIMEOUT_MAX);
+        return false;
+    }
+    if (body->len > SP_HTTPC_MAX_BODY) {
+        return httpc_fail_result(x, "too_large", 0,
+                                 "corps de requete trop grand", x->out);
+    }
+    /* Méthode token */
+    {
+        size_t i;
+
+        for (i = 0; i < method->len; i++) {
+            if (!http_is_tchar((unsigned char)method->bytes[i])) {
+                return httpc_fail_result(x, "bad_method", 0,
+                                         "methode invalide", x->out);
+            }
+        }
+    }
+    is_head = httpc_is_token_ci(method, "head");
+    /* URL */
+    if (url->len == 0 || url->len > SP_HTTPC_MAX_URL) {
+        return httpc_fail_result(x, "bad_url", 0, "URL invalide", x->out);
+    }
+    {
+        const char *u = url->bytes;
+        size_t ulen = url->len;
+        size_t p = 0;
+        size_t astart;
+        size_t aend;
+        size_t end;
+        size_t i;
+
+        if (ulen >= 7 && memcmp(u, "http://", 7) == 0) {
+            https = false;
+            p = 7;
+            port = 80;
+        } else if (ulen >= 8 && memcmp(u, "https://", 8) == 0) {
+            https = true;
+            p = 8;
+            port = 443;
+        } else {
+            return httpc_fail_result(x, "bad_url", 0,
+                                     "schema http/https attendu", x->out);
+        }
+        astart = p;
+        while (p < ulen && u[p] != '/' && u[p] != '?' && u[p] != '#') {
+            p++;
+        }
+        aend = p;
+        if (aend == astart) {
+            return httpc_fail_result(x, "bad_url", 0, "hote absent", x->out);
+        }
+        for (i = astart; i < aend; i++) {
+            unsigned char ch = (unsigned char)u[i];
+
+            if (ch <= 0x20 || ch == 0x7f || ch == '@' || ch == '[' ||
+                ch == ']') {
+                return httpc_fail_result(x, "bad_url", 0,
+                                         "hote ou userinfo invalide", x->out);
+            }
+        }
+        {
+            size_t colon = aend;
+
+            for (i = astart; i < aend; i++) {
+                if (u[i] == ':') {
+                    colon = i;
+                    break;
+                }
+            }
+            host_len = colon - astart;
+            if (host_len == 0 || host_len >= sizeof(host)) {
+                return httpc_fail_result(x, "bad_url", 0,
+                                         "hote invalide", x->out);
+            }
+            memcpy(host, u + astart, host_len);
+            host[host_len] = '\0';
+            if (colon < aend) {
+                int64_t pv = 0;
+                size_t k;
+
+                if (aend - colon - 1 == 0 || aend - colon - 1 > 5) {
+                    return httpc_fail_result(x, "bad_url", 0,
+                                             "port invalide", x->out);
+                }
+                for (k = colon + 1; k < aend; k++) {
+                    if (u[k] < '0' || u[k] > '9') {
+                        return httpc_fail_result(x, "bad_url", 0,
+                                                 "port invalide", x->out);
+                    }
+                    pv = pv * 10 + (int64_t)(u[k] - '0');
+                }
+                if (pv < 1 || pv > 65535) {
+                    return httpc_fail_result(x, "bad_url", 0,
+                                             "port invalide", x->out);
+                }
+                port = pv;
+                explicit_port = true;
+            }
+        }
+        end = ulen;
+        for (i = aend; i < ulen; i++) {
+            if (u[i] == '#') {
+                end = i;
+                break;
+            }
+        }
+        if (aend == end) {
+            target[0] = '/';
+            target_len = 1;
+        } else if (u[aend] == '/') {
+            target_len = end - aend;
+            if (target_len > SP_HTTPC_MAX_URL) {
+                return httpc_fail_result(x, "bad_url", 0,
+                                         "cible trop longue", x->out);
+            }
+            memcpy(target, u + aend, target_len);
+        } else {
+            /* '?' direct : path "/" + query */
+            target[0] = '/';
+            target_len = 1 + (end - aend);
+            if (target_len > SP_HTTPC_MAX_URL + 1) {
+                return httpc_fail_result(x, "bad_url", 0,
+                                         "cible trop longue", x->out);
+            }
+            memcpy(target + 1, u + aend, end - aend);
+        }
+        for (i = 0; i < target_len; i++) {
+            unsigned char ch = (unsigned char)target[i];
+
+            if (ch <= 0x20 || ch == 0x7f) {
+                return httpc_fail_result(x, "bad_url", 0,
+                                         "cible invalide", x->out);
+            }
+        }
+    }
+    /* En-têtes fournis */
+    if (hdrs_in != NULL) {
+        const SpHashNode *node = hdrs_in->head;
+
+        while (node != NULL) {
+            const SpString *k = node->key;
+            const SpString *v = NULL;
+            size_t i;
+
+            if (node->value.tag != SP_VAL_STRING ||
+                node->value.as.string == NULL) {
+                return httpc_fail_result(x, "bad_header", 0,
+                                         "valeur d'en-tete non String",
+                                         x->out);
+            }
+            v = node->value.as.string;
+            if (k == NULL || k->len == 0) {
+                return httpc_fail_result(x, "bad_header", 0,
+                                         "nom d'en-tete vide", x->out);
+            }
+            for (i = 0; i < k->len; i++) {
+                if (!http_is_tchar((unsigned char)k->bytes[i])) {
+                    return httpc_fail_result(x, "bad_header", 0,
+                                             "nom d'en-tete invalide",
+                                             x->out);
+                }
+            }
+            for (i = 0; i < v->len; i++) {
+                unsigned char ch = (unsigned char)v->bytes[i];
+
+                if ((ch < 0x20 && ch != '\t') || ch == 0x7f) {
+                    return httpc_fail_result(x, "bad_header", 0,
+                                             "valeur d'en-tete invalide",
+                                             x->out);
+                }
+            }
+            if (httpc_is_token_ci(k, "host") ||
+                httpc_is_token_ci(k, "content-length") ||
+                httpc_is_token_ci(k, "transfer-encoding") ||
+                httpc_is_token_ci(k, "connection")) {
+                return httpc_fail_result(x, "bad_header", 0,
+                                         "en-tete reserve par http_request",
+                                         x->out);
+            }
+            node = node->order_next;
+        }
+    }
+    now = http_now_ms();
+    if (now < 0) {
+        return httpc_fail_result(x, "io", 0,
+                                 "horloge monotone indisponible", x->out);
+    }
+    memset(&c, 0, sizeof(c));
+    c.fd = -1;
+    c.deadline = now + timeout_i;
+    memset(&err, 0, sizeof(err));
+    if (!httpc_connect(host, port, &c, &err, dbuf, sizeof(dbuf))) {
+        return http_result_error(x, &err, x->out);
+    }
+    c.tls = 0;
+    if (https) {
+        const char *ca = getenv("NINA78_HTTP_CA");
+
+        httpc_set_block(c.fd);
+        if (sp_tls_client_start(c.fd, host, ca != NULL ? ca : "") != 1) {
+            const char *tlserr = sp_tls_last_error();
+
+            (void)snprintf(dbuf, sizeof(dbuf), "TLS: %s",
+                           tlserr != NULL ? tlserr : "echec");
+            (void)close(c.fd);
+            return httpc_fail_result(x, "tls", 0, dbuf, x->out);
+        }
+        c.tls = 1;
+    }
+    httpc_set_nonblock(c.fd);
+    /* Construire la requête */
+    req = sp_string_new(x->arena);
+    if (req == NULL) {
+        sp_tls_close(c.fd);
+        (void)close(c.fd);
+        return false;
+    }
+    {
+        char line[64];
+        char portbuf[32];
+
+        if (method->len > 32) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            return httpc_fail_result(x, "bad_method", 0,
+                                     "methode trop longue", x->out);
+        }
+        (void)snprintf(line, sizeof(line), "%.*s ", (int)method->len,
+                       method->bytes);
+        if (!sp_string_append(x->arena, req, line, strlen(line)) ||
+            !sp_string_append(x->arena, req, target, target_len) ||
+            !sp_string_append(x->arena, req, " HTTP/1.1\r\nHost: ", 17) ||
+            !sp_string_append(x->arena, req, host, host_len)) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (http_request)");
+            return false;
+        }
+        if (explicit_port &&
+            !((https && port == 443) || (!https && port == 80))) {
+            (void)snprintf(portbuf, sizeof(portbuf), ":%lld",
+                           (long long)port);
+            if (!sp_string_append(x->arena, req, portbuf,
+                                  strlen(portbuf))) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (http_request)");
+                return false;
+            }
+        }
+        if (!sp_string_append(x->arena, req, "\r\n", 2)) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (http_request)");
+            return false;
+        }
+        if (hdrs_in != NULL) {
+            const SpHashNode *node = hdrs_in->head;
+
+            while (node != NULL) {
+                const SpString *k = node->key;
+                const SpString *v = node->value.as.string;
+
+                if (!sp_string_append(x->arena, req, k->bytes, k->len) ||
+                    !sp_string_append(x->arena, req, ": ", 2) ||
+                    !sp_string_append(x->arena, req, v->bytes, v->len) ||
+                    !sp_string_append(x->arena, req, "\r\n", 2)) {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line,
+                                x->col,
+                                "budget d'arene epuise (http_request)");
+                    return false;
+                }
+                node = node->order_next;
+            }
+        }
+        {
+            char clbuf[64];
+            int n = snprintf(clbuf, sizeof(clbuf),
+                             "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                             body->len);
+
+            if (n < 0 || (size_t)n >= sizeof(clbuf) ||
+                !sp_string_append(x->arena, req, clbuf, (size_t)n) ||
+                (body->len > 0 &&
+                 !sp_string_append(x->arena, req, body->bytes,
+                                   body->len))) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (http_request)");
+                return false;
+            }
+        }
+    }
+    if (req->len > SP_HTTPC_MAX_HEAD + SP_HTTPC_MAX_BODY) {
+        sp_tls_close(c.fd);
+        (void)close(c.fd);
+        return httpc_fail_result(x, "too_large", 0,
+                                 "requete trop grande", x->out);
+    }
+    wr = httpc_write_all(&c, req->bytes, req->len);
+    if (wr == -2) {
+        sp_tls_close(c.fd);
+        (void)close(c.fd);
+        return httpc_fail_result(x, "timeout", 0,
+                                 "delai d'ecriture depasse", x->out);
+    }
+    if (wr < 0) {
+        sp_tls_close(c.fd);
+        (void)close(c.fd);
+        return httpc_fail_result(x, "io", 0,
+                                 "ecriture socket echouee", x->out);
+    }
+    headbuf = sp_arena_alloc(x->arena, SP_HTTPC_MAX_HEAD);
+    if (headbuf == NULL) {
+        sp_tls_close(c.fd);
+        (void)close(c.fd);
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (http_request)");
+        return false;
+    }
+    /* Boucle de reponse (saute les 1xx sauf 101) */
+    for (;;) {
+        int hr;
+        size_t pos = 0;
+        size_t lstart = 0;
+        size_t llen = 0;
+        const char *line;
+        size_t i;
+
+        hr = httpc_read_head(&c, headbuf, SP_HTTPC_MAX_HEAD, &head_len);
+        if (hr == -2) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            return httpc_fail_result(x, "timeout", 0,
+                                     "delai de lecture depasse", x->out);
+        }
+        if (hr < 0) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            if (hr == -3) {
+                return httpc_fail_result(x, "too_large", 0,
+                                         "en-tetes de reponse trop grands",
+                                         x->out);
+            }
+            return httpc_fail_result(x, "io", 0,
+                                     "lecture socket echouee", x->out);
+        }
+        if (!http_next_line(headbuf, head_len, &pos, &lstart, &llen) ||
+            llen == 0) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            return httpc_fail_result(x, "bad_response", 0,
+                                     "ligne de statut absente", x->out);
+        }
+        line = headbuf + lstart;
+        for (i = 0; i < llen; i++) {
+            unsigned char ch = (unsigned char)line[i];
+
+            if (ch < 0x20 || ch == 0x7f) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "bad_response", 0,
+                                         "controle dans la ligne de statut",
+                                         x->out);
+            }
+        }
+        if (llen < 12 || memcmp(line, "HTTP/1.", 7) != 0 ||
+            (line[7] != '0' && line[7] != '1') || line[8] != ' ' ||
+            line[9] < '1' || line[9] > '5' || line[10] < '0' ||
+            line[10] > '9' || line[11] < '0' || line[11] > '9' ||
+            (llen > 12 && line[12] != ' ')) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            return httpc_fail_result(x, "bad_response", 0,
+                                     "ligne de statut invalide", x->out);
+        }
+        status = (line[9] - '0') * 100 + (line[10] - '0') * 10 +
+                 (line[11] - '0');
+        if (status == 101) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            return httpc_fail_result(x, "unsupported", status,
+                                     "upgrade 101 non supporte", x->out);
+        }
+        rhdrs = sp_hash_new(x->arena);
+        if (rhdrs == NULL) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (http_request)");
+            return false;
+        }
+        cl_seen = false;
+        cl_val = 0;
+        te_present = false;
+        te_val = NULL;
+        for (;;) {
+            size_t colon = 0;
+            bool have_colon = false;
+            size_t vstart;
+            size_t vend;
+            char namebuf[256];
+            SpString *val_s = NULL;
+
+            if (!http_next_line(headbuf, head_len, &pos, &lstart, &llen)) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "bad_response", status,
+                                         "en-tete non termine", x->out);
+            }
+            if (llen == 0) {
+                break;
+            }
+            line = headbuf + lstart;
+            if (line[0] == ' ' || line[0] == '\t') {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "bad_response", status,
+                                         "obs-fold refuse", x->out);
+            }
+            for (i = 0; i < llen; i++) {
+                if (line[i] == ':') {
+                    colon = i;
+                    have_colon = true;
+                    break;
+                }
+            }
+            if (!have_colon || colon == 0 ||
+                colon > sizeof(namebuf) - 1) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "bad_response", status,
+                                         "nom d'en-tete invalide", x->out);
+            }
+            for (i = 0; i < colon; i++) {
+                unsigned char ch = (unsigned char)line[i];
+
+                if (!http_is_tchar(ch)) {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    return httpc_fail_result(x, "bad_response", status,
+                                             "nom d'en-tete invalide",
+                                             x->out);
+                }
+                if (ch >= 'A' && ch <= 'Z') {
+                    ch = (unsigned char)(ch + 32);
+                }
+                namebuf[i] = (char)ch;
+            }
+            namebuf[colon] = '\0';
+            vstart = colon + 1;
+            vend = llen;
+            while (vstart < vend &&
+                   (line[vstart] == ' ' || line[vstart] == '\t')) {
+                vstart++;
+            }
+            while (vend > vstart &&
+                   (line[vend - 1] == ' ' || line[vend - 1] == '\t')) {
+                vend--;
+            }
+            for (i = vstart; i < vend; i++) {
+                unsigned char ch = (unsigned char)line[i];
+
+                if ((ch < 0x20 && ch != '\t') || ch == 0x7f) {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    return httpc_fail_result(x, "bad_response", status,
+                                             "valeur d'en-tete invalide",
+                                             x->out);
+                }
+            }
+            if (!sp_string_from_bytes(x->arena, line + vstart,
+                                      vend - vstart, &val_s) ||
+                !http_hash_put(x->arena, rhdrs, namebuf,
+                               sp_value_string(val_s))) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (http_request)");
+                return false;
+            }
+            if (strcmp(namebuf, "content-length") == 0) {
+                uint64_t acc = 0;
+                bool okd = val_s->len > 0;
+
+                for (i = 0; i < val_s->len; i++) {
+                    unsigned char ch = (unsigned char)val_s->bytes[i];
+
+                    if (ch < '0' || ch > '9') {
+                        okd = false;
+                        break;
+                    }
+                    {
+                        uint64_t d = (uint64_t)(ch - '0');
+
+                        if (acc > ((uint64_t)INT64_MAX - d) / 10u) {
+                            okd = false;
+                            break;
+                        }
+                        acc = acc * 10u + d;
+                    }
+                }
+                if (!okd || (cl_seen && cl_val != (int64_t)acc)) {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    return httpc_fail_result(x, "bad_response", status,
+                                             "Content-Length invalide",
+                                             x->out);
+                }
+                cl_seen = true;
+                cl_val = (int64_t)acc;
+            } else if (strcmp(namebuf, "transfer-encoding") == 0) {
+                te_present = true;
+                te_val = val_s;
+            }
+        }
+        if (status >= 100 && status < 200) {
+            continue;
+        }
+        break;
+    }
+    if (te_present) {
+        te_chunked = te_val != NULL &&
+                     http_ci_has_token(te_val, "chunked");
+        if (!te_chunked) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            return httpc_fail_result(x, "unsupported", status,
+                                     "Transfer-Encoding non supporte",
+                                     x->out);
+        }
+    }
+    /* Corps */
+    {
+        bodybuf = sp_arena_alloc(x->arena, 4096);
+        if (bodybuf == NULL) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (http_request)");
+            return false;
+        }
+        body_cap = 4096;
+    }
+    if (is_head || status == 204 || status == 304) {
+        body_len = 0;
+    } else if (te_present && te_chunked) {
+        for (;;) {
+            char linebuf[4096];
+            size_t ll = 0;
+            int rb;
+            size_t k;
+            uint64_t sz = 0;
+            bool hex_ok = false;
+            size_t nl;
+            int rr;
+
+            for (;;) {
+                unsigned char ch = 0;
+
+                if (ll >= sizeof(linebuf) - 1) {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    return httpc_fail_result(x, "bad_response", status,
+                                             "ligne de chunk trop longue",
+                                             x->out);
+                }
+                rb = httpc_read_byte(&c, &ch);
+                if (rb == -2) {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    return httpc_fail_result(x, "timeout", status,
+                                             "delai de lecture depasse",
+                                             x->out);
+                }
+                if (rb <= 0) {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    return httpc_fail_result(x, "bad_response", status,
+                                             "chunk tronque", x->out);
+                }
+                linebuf[ll++] = (char)ch;
+                if (ll >= 2 && linebuf[ll - 2] == '\r' &&
+                    linebuf[ll - 1] == '\n') {
+                    break;
+                }
+                if (ch == '\n' || ch == '\r') {
+                    if (ch == '\n' && (ll < 2 || linebuf[ll - 2] != '\r')) {
+                        sp_tls_close(c.fd);
+                        (void)close(c.fd);
+                        return httpc_fail_result(x, "bad_response", status,
+                                                 "CRLF de chunk invalide",
+                                                 x->out);
+                    }
+                }
+            }
+            nl = ll - 2;
+            for (k = 0; k < nl; k++) {
+                char ch = linebuf[k];
+                int d;
+
+                if (ch == ';') {
+                    break;
+                }
+                if (ch >= '0' && ch <= '9') {
+                    d = ch - '0';
+                } else if (ch >= 'a' && ch <= 'f') {
+                    d = ch - 'a' + 10;
+                } else if (ch >= 'A' && ch <= 'F') {
+                    d = ch - 'A' + 10;
+                } else {
+                    hex_ok = false;
+                    break;
+                }
+                if (sz > (uint64_t)(SP_HTTPC_MAX_BODY - body_len) / 16u) {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    return httpc_fail_result(x, "too_large", status,
+                                             "reponse trop grande", x->out);
+                }
+                sz = sz * 16u + (uint64_t)d;
+                hex_ok = true;
+            }
+            if (!hex_ok || (k < nl && linebuf[k] != ';')) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "bad_response", status,
+                                         "taille de chunk invalide", x->out);
+            }
+            if (sz == 0) {
+                /* trailers jusqu'a ligne vide */
+                size_t tbytes = 0;
+
+                for (;;) {
+                    char tline[4096];
+                    size_t tl = 0;
+
+                    for (;;) {
+                        unsigned char ch = 0;
+
+                        if (tl >= sizeof(tline) - 1) {
+                            sp_tls_close(c.fd);
+                            (void)close(c.fd);
+                            return httpc_fail_result(
+                                x, "bad_response", status,
+                                "trailer trop long", x->out);
+                        }
+                        rb = httpc_read_byte(&c, &ch);
+                        if (rb == -2) {
+                            sp_tls_close(c.fd);
+                            (void)close(c.fd);
+                            return httpc_fail_result(
+                                x, "timeout", status,
+                                "delai de lecture depasse", x->out);
+                        }
+                        if (rb <= 0) {
+                            sp_tls_close(c.fd);
+                            (void)close(c.fd);
+                            return httpc_fail_result(
+                                x, "bad_response", status,
+                                "trailer tronque", x->out);
+                        }
+                        tline[tl++] = (char)ch;
+                        if (tl >= 2 && tline[tl - 2] == '\r' &&
+                            tline[tl - 1] == '\n') {
+                            break;
+                        }
+                    }
+                    tbytes += tl;
+                    if (tbytes > 8192) {
+                        sp_tls_close(c.fd);
+                        (void)close(c.fd);
+                        return httpc_fail_result(x, "too_large", status,
+                                                 "trailers trop grands",
+                                                 x->out);
+                    }
+                    if (tl == 2) {
+                        break;
+                    }
+                }
+                break;
+            }
+            if (sz > (uint64_t)(SP_HTTPC_MAX_BODY - body_len)) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "too_large", status,
+                                         "reponse trop grande", x->out);
+            }
+            {
+                size_t need = (size_t)sz;
+                size_t wanted = body_len + need;
+
+                if (wanted > body_cap) {
+                    size_t ncap = body_cap;
+                    char *nb;
+
+                    while (ncap < wanted) {
+                        if (ncap > SP_HTTPC_MAX_BODY / 2) {
+                            ncap = SP_HTTPC_MAX_BODY;
+                            break;
+                        }
+                        ncap *= 2;
+                    }
+                    if (ncap < wanted) {
+                        sp_tls_close(c.fd);
+                        (void)close(c.fd);
+                        return httpc_fail_result(x, "too_large", status,
+                                                 "reponse trop grande",
+                                                 x->out);
+                    }
+                    nb = sp_arena_alloc(x->arena, ncap);
+                    if (nb == NULL) {
+                        sp_tls_close(c.fd);
+                        (void)close(c.fd);
+                        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line,
+                                    x->col,
+                                    "budget d'arene epuise (http_request)");
+                        return false;
+                    }
+                    memcpy(nb, bodybuf, body_len);
+                    bodybuf = nb;
+                    body_cap = ncap;
+                }
+            }
+            rr = httpc_read_exact(&c, bodybuf + body_len, (size_t)sz);
+            if (rr == -2) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "timeout", status,
+                                         "delai de lecture depasse",
+                                         x->out);
+            }
+            if (rr <= 0) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "bad_response", status,
+                                         "chunk tronque", x->out);
+            }
+            body_len += (size_t)sz;
+            {
+                unsigned char cr = 0;
+                unsigned char lf = 0;
+
+                rb = httpc_read_byte(&c, &cr);
+                if (rb <= 0) {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    if (rb == -2) {
+                        return httpc_fail_result(x, "timeout", status,
+                                                 "delai de lecture depasse",
+                                                 x->out);
+                    }
+                    return httpc_fail_result(x, "bad_response", status,
+                                             "CRLF de chunk manquant",
+                                             x->out);
+                }
+                rb = httpc_read_byte(&c, &lf);
+                if (rb <= 0 || cr != '\r' || lf != '\n') {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    if (rb == -2) {
+                        return httpc_fail_result(x, "timeout", status,
+                                                 "delai de lecture depasse",
+                                                 x->out);
+                    }
+                    return httpc_fail_result(x, "bad_response", status,
+                                             "CRLF de chunk invalide",
+                                             x->out);
+                }
+            }
+        }
+    } else if (cl_seen) {
+        if ((uint64_t)cl_val > (uint64_t)SP_HTTPC_MAX_BODY) {
+            sp_tls_close(c.fd);
+            (void)close(c.fd);
+            return httpc_fail_result(x, "too_large", status,
+                                     "reponse trop grande", x->out);
+        }
+        if (cl_val > 0) {
+            char *nb = sp_arena_alloc(x->arena, (size_t)cl_val);
+            int rr;
+
+            if (nb == NULL) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (http_request)");
+                return false;
+            }
+            bodybuf = nb;
+            body_cap = (size_t)cl_val;
+            rr = httpc_read_exact(&c, bodybuf, (size_t)cl_val);
+            if (rr == -2) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "timeout", status,
+                                         "delai de lecture depasse",
+                                         x->out);
+            }
+            if (rr <= 0) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "bad_response", status,
+                                         "corps tronque", x->out);
+            }
+            body_len = (size_t)cl_val;
+        }
+    } else {
+        for (;;) {
+            ssize_t r;
+            char tmp[8192];
+
+            r = httpc_read_chunk(&c, tmp, sizeof(tmp));
+            if (r == -2) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "timeout", status,
+                                         "delai de lecture depasse",
+                                         x->out);
+            }
+            if (r < 0) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "io", status,
+                                         "lecture socket echouee", x->out);
+            }
+            if (r == 0) {
+                break;
+            }
+            if ((size_t)r > SP_HTTPC_MAX_BODY - body_len) {
+                sp_tls_close(c.fd);
+                (void)close(c.fd);
+                return httpc_fail_result(x, "too_large", status,
+                                         "reponse trop grande", x->out);
+            }
+            if (body_len + (size_t)r > body_cap) {
+                size_t ncap = body_cap;
+                char *nb;
+
+                while (ncap < body_len + (size_t)r) {
+                    if (ncap > SP_HTTPC_MAX_BODY / 2) {
+                        ncap = SP_HTTPC_MAX_BODY;
+                        break;
+                    }
+                    ncap *= 2;
+                }
+                nb = sp_arena_alloc(x->arena, ncap);
+                if (nb == NULL) {
+                    sp_tls_close(c.fd);
+                    (void)close(c.fd);
+                    sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line,
+                                x->col,
+                                "budget d'arene epuise (http_request)");
+                    return false;
+                }
+                memcpy(nb, bodybuf, body_len);
+                bodybuf = nb;
+                body_cap = ncap;
+            }
+            memcpy(bodybuf + body_len, tmp, (size_t)r);
+            body_len += (size_t)r;
+        }
+    }
+    sp_tls_close(c.fd);
+    (void)close(c.fd);
+    if (!sp_string_from_bytes(x->arena, bodybuf, body_len, &body_s)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (http_request)");
+        return false;
+    }
+    {
+        SpHash *h = sp_hash_new(x->arena);
+
+        if (h == NULL ||
+            !http_hash_put(x->arena, h, "ok", sp_value_bool(true)) ||
+            !http_hash_put(x->arena, h, "status", sp_value_int(status)) ||
+            !http_hash_put(x->arena, h, "headers",
+                           sp_value_hash(rhdrs)) ||
+            !http_hash_put(x->arena, h, "body", sp_value_string(body_s))) {
+            sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                        "budget d'arene epuise (http_request)");
+            return false;
+        }
+        *x->out = sp_value_hash(h);
+    }
+    return true;
+}
+
+/* ---------------------------------------------------------------- */
 /* M1 Stück — JSON (D4) : json_parse(s) -> Hash résultat,            */
 /* json_stringify(value) -> String                                   */
 /* ---------------------------------------------------------------- */
@@ -8919,6 +10226,7 @@ static const SpBuiltinInfo k_builtins[] = {
     { "realpath",         8, SP_RECV_NONE, 1, 1, fn_realpath,        NULL },
     { "read_file_optional", 18, SP_RECV_NONE, 1, 1, fn_read_file_optional, NULL },
     { "http_read_request", 17, SP_RECV_NONE, 4, 4, fn_http_read_request, NULL },
+    { "http_request", 12, SP_RECV_NONE, 5, 5, fn_http_request, NULL },
     { "base64_encode", 13, SP_RECV_NONE, 1, 1, fn_base64_encode, NULL },
     { "url_decode",    10, SP_RECV_NONE, 1, 1, fn_url_decode,    NULL },
     { "url_encode",    10, SP_RECV_NONE, 1, 1, fn_url_encode,    NULL },

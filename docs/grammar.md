@@ -599,6 +599,53 @@ pendant la lecture) ; le mode par défaut de Regal/Stück reste bloquant
 (un acteur par connexion). Pas de pipelining : les octets au-delà du
 corps ne sont pas lus.
 
+### 10.6 Client HTTP/1.1 (M1 Stück, S1.6/W1)
+
+`http_request(method, url, headers, body, timeout_ms) -> Hash`
+
+Client HTTP(S) bloquant avec échéance globale (connexion, écriture,
+lecture). `method` = String token, `url` = `http://` ou `https://`
+(IPv4/domaine, `host[:port]`, chemin/cible origin-form, fragment
+ignoré ; userinfo/IPv6 refusés), `headers` = Hash String→String ou
+`nil` (noms tokens, valeurs sans contrôles ; `Host`, `Content-Length`,
+`Transfer-Encoding`, `Connection` réservés et refusés), `body` = String
+binaire, `timeout_ms` 0..3600000. Limites : URL ≤ 8192, en-têtes de
+réponse ≤ 64 Kio, corps de réponse ≤ 16 Mio, corps de requête
+≤ 16 Mio. `Content-Length` et `Connection: close` sont ajoutés par le
+builtin.
+
+`https://` passe par `sp_tls_client_start` (CP-82, vérification
+certificat/nom d'hôte) ; variable d'environnement `NINA78_HTTP_CA`
+remplace le bundle CA si définie. Sans build `NINA78_TLS=1`, toute URL
+`https` retourne une erreur résultat `tls`.
+
+Succès (y compris statut HTTP non-2xx) :
+
+```
+{"ok": true, "status": 200,
+ "headers": {"content-type": "application/json", ...},
+ "body": "octets binaires"}
+```
+
+- Statut : ligne `HTTP/1.0`/`HTTP/1.1` + code 3 chiffres 100..599 ;
+  réponses `1xx` (sauf `101` → `unsupported`) ignorées jusqu'à la
+  réponse finale. En-têtes : noms minuscules, valeurs trimées,
+  doublons last-wins, obs-fold/noms invalides → `bad_response`.
+- Corps : `HEAD`/204/304 → vide (même si `Content-Length` présent) ;
+  `Transfer-Encoding: chunked` décodé (tailles hex, extensions `;…`
+  ignorées, trailers consommés ≤ 8 Kio) ; sinon `Content-Length`
+  strict (dupliqué conflictuel/invalide → `bad_response`) ; sinon
+  lecture jusqu'à fermeture (EOF). `101` et TE non-chunked →
+  `unsupported`. Pas de redirections, pas de SSE, pas de proxy.
+
+Erreurs (Hash `{"ok": false, "error", "status", "detail"}` ; `status`
+= code réponse si connu, sinon 0) : `bad_url`, `bad_method`,
+`bad_header`, `resolve`, `connect`, `timeout`, `tls`, `io`,
+`too_large`, `bad_response`, `unsupported`. `SP_ERR_TYPE` uniquement
+pour les types d'arguments ; échec d'arène → `SP_ERR_OUT_OF_MEMORY`.
+Comme `http_read_request`, bloquant/non coopératif avec
+`--io=reactor`.
+
 ## 11. REGAL : mini-framework web « Rack-like » (CP-31)
 
 Nouveau builtin String : `s.split(sep)` -> Array de String (séparateur
