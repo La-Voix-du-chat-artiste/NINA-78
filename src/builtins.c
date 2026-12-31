@@ -8971,6 +8971,8 @@ static bool fn_env(SpBuiltinCtx *x)
     SpString *name = NULL;
     const char *value;
     SpString *out = NULL;
+    char nbuf[256];
+    size_t i;
 
     if (x->argc < 1 || !sp_value_as_string(x->args[0], &name) ||
         name == NULL) {
@@ -8978,7 +8980,21 @@ static bool fn_env(SpBuiltinCtx *x)
                     "env attend une String (nom)");
         return false;
     }
-    value = getenv(name->bytes);
+    if (name->len >= sizeof(nbuf)) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "env: nom de variable trop long");
+        return false;
+    }
+    for (i = 0; i < name->len; i++) {
+        if (name->bytes[i] == '\0') {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "env: nom de variable contient NUL");
+            return false;
+        }
+        nbuf[i] = name->bytes[i];
+    }
+    nbuf[name->len] = '\0';
+    value = getenv(nbuf);
     if (value == NULL) {
         if (!sp_string_from_bytes(x->arena, "", 0, &out)) {
             sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,

@@ -5,6 +5,7 @@ class StueckAdmin < StueckUtil
   invariant store_present: @store != nil
   invariant pages_present: @pages != nil
   invariant auth_present: @auth != nil
+  invariant snippets_present: @snippets != nil
   invariant limits_positive: @max_content_bytes > 0 && @max_title_len > 0 && @max_slug_len > 0
 
   # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
@@ -12,6 +13,7 @@ class StueckAdmin < StueckUtil
     @store = store
     @pages = pages
     @auth = auth
+    @snippets = StueckSnippets.new(store)
     @max_content_bytes = 1048576
     @max_title_len = 200
     @max_description_len = 1000
@@ -37,7 +39,7 @@ class StueckAdmin < StueckUtil
     csrf = u_str(session, "csrf")
     user = u_str(session, "user")
     rev = @store.current_rev()
-    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"csrf-token\" content=\"" + u_escape(csrf) + "\">\n<title>Stück Admin</title>\n<link rel=\"stylesheet\" href=\"/admin/assets/admin.css\">\n<script src=\"/admin/assets/admin.js\" defer></script>\n</head>\n<body>\n<header><h1>Stück Admin</h1><p>Signed in as <strong>" + u_escape(user) + "</strong> · revision <code>" + u_escape(rev) + "</code></p></header>\n<nav>\n<a href=\"/admin\">Dashboard</a>\n<a href=\"/admin#pages\">Pages</a>\n<a href=\"/admin#snippets\">Snippets</a>\n<a href=\"/admin#studio\">Studio</a>\n<a href=\"/admin#settings\">Settings</a>\n<a href=\"/admin#safe-mode\">Safe mode</a>\n</nav>\n<main>\n<section id=\"pages\"><h2>Pages</h2><div id=\"pages-list\" data-src=\"/admin/api/pages\">Loading…</div></section>\n<section id=\"snippets\"><h2>Snippets</h2><p>Stück Snippets arrive in M3.</p></section>\n<section id=\"studio\"><h2>Studio</h2><p>Stück Studio arrive in M4.</p></section>\n<section id=\"settings\"><h2>Settings</h2><p>Site data root is file-backed.</p></section>\n<section id=\"safe-mode\"><h2>Safe mode</h2><p>Status: normal.</p></section>\n<form method=\"post\" action=\"/admin/logout\" id=\"logout-form\"><button type=\"submit\">Log out</button></form>\n</main>\n</body>\n</html>\n"
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"csrf-token\" content=\"" + u_escape(csrf) + "\">\n<title>Stück Admin</title>\n<link rel=\"stylesheet\" href=\"/admin/assets/admin.css\">\n<script src=\"/admin/assets/admin.js\" defer></script>\n</head>\n<body>\n<header><h1>Stück Admin</h1><p>Signed in as <strong>" + u_escape(user) + "</strong> · revision <code>" + u_escape(rev) + "</code></p></header>\n<nav>\n<a href=\"/admin\">Dashboard</a>\n<a href=\"/admin#pages\">Pages</a>\n<a href=\"/admin#snippets\">Snippets</a>\n<a href=\"/admin#studio\">Studio</a>\n<a href=\"/admin#settings\">Settings</a>\n<a href=\"/admin#safe-mode\">Safe mode</a>\n</nav>\n<main>\n<section id=\"pages\"><h2>Pages</h2><div id=\"pages-list\" data-src=\"/admin/api/pages\">Loading…</div></section>\n<section id=\"snippets\"><h2>Snippets</h2>\n<p>Safe mode: <strong id=\"safe-mode-status\">…</strong> <button type=\"button\" id=\"safe-mode-toggle\">Toggle safe mode</button></p>\n<input id=\"snippets-filter\" placeholder=\"Filter snippets\" aria-label=\"Filter snippets\">\n<div id=\"snippets-list\" data-src=\"/admin/api/snippets\">Loading…</div>\n<h3 id=\"snippet-editor-title\">New snippet</h3>\n<form id=\"snippet-form\">\n<label>Slug <input name=\"slug\" required pattern=\"[a-z0-9-]+\"></label>\n<label>Title <input name=\"title\" required></label>\n<label>Description <input name=\"description\"></label>\n<label>Kind <select name=\"kind\"><option value=\"html\">html</option><option value=\"css\">css</option><option value=\"js\">js</option></select></label>\n<label>Placement <select name=\"placement\"><option value=\"head\">head</option><option value=\"body_start\">body_start</option><option value=\"body_end\">body_end</option><option value=\"content_before\">content_before</option><option value=\"content_after\">content_after</option><option value=\"shortcode\">shortcode</option></select></label>\n<label>Priority <input name=\"priority\" type=\"number\" value=\"10\" min=\"-1000\" max=\"1000\"></label>\n<label><input name=\"active\" type=\"checkbox\" checked> Active</label>\n<label>Conditions (JSON) <textarea name=\"conditions\" rows=\"4\">{}</textarea></label>\n<label>Code <textarea name=\"code\" rows=\"12\"></textarea></label>\n<button type=\"submit\">Save snippet</button> <button type=\"button\" id=\"snippet-new-btn\">New</button> <button type=\"button\" id=\"snippet-preview-btn\">Preview</button>\n</form>\n<pre id=\"snippet-result\"></pre>\n<pre id=\"snippet-preview\"></pre>\n<h3>Revisions</h3>\n<div id=\"snippet-revisions\"></div>\n<pre id=\"snippet-diff\"></pre>\n<h3>Import / Export</h3>\n<button type=\"button\" id=\"snippets-export-btn\">Export JSON</button>\n<textarea id=\"snippets-export-out\" rows=\"5\" aria-label=\"Export bundle\"></textarea>\n<button type=\"button\" id=\"snippets-import-btn\">Import JSON</button>\n<textarea id=\"snippets-import-in\" rows=\"5\" aria-label=\"Import bundle\"></textarea>\n<pre id=\"snippets-import-result\"></pre>\n<h3>Error log</h3>\n<button type=\"button\" id=\"snippets-errors-btn\">Refresh errors</button>\n<pre id=\"snippets-errors\"></pre>\n</section>\n<section id=\"studio\"><h2>Studio</h2><p>Stück Studio arrive in M4.</p></section>\n<section id=\"settings\"><h2>Settings</h2><p>Site data root is file-backed.</p></section>\n<section id=\"safe-mode\"><h2>Safe mode</h2><p>Status: <strong id=\"safe-mode-status-2\">…</strong></p></section>\n<form method=\"post\" action=\"/admin/logout\" id=\"logout-form\"><button type=\"submit\">Log out</button></form>\n</main>\n</body>\n</html>\n"
   end
 
   # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
@@ -106,7 +108,7 @@ class StueckAdmin < StueckUtil
 
   # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
   def api_session(session)
-    return self.u_json_response(200, {"ok" => true, "user" => u_str(session, "user"), "csrf" => u_str(session, "csrf"), "expires" => u_int(session, "expires"), "rev" => @store.current_rev()})
+    return self.u_json_response(200, {"ok" => true, "user" => u_str(session, "user"), "csrf" => u_str(session, "csrf"), "expires" => u_int(session, "expires"), "rev" => @store.current_rev(), "safe_mode" => @snippets.safe_mode()})
   end
 
   # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)
@@ -277,6 +279,191 @@ class StueckAdmin < StueckUtil
       i += 1
     end
     return self.u_json_response(200, {"ok" => true, "slug" => slug, "revisions" => out})
+  end
+
+  # ---- snippets admin API (M3) -----------------------------------
+
+  # contract: not expressible (liste snippets live, JSON non fiable)
+  def api_snippets_list
+    return self.u_json_response(200, {"ok" => true, "safe_mode" => @snippets.safe_mode(), "snippets" => @snippets.list_live()})
+  end
+
+  # contract: not expressible (slug client validé dans le corps)
+  def api_snippet_get(slug)
+    sn = @snippets.get_snippet(slug)
+    if sn == nil
+      return self.u_api_error(404, "snippet_not_found")
+    end
+    return self.u_json_response(200, {"ok" => true, "meta" => sn["meta"], "code" => sn["code"]})
+  end
+
+  # contract: not expressible (payload JSON non fiable)
+  def api_snippet_save(doc, username)
+    res = @snippets.save_snippet(doc, username)
+    if res["ok"] != true
+      return self.u_json_response(400, {"ok" => false, "error" => "validation_failed", "errors" => res["errors"], "warnings" => res["warnings"]})
+    end
+    return self.u_json_response(200, res)
+  end
+
+  # contract: not expressible (payload JSON non fiable)
+  def api_snippet_toggle(slug, doc)
+    if doc == nil || value_type(doc) != "hash"
+      return self.u_api_error(400, "bad_json")
+    end
+    av = u_hget(doc, "active")
+    if av == nil || value_type(av) != "boolean"
+      return self.u_api_error(400, "active_required")
+    end
+    res = @snippets.toggle_snippet(slug, av)
+    if res["ok"] != true
+      if res["error"] == "not_found"
+        return self.u_api_error(404, "snippet_not_found")
+      end
+      return self.u_api_error(400, res["error"])
+    end
+    return self.u_json_response(200, res)
+  end
+
+  # contract: not expressible (slug client validé dans le corps)
+  def api_snippet_delete(slug)
+    res = @snippets.delete_snippet(slug)
+    if res["ok"] != true
+      if res["error"] == "not_found"
+        return self.u_api_error(404, "snippet_not_found")
+      end
+      return self.u_api_error(400, res["error"])
+    end
+    return self.u_json_response(200, res)
+  end
+
+  # contract: not expressible (slug client validé dans le corps)
+  def api_snippet_revisions(slug)
+    if !@auth.u_valid_slug(slug)
+      return self.u_api_error(400, "bad_slug")
+    end
+    return self.u_json_response(200, {"ok" => true, "slug" => slug, "revisions" => @snippets.revisions_list(slug)})
+  end
+
+  # contract: not expressible (arguments client validés dans le corps)
+  def api_snippet_revision(slug, rev)
+    sn = @snippets.get_revision(slug, rev)
+    if sn == nil
+      return self.u_api_error(404, "revision_not_found")
+    end
+    return self.u_json_response(200, {"ok" => true, "meta" => sn["meta"], "code" => sn["code"]})
+  end
+
+  # contract: not expressible (payload JSON non fiable)
+  def api_snippet_restore(slug, doc, username)
+    if doc == nil || value_type(doc) != "hash"
+      return self.u_api_error(400, "bad_json")
+    end
+    rv = u_hget(doc, "rev")
+    rev = 0
+    if rv != nil && value_type(rv) == "integer"
+      rev = rv
+    elsif rv != nil && value_type(rv) == "string"
+      rev = rv.to_i()
+    end
+    if rev < 1
+      return self.u_api_error(400, "bad_rev")
+    end
+    res = @snippets.restore_revision(slug, rev, username)
+    if res["ok"] != true
+      if res["error"] == "revision_not_found"
+        return self.u_api_error(404, "revision_not_found")
+      end
+      if res["error"] == "bad_slug"
+        return self.u_api_error(400, "bad_slug")
+      end
+      return self.u_json_response(400, {"ok" => false, "error" => "validation_failed", "errors" => res["errors"], "warnings" => res["warnings"]})
+    end
+    return self.u_json_response(200, res)
+  end
+
+  # contract: not expressible (arguments client validés dans le corps)
+  def api_snippet_diff(slug, from_rev, to_rev)
+    if !@auth.u_valid_slug(slug) || from_rev < 1 || to_rev < 1
+      return self.u_api_error(400, "bad_args")
+    end
+    diff = @snippets.diff_revisions(slug, from_rev, to_rev)
+    if diff == ""
+      return self.u_api_error(404, "revision_not_found")
+    end
+    return self.u_json_response(200, {"ok" => true, "slug" => slug, "from" => from_rev, "to" => to_rev, "diff" => diff})
+  end
+
+  # contract: not expressible (ctx HTTP non fiable)
+  def api_snippet_debug(ctx)
+    matched = @snippets.matched(ctx)
+    return self.u_json_response(200, {"ok" => true, "safe_mode" => @snippets.safe_mode(), "matched" => @snippets.debug_match(ctx, matched)})
+  end
+
+  # contract: not expressible (lecture fichiers snippets)
+  def api_snippets_export
+    return self.u_json_response(200, @snippets.export_bundle())
+  end
+
+  # contract: not expressible (bundle JSON non fiable)
+  def api_snippets_import(bundle, username)
+    res = @snippets.import_bundle(bundle, username)
+    if res["ok"] != true
+      return self.u_api_error(res["status"], res["error"])
+    end
+    return self.u_json_response(200, res)
+  end
+
+  # contract: not expressible (lecture log)
+  def api_snippets_errors
+    return self.u_json_response(200, {"ok" => true, "log" => @snippets.errors_text()})
+  end
+
+  # contract: not expressible (lecture état safe mode)
+  def api_safe_mode_get
+    return self.u_json_response(200, {"ok" => true, "enabled" => @snippets.safe_mode()})
+  end
+
+  # contract: not expressible (payload JSON non fiable)
+  def api_safe_mode_set(doc)
+    if doc == nil || value_type(doc) != "hash"
+      return self.u_api_error(400, "bad_json")
+    end
+    ev = u_hget(doc, "enabled")
+    if ev == nil || value_type(ev) != "boolean"
+      return self.u_api_error(400, "enabled_required")
+    end
+    en = @snippets.set_safe_mode(ev)
+    return self.u_json_response(200, {"ok" => true, "enabled" => en})
+  end
+
+  # Prévisualisation autonome d'un snippet (brouillon non enregistré si
+  # les champs sont fournis, sinon snippet live désigné par slug).
+  # contract: not expressible (payload JSON non fiable)
+  def api_snippet_preview(doc)
+    if doc == nil || value_type(doc) != "hash"
+      return self.u_api_error(400, "bad_json")
+    end
+    sn = nil
+    draft_mode = false
+    if u_hget(doc, "code") != nil
+      draft_mode = true
+      val = @snippets.validate_snippet(doc)
+      if val["ok"] != true
+        return self.u_json_response(400, {"ok" => false, "error" => "validation_failed", "errors" => val["errors"], "warnings" => val["warnings"]})
+      end
+      meta = {"slug" => u_str(doc, "slug"), "kind" => u_str(doc, "kind"), "placement" => u_str(doc, "placement"), "priority" => u_int(doc, "priority"), "active" => true}
+      sn = {"meta" => meta, "code" => u_str(doc, "code")}
+    else
+      slug = u_str(doc, "slug")
+      sn = @snippets.get_snippet(slug)
+      if sn == nil
+        return self.u_api_error(404, "snippet_not_found")
+      end
+    end
+    frag = @snippets.fragment_for(sn)
+    html = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Snippet preview</title>\n</head>\n<body>\n" + frag + "\n</body>\n</html>\n"
+    return self.u_json_response(200, {"ok" => true, "draft" => draft_mode, "slug" => u_str(sn["meta"], "slug"), "html" => html})
   end
 
   # contract: not expressible (handler admin HTTP/JSON non fiable; validation dans le corps)

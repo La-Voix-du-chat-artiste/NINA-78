@@ -1,0 +1,29 @@
+# Stück Snippets contract probe (M3): sortie identique --contracts=all/off.
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_snippets.nina"
+
+st = StueckStore.new("tmp/stuck_snippets_test/contracts_site")
+st.init_store()
+sn = StueckSnippets.new(st)
+sn.ensure_dirs()
+puts(to_s(sn.glob_match("/hel*", "/hello")))
+puts(to_s(sn.glob_match("/hel?", "/hello")))
+puts(to_s(sn.valid_kind("html")))
+puts(to_s(sn.valid_kind("nina")))
+puts(to_s(sn.css_balanced("a { color: red; }")))
+puts(to_s(sn.css_balanced("a { color: red; ")))
+puts(to_s(sn.js_balanced("function f() { return 1; }")))
+puts(to_s(sn.js_balanced("function f() {")))
+doc = {"slug" => "p1", "title" => "P1", "description" => "", "kind" => "css", "placement" => "head", "code" => "a { color: red; }", "priority" => 5, "active" => true, "conditions" => {"rules" => [{"type" => "page_slug", "value" => "hello"}]}}
+res = sn.save_snippet(doc, "probe")
+puts(to_s(res["ok"]))
+puts(res["meta"]["source_hash"])
+puts(to_s(res["meta"]["revision"]))
+ctx = {"slug" => "hello", "path" => "/hello", "query" => "", "auth" => "anonymous", "params" => {}}
+m = sn.matched(ctx)
+puts(to_s(m.length))
+frag = sn.fragments(m)
+puts(frag["head"])
+puts(sn.apply_shortcodes("x [[stueck:p1]] y", {"shortcodes" => {"p1" => "REPL"}}))
+puts(to_s(sn.safe_mode()))

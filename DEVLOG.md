@@ -2429,3 +2429,56 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   ~1 s) tourne encore dans l'acteur de connexion (fixture tests 10k) ;
   job auth worker à faire en M4/S5 ; rétention keep-N des snapshots et
   cron de nettoyage sessions non planifiés ; snippets/Studio non inclus.
+
+## M3 — Stück Snippets front-end (2026-12-31)
+
+- **Runtime env bugfix** (`src/builtins.c`): `env(name)` passed
+  `SpString#bytes` directly to `getenv()`; NINA strings are not guaranteed
+  NUL-terminated, so intermittent empty values broke `STUECK_DATA`/ports/
+  password hash under actor requests (manifesting as random 404/401/rate
+  bypasses). `env` now copies the name into a bounded NUL-terminated buffer
+  (rejects embedded NUL/too-long names); regression check
+  `tests/golden/env_probe.rb` in `run_golden.sh`.
+- **Stück Snippets** (`stuck/lib/stueck_snippets.nina`):
+  - file-backed live model `snippets/<slug>.json` + code file; full
+    revisions `snippets/revisions/<slug>/<rev>/meta.json` + code; restore
+    appends a new revision; delete keeps revisions; last-known-good on
+    rejected save; error log `state/snippet_errors.log`.
+  - kinds `html`/`css`/`js` (`nina` explicitly rejected — M3.4 gate
+    non-claim), placements `head`/`body_start`/`body_end`/`content_before`/
+    `content_after`/`shortcode`, declarative conditions (`mode`/`match_all`/
+    `match_any`, rules `path_equals`, `path_prefix`, `path_glob`, `page_slug`,
+    `auth`, `query_has`; max 16 rules), priority descending + slug tie-break,
+    shortcode `[[stueck:<slug>]]` single-pass expansion, safe mode env/file/
+    admin toggle.
+  - validation: slug/title/description/code caps, placement/kind/priority/
+    active/conditions checks, CSS brace smoke (quotes/comments aware), JS
+    delimiter smoke, HTML `<script>` warnings; results stored per revision.
+  - import/export JSON bundle `{version,exported_at,snippets:[{meta,code}]}`
+    (partial import surfaces per-item errors); admin debug endpoint.
+  - `render` path optimized (no duplicate metadata reads) to stay within
+    NINA actor step budget; single-pass layout token substitution
+    (`fill_layout`) so snippet code containing `{{...}}` cannot corrupt
+    layout; single-pass shortcode replacement.
+- **Page/Admin integration** (`stueck_pages.nina`, `stueck_admin.nina`,
+  `stueck_app.nina`): snippet injection into layout slots/content/shortcode,
+  admin API endpoints (`/admin/api/snippets*`, `/admin/api/safe-mode`),
+  session exposes `safe_mode`, CSP-safe snippets UI in `stuck/admin/admin.js`
+  (list/filter/edit/toggle/delete/revisions/diff/restore/preview/import/
+  export/errors/safe-mode) and dashboard form.
+- **Fixtures/tests/docs**: `tests/stuck/site/snippets/*` fixture snippets,
+  golden HTML `tests/stuck/golden/hello.expected.html` and
+  `home.expected.html`, contract probes
+  `tests/stuck/contracts/snippets_{probe,precondition}.nina`,
+  `tests/run_stuck_snippets.sh` (M3 gate), updated
+  `docs/stuck.md` + `docs/stuck_contracts.md` (v0.3 M3 coverage table),
+  README; gates `run_stuck_core`, `run_stuck_contracts`, `run_stuck_snippets`,
+  `make test`, `make test-asan`, Regal gates.
+- **Non-claims**: `nina` snippets remain disabled (M3.4 gate not cleared);
+  per-request snippet scanning is bounded by actor step budget (~a few dozen
+  snippets; aggregated index deferred); CSS/JS validation is smoke-level;
+  bundle embeds code in JSON (no zip).
+- **Legacy flake fix**: `tests/regal_keepalive.rb` now accumulates fragmented
+  TCP response chunks instead of a single `tcp_read`, making
+  `tests/run_regal_ka.sh` deterministic (head/body are written separately by
+  Regal).

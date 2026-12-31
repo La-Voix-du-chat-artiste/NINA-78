@@ -50,6 +50,8 @@ check "depth zero"              2  "" "SP_ERR_USAGE"  "$B --max-call-depth=0 exa
 check "steps invalide"          2  "" "SP_ERR_USAGE"  "$B --max-steps=x examples/account.rb"
 check "steps zero accepte"      0  "" ""              "$B --max-steps=0 tests/golden/core_silent.rb"
 check "contracts off accepte"   0  "" ""              "$B --contracts=off tests/golden/core_silent.rb"
+# env: nom construit dynamiquement (SpString sans NUL final garanti).
+check "env nom dynamique"       0  "^ok$" ""        "NINA78_ENV_PROBE=ok $B tests/golden/env_probe.rb"
 # CP-75 : les arguments après le script sont des args programme (args()),
 # plus une erreur d'usage — un second fichier est un arg, pas un 2e script.
 check "args après le script"    0  "" ""              "$B tests/golden/core_silent.rb extra-arg"

@@ -1,0 +1,1071 @@
+# StueckSnippets — dépôt/validation/résolution des snippets front-end
+# (html/css/js) ; M3. nina snippets restent désactivés (gate M3.4 non
+# levé : voir docs/stuck.md / docs/stuck_contracts.md).
+
+class StueckSnippets < StueckUtil
+  invariant store_present: @store != nil
+  invariant limits_valid: @max_code_bytes > 0 && @max_rules >= 1 && @max_priority > @min_priority
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def initialize(store)
+    @store = store
+    @max_code_bytes = 65536
+    @max_title_len = 200
+    @max_description_len = 1000
+    @max_rules = 16
+    @max_priority = 1000
+    @min_priority = -1000
+    @nina_enabled = false
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def snippets_dir
+    return @store.root() + "/snippets"
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def revisions_root
+    return self.snippets_dir() + "/revisions"
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def ensure_dirs
+    @store.ensure_dir(self.snippets_dir())
+    @store.ensure_dir(self.revisions_root())
+    return true
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def kind_ext(kind)
+    if kind == "css"
+      return "css"
+    end
+    if kind == "js"
+      return "js"
+    end
+    return "html"
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def valid_kind(kind)
+    if kind == "html" || kind == "css" || kind == "js"
+      return true
+    end
+    return false
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def valid_placement(p)
+    if p == "head" || p == "body_start" || p == "body_end" || p == "content_before" || p == "content_after" || p == "shortcode"
+      return true
+    end
+    return false
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def live_meta_path(slug)
+    return self.snippets_dir() + "/" + slug + ".json"
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def live_code_path(slug, kind)
+    return self.snippets_dir() + "/" + slug + "." + self.kind_ext(kind)
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def revision_dir(slug, rev)
+    return self.revisions_root() + "/" + slug + "/" + to_s(rev)
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def revision_meta_path(slug, rev)
+    return self.revision_dir(slug, rev) + "/meta.json"
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def revision_code_path(slug, rev, kind)
+    return self.revision_dir(slug, rev) + "/" + slug + "." + self.kind_ext(kind)
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def read_meta_file(path)
+    return u_read_json(path)
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def read_text_file(path)
+    if path_kind(path) != "file"
+      return nil
+    end
+    return read_file_optional(path)
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def log_error(msg)
+    @store.ensure_dir(@store.root() + "/state")
+    line = to_s(time_now()) + " " + u_sanitize_line(msg) + "\n"
+    append_file(@store.root() + "/state/snippet_errors.log", line)
+    return true
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def safe_mode
+    if env("STUECK_SAFE_MODE") == "1"
+      return true
+    end
+    p = @store.root() + "/state/safe_mode"
+    if path_kind(p) == "file"
+      t = read_file_optional(p)
+      if t != nil && str_trim(t) == "1"
+        return true
+      end
+    end
+    return false
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def set_safe_mode(enabled)
+    require enabled_bool: enabled == true || enabled == false
+    @store.ensure_dir(@store.root() + "/state")
+    val = "0\n"
+    if enabled == true
+      val = "1\n"
+    end
+    atomic_write_file(@store.root() + "/state/safe_mode", val, 420)
+    @store.audit("safe_mode", str_trim(val))
+    return self.safe_mode()
+  ensure
+    result == true || result == false
+  end
+
+  # ---- validation -------------------------------------------------
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def css_balanced(code)
+    depth = 0
+    i = 0
+    n = code.length
+    quote = 0
+    comment = false
+    while i < n
+      c = ord(code[i])
+      if comment
+        if c == 42 && i + 1 < n && ord(code[i + 1]) == 47
+          comment = false
+          i += 1
+        end
+      elsif quote != 0
+        if c == 92
+          i += 1
+        elsif c == quote
+          quote = 0
+        end
+      else
+        if c == 47 && i + 1 < n && ord(code[i + 1]) == 42
+          comment = true
+          i += 1
+        elsif c == 34 || c == 39
+          quote = c
+        elsif c == 123
+          depth += 1
+        elsif c == 125
+          depth -= 1
+          if depth < 0
+            return false
+          end
+        end
+      end
+      i += 1
+    end
+    if quote != 0 || comment
+      return false
+    end
+    return depth == 0
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def js_balanced(code)
+    paren = 0
+    brack = 0
+    brace = 0
+    i = 0
+    n = code.length
+    quote = 0
+    comment_line = false
+    comment_block = false
+    while i < n
+      c = ord(code[i])
+      nxt = 0
+      if i + 1 < n
+        nxt = ord(code[i + 1])
+      end
+      if comment_line
+        if c == 10
+          comment_line = false
+        end
+      elsif comment_block
+        if c == 42 && nxt == 47
+          comment_block = false
+          i += 1
+        end
+      elsif quote != 0
+        if c == 92
+          i += 1
+        elsif c == quote
+          quote = 0
+        end
+      else
+        if c == 47 && nxt == 47
+          comment_line = true
+          i += 1
+        elsif c == 47 && nxt == 42
+          comment_block = true
+          i += 1
+        elsif c == 34 || c == 39 || c == 96
+          quote = c
+        elsif c == 40
+          paren += 1
+        elsif c == 41
+          paren -= 1
+          if paren < 0
+            return false
+          end
+        elsif c == 91
+          brack += 1
+        elsif c == 93
+          brack -= 1
+          if brack < 0
+            return false
+          end
+        elsif c == 123
+          brace += 1
+        elsif c == 125
+          brace -= 1
+          if brace < 0
+            return false
+          end
+        end
+      end
+      i += 1
+    end
+    if quote != 0 || comment_block
+      return false
+    end
+    return paren == 0 && brack == 0 && brace == 0
+  end
+
+  # Valide le document (champs + code + smoke tests). Retourne
+  # {"ok": bool, "errors": [...], "warnings": [...]}.
+  # contract: not expressible (document JSON non fiable)
+  def validate_snippet(doc)
+    errors = []
+    warnings = []
+    if doc == nil || value_type(doc) != "hash"
+      errors.push("document JSON objet attendu")
+      return {"ok" => false, "errors" => errors, "warnings" => warnings}
+    end
+    slug = u_hget(doc, "slug")
+    if slug == nil || value_type(slug) != "string" || !self.u_valid_slug(slug)
+      errors.push("slug invalide (attendu [a-z0-9-]{1,64})")
+    end
+    title = u_hget(doc, "title")
+    if title == nil || value_type(title) != "string" || title == ""
+      errors.push("title requis")
+    elsif title.length > @max_title_len
+      errors.push("title trop long (max " + to_s(@max_title_len) + ")")
+    end
+    desc = u_hget(doc, "description")
+    if desc != nil && value_type(desc) != "string"
+      errors.push("description doit etre une chaine")
+    elsif desc != nil && desc.length > @max_description_len
+      errors.push("description trop longue")
+    end
+    kind = u_hget(doc, "kind")
+    if kind == nil || value_type(kind) != "string"
+      errors.push("kind requis (html/css/js)")
+    elsif kind == "nina"
+      errors.push("nina snippets desactives (gate M3.4 non leve)")
+    elsif !self.valid_kind(kind)
+      errors.push("kind invalide (html/css/js)")
+    end
+    placement = u_hget(doc, "placement")
+    if placement == nil || value_type(placement) != "string" || !self.valid_placement(placement)
+      errors.push("placement invalide")
+    end
+    prio = u_hget(doc, "priority")
+    if prio != nil
+      if value_type(prio) != "integer" || prio < @min_priority || prio > @max_priority
+        errors.push("priority doit etre un entier " + to_s(@min_priority) + ".." + to_s(@max_priority))
+      end
+    end
+    av = u_hget(doc, "active")
+    if av != nil && value_type(av) != "boolean"
+      errors.push("active doit etre un booleen")
+    end
+    cond = u_hget(doc, "conditions")
+    if cond != nil
+      if value_type(cond) != "hash"
+        errors.push("conditions doit etre un objet")
+      else
+        mode = u_hget(cond, "mode")
+        ma = u_hget(cond, "match_all")
+        many = u_hget(cond, "match_any")
+        if mode != nil && value_type(mode) != "string"
+          errors.push("conditions.mode doit etre all ou any")
+        elsif mode != nil && mode != "all" && mode != "any"
+          errors.push("conditions.mode doit etre all ou any")
+        end
+        if ma != nil && value_type(ma) != "boolean"
+          errors.push("conditions.match_all doit etre un booleen")
+        end
+        if many != nil && value_type(many) != "boolean"
+          errors.push("conditions.match_any doit etre un booleen")
+        end
+        rules = u_hget(cond, "rules")
+        if rules != nil
+          if value_type(rules) != "array"
+            errors.push("conditions.rules doit etre un tableau")
+          else
+            if rules.length > @max_rules
+              errors.push("conditions.rules: max " + to_s(@max_rules) + " regles")
+            end
+            ri = 0
+            while ri < rules.length
+              rule = rules[ri]
+              if value_type(rule) != "hash"
+                errors.push("condition " + to_s(ri) + ": objet attendu")
+              else
+                rt = u_hget(rule, "type")
+                rv = u_hget(rule, "value")
+                if rt == nil || value_type(rt) != "string"
+                  errors.push("condition " + to_s(ri) + ": type requis")
+                elsif !self.valid_rule_type(rt)
+                  errors.push("condition " + to_s(ri) + ": type inconnu")
+                end
+                if rv == nil || value_type(rv) != "string" || rv == ""
+                  errors.push("condition " + to_s(ri) + ": value requis")
+                elsif rv.length > 512
+                  errors.push("condition " + to_s(ri) + ": value trop long")
+                elsif rt == "auth" && rv != "admin" && rv != "anonymous"
+                  errors.push("condition " + to_s(ri) + ": auth doit etre admin ou anonymous")
+                end
+              end
+              ri += 1
+            end
+          end
+        end
+      end
+    end
+    code = u_hget(doc, "code")
+    if code == nil || value_type(code) != "string"
+      errors.push("code requis (chaine)")
+    else
+      if code.length > @max_code_bytes
+        errors.push("code trop long (max " + to_s(@max_code_bytes) + " octets)")
+      end
+      if kind == "css"
+        if !self.css_balanced(code)
+          errors.push("css: accolades non equilibrees")
+        end
+      elsif kind == "js"
+        if !self.js_balanced(code)
+          errors.push("js: delimiteurs non equilibres")
+        end
+      elsif kind == "html"
+        if str_index_of(code, "<script") >= 0
+          warnings.push("html: balise <script> dans un snippet html (preferer kind js)")
+        end
+        if str_index_of(code, "<script") >= 0 && str_index_of(code, "</script") < 0
+          warnings.push("html: balise <script> non fermee")
+        end
+      end
+    end
+    ok = errors.length == 0
+    return {"ok" => ok, "errors" => errors, "warnings" => warnings}
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def valid_rule_type(t)
+    if t == "path_equals" || t == "path_prefix" || t == "path_glob" || t == "page_slug" || t == "auth" || t == "query_has"
+      return true
+    end
+    return false
+  end
+
+  # ---- conditions -------------------------------------------------
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def glob_match(pattern, text)
+    require args_not_nil: pattern != nil && text != nil
+    pi = 0
+    ti = 0
+    star = -1
+    mark = 0
+    plen = pattern.length
+    tlen = text.length
+    while ti < tlen
+      if pi < plen && (pattern[pi] == "?" || pattern[pi] == text[ti])
+        pi += 1
+        ti += 1
+      elsif pi < plen && pattern[pi] == "*"
+        star = pi
+        mark = ti
+        pi += 1
+      elsif star >= 0
+        pi = star + 1
+        mark += 1
+        ti = mark
+      else
+        return false
+      end
+    end
+    while pi < plen && pattern[pi] == "*"
+      pi += 1
+    end
+    return pi == plen
+  ensure
+    result == true || result == false
+  end
+
+  # Vérifie si query brute contient la clé (décodée), même vide.
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def query_has(raw, name)
+    if raw == nil || value_type(raw) != "string" || raw == ""
+      return false
+    end
+    pairs = raw.split("&")
+    i = 0
+    while i < pairs.length
+      pair = pairs[i]
+      idx = str_index_of(pair, "=")
+      k = pair
+      if idx >= 0
+        k = u_sub(pair, 0, idx)
+      end
+      if url_decode(k) == name
+        return true
+      end
+      i += 1
+    end
+    return false
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def rule_matches(rule, ctx)
+    if rule == nil || value_type(rule) != "hash" || ctx == nil
+      return false
+    end
+    rt = u_str(rule, "type")
+    rv = u_str(rule, "value")
+    if rt == "path_equals"
+      return u_str(ctx, "path") == rv
+    end
+    if rt == "path_prefix"
+      return str_starts_with(u_str(ctx, "path"), rv)
+    end
+    if rt == "path_glob"
+      return self.glob_match(rv, u_str(ctx, "path"))
+    end
+    if rt == "page_slug"
+      return u_str(ctx, "slug") == rv
+    end
+    if rt == "auth"
+      return u_str(ctx, "auth") == rv
+    end
+    if rt == "query_has"
+      return self.query_has(u_str(ctx, "query"), rv)
+    end
+    return false
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def conditions_match(meta, ctx)
+    cond = u_hget(meta, "conditions")
+    if cond == nil
+      return true
+    end
+    if value_type(cond) != "hash"
+      return false
+    end
+    rules = u_hget(cond, "rules")
+    if rules == nil || value_type(rules) != "array" || rules.length == 0
+      return true
+    end
+    mode = u_str(cond, "mode")
+    if mode == ""
+      mode = "all"
+      ma = u_hget(cond, "match_all")
+      if ma != nil && ma == false
+        mode = "any"
+      end
+      many = u_hget(cond, "match_any")
+      if many != nil && many == true
+        mode = "any"
+      end
+    end
+    if mode == "any"
+      i = 0
+      while i < rules.length
+        if self.rule_matches(rules[i], ctx)
+          return true
+        end
+        i += 1
+      end
+      return false
+    end
+    i = 0
+    while i < rules.length
+      if !self.rule_matches(rules[i], ctx)
+        return false
+      end
+      i += 1
+    end
+    return true
+  end
+
+  # ---- CRUD / revisions ------------------------------------------
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def next_rev_for(slug)
+    if !self.u_valid_slug(slug)
+      return 1
+    end
+    dir = self.revisions_root() + "/" + slug
+    if path_kind(dir) != "dir"
+      return 1
+    end
+    names = list_dir(dir)
+    max = 0
+    i = 0
+    while i < names.length
+      n = names[i]
+      if self.u_digits(n)
+        v = n.to_i()
+        if v > max
+          max = v
+        end
+      end
+      i += 1
+    end
+    return max + 1
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def u_digits(s)
+    if s == nil || value_type(s) != "string" || s == ""
+      return false
+    end
+    i = 0
+    while i < s.length
+      c = ord(s[i])
+      if c < 48 || c > 57
+        return false
+      end
+      i += 1
+    end
+    return true
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def get_live_meta(slug)
+    if !self.u_valid_slug(slug)
+      return nil
+    end
+    return self.read_meta_file(self.live_meta_path(slug))
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def get_live_code(slug)
+    meta = self.get_live_meta(slug)
+    if meta == nil
+      return nil
+    end
+    return self.read_text_file(self.live_code_path(slug, u_str(meta, "kind")))
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def list_live
+    dir = self.snippets_dir()
+    if path_kind(dir) != "dir"
+      return []
+    end
+    names = list_dir(dir)
+    slugs = []
+    i = 0
+    while i < names.length
+      n = names[i]
+      if str_ends_with(n, ".json")
+        slug = u_sub(n, 0, n.length - 5)
+        if self.u_valid_slug(slug)
+          slugs.push(slug)
+        end
+      end
+      i += 1
+    end
+    slugs = u_sort_strings(slugs)
+    out = []
+    i = 0
+    while i < slugs.length
+      meta = self.read_meta_file(self.live_meta_path(slugs[i]))
+      if meta != nil && value_type(meta) == "hash"
+        out.push(meta)
+      end
+      i += 1
+    end
+    return out
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def get_snippet(slug)
+    if !self.u_valid_slug(slug)
+      return nil
+    end
+    meta = self.get_live_meta(slug)
+    if meta == nil
+      return nil
+    end
+    code = self.get_live_code(slug)
+    if code == nil
+      return nil
+    end
+    return {"meta" => meta, "code" => code}
+  end
+
+  # Enregistre (création/édition) : valide, écrit révision puis live.
+  # Retourne {"ok":true,"meta":...,"validation":...} ou
+  # {"ok":false,"errors":[...],"warnings":[...]}.
+  # contract: not expressible (payload JSON non fiable)
+  def save_snippet(doc, author)
+    val = self.validate_snippet(doc)
+    if val["ok"] != true
+      self.log_error("save rejected: " + str_join(val["errors"], "; "))
+      return {"ok" => false, "errors" => val["errors"], "warnings" => val["warnings"]}
+    end
+    self.ensure_dirs()
+    slug = u_str(doc, "slug")
+    title = u_str(doc, "title")
+    desc = u_str(doc, "description")
+    kind = u_str(doc, "kind")
+    placement = u_str(doc, "placement")
+    code = u_str(doc, "code")
+    prio = u_int(doc, "priority")
+    if u_hget(doc, "priority") == nil
+      prio = 10
+    end
+    active = true
+    av = u_hget(doc, "active")
+    if av != nil && value_type(av) == "boolean"
+      active = av
+    end
+    cond = u_hget(doc, "conditions")
+    if cond == nil
+      cond = {}
+    end
+    old_meta = self.get_live_meta(slug)
+    created = time_now()
+    if old_meta != nil
+      created = u_int(old_meta, "created_at")
+      if created <= 0
+        created = time_now()
+      end
+    end
+    rev = self.next_rev_for(slug)
+    now = time_now()
+    meta = {"slug" => slug, "title" => title, "description" => desc, "kind" => kind, "placement" => placement, "conditions" => cond, "priority" => prio, "active" => active, "author" => author, "revision" => rev, "source_hash" => sha256_hex(code), "created_at" => created, "updated_at" => now, "validation" => val}
+    rdir = self.revision_dir(slug, rev)
+    @store.ensure_dir(self.revisions_root())
+    @store.ensure_dir(self.revisions_root() + "/" + slug)
+    @store.ensure_dir(rdir)
+    atomic_write_file(self.revision_meta_path(slug, rev), json_stringify(meta) + "\n", 420)
+    atomic_write_file(self.revision_code_path(slug, rev, kind), code, 420)
+    if old_meta != nil && u_str(old_meta, "kind") != kind
+      oldp = self.live_code_path(slug, u_str(old_meta, "kind"))
+      if path_kind(oldp) == "file"
+        remove(oldp)
+      end
+    end
+    atomic_write_file(self.live_code_path(slug, kind), code, 420)
+    atomic_write_file(self.live_meta_path(slug), json_stringify(meta) + "\n", 420)
+    @store.audit("snippet_save", slug + " rev=" + to_s(rev) + " by=" + u_sanitize_line(author))
+    return {"ok" => true, "meta" => meta, "validation" => val}
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def toggle_snippet(slug, active)
+    if !self.u_valid_slug(slug)
+      return {"ok" => false, "error" => "bad_slug"}
+    end
+    meta = self.get_live_meta(slug)
+    if meta == nil
+      return {"ok" => false, "error" => "not_found"}
+    end
+    meta["active"] = active
+    meta["updated_at"] = time_now()
+    atomic_write_file(self.live_meta_path(slug), json_stringify(meta) + "\n", 420)
+    @store.audit("snippet_toggle", slug + " active=" + to_s(active))
+    return {"ok" => true, "meta" => meta}
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def delete_snippet(slug)
+    if !self.u_valid_slug(slug)
+      return {"ok" => false, "error" => "bad_slug"}
+    end
+    meta = self.get_live_meta(slug)
+    if meta == nil
+      return {"ok" => false, "error" => "not_found"}
+    end
+    p1 = self.live_meta_path(slug)
+    p2 = self.live_code_path(slug, u_str(meta, "kind"))
+    if path_kind(p2) == "file"
+      remove(p2)
+    end
+    if path_kind(p1) == "file"
+      remove(p1)
+    end
+    @store.audit("snippet_delete", slug)
+    return {"ok" => true, "slug" => slug}
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def revisions_list(slug)
+    if !self.u_valid_slug(slug)
+      return []
+    end
+    dir = self.revisions_root() + "/" + slug
+    if path_kind(dir) != "dir"
+      return []
+    end
+    names = list_dir(dir)
+    revs = []
+    i = 0
+    while i < names.length
+      if self.u_digits(names[i])
+        revs.push(names[i].to_i())
+      end
+      i += 1
+    end
+    # tri décroissant (révision la plus récente d'abord)
+    i = 1
+    while i < revs.length
+      cur = revs[i]
+      j = i - 1
+      while j >= 0 && revs[j] < cur
+        revs[j + 1] = revs[j]
+        j -= 1
+      end
+      revs[j + 1] = cur
+      i += 1
+    end
+    out = []
+    i = 0
+    while i < revs.length
+      r = revs[i]
+      meta = self.read_meta_file(self.revision_meta_path(slug, r))
+      if meta != nil
+        out.push(meta)
+      end
+      i += 1
+    end
+    return out
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def get_revision(slug, rev)
+    if !self.u_valid_slug(slug) || rev < 1
+      return nil
+    end
+    meta = self.read_meta_file(self.revision_meta_path(slug, rev))
+    if meta == nil
+      return nil
+    end
+    code = self.read_text_file(self.revision_code_path(slug, rev, u_str(meta, "kind")))
+    if code == nil
+      return nil
+    end
+    return {"meta" => meta, "code" => code}
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def diff_revisions(slug, a, b)
+    ra = self.get_revision(slug, a)
+    rb = self.get_revision(slug, b)
+    if ra == nil || rb == nil
+      return ""
+    end
+    la = u_str(ra, "code").split("\n")
+    lb = u_str(rb, "code").split("\n")
+    n = la.length
+    if lb.length > n
+      n = lb.length
+    end
+    out = "--- rev " + to_s(a) + "\n+++ rev " + to_s(b) + "\n"
+    i = 0
+    while i < n
+      oa = ""
+      ob = ""
+      if i < la.length
+        oa = la[i]
+      end
+      if i < lb.length
+        ob = lb[i]
+      end
+      if oa == ob
+        out += " " + oa + "\n"
+      else
+        if i < la.length
+          out += "-" + oa + "\n"
+        end
+        if i < lb.length
+          out += "+" + ob + "\n"
+        end
+      end
+      i += 1
+    end
+    return out
+  end
+
+  # Restaure une révision : crée une nouvelle révision avec le contenu
+  # restauré, active conservée (ou true si snippet supprimé).
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def restore_revision(slug, rev, author)
+    if !self.u_valid_slug(slug)
+      return {"ok" => false, "error" => "bad_slug", "status" => 400}
+    end
+    prev = self.get_revision(slug, rev)
+    if prev == nil
+      return {"ok" => false, "error" => "revision_not_found", "status" => 404}
+    end
+    m = prev["meta"]
+    live = self.get_live_meta(slug)
+    doc = {"slug" => slug, "title" => u_str(m, "title"), "description" => u_str(m, "description"), "kind" => u_str(m, "kind"), "placement" => u_str(m, "placement"), "conditions" => u_hget(m, "conditions"), "priority" => u_int(m, "priority"), "code" => u_str(prev, "code")}
+    active = true
+    if live != nil && u_hget(live, "active") != nil
+      active = u_hget(live, "active")
+    end
+    doc["active"] = active
+    return self.save_snippet(doc, author)
+  end
+
+  # ---- import / export -------------------------------------------
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def export_bundle
+    self.ensure_dirs()
+    metas = self.list_live()
+    items = []
+    i = 0
+    while i < metas.length
+      m = metas[i]
+      slug = u_str(m, "slug")
+      sn = self.get_snippet(slug)
+      if sn != nil
+        items.push({"meta" => m, "code" => u_str(sn, "code")})
+      end
+      i += 1
+    end
+    return {"ok" => true, "version" => 1, "exported_at" => time_now(), "snippets" => items}
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def import_bundle(bundle, author)
+    if bundle == nil || value_type(bundle) != "hash"
+      return {"ok" => false, "error" => "bad_bundle", "status" => 400}
+    end
+    items = u_hget(bundle, "snippets")
+    if items == nil || value_type(items) != "array"
+      return {"ok" => false, "error" => "bad_bundle", "status" => 400}
+    end
+    results = []
+    errors = []
+    i = 0
+    while i < items.length
+      it = items[i]
+      if it == nil || value_type(it) != "hash"
+        errors.push("item " + to_s(i) + ": objet attendu")
+      else
+        m = u_hget(it, "meta")
+        if m == nil || value_type(m) != "hash"
+          errors.push("item " + to_s(i) + ": meta requis")
+        else
+          doc = {"slug" => u_str(m, "slug"), "title" => u_str(m, "title"), "description" => u_str(m, "description"), "kind" => u_str(m, "kind"), "placement" => u_str(m, "placement"), "conditions" => u_hget(m, "conditions"), "priority" => u_int(m, "priority"), "code" => u_str(it, "code")}
+          act = u_hget(m, "active")
+          if act != nil && value_type(act) == "boolean"
+            doc["active"] = act
+          end
+          res = self.save_snippet(doc, author)
+          if res["ok"] == true
+            results.push({"slug" => u_str(m, "slug"), "ok" => true})
+          else
+            errors.push("item " + to_s(i) + " (" + u_str(m, "slug") + "): " + str_join(res["errors"], "; "))
+          end
+        end
+      end
+      i += 1
+    end
+    return {"ok" => true, "imported" => results, "errors" => errors, "imported_count" => results.length}
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def errors_text
+    p = @store.root() + "/state/snippet_errors.log"
+    if path_kind(p) != "file"
+      return ""
+    end
+    t = read_file_optional(p)
+    if t == nil
+      return ""
+    end
+    return t
+  end
+
+  # ---- resolution / rendu ----------------------------------------
+
+  # Retourne les snippets actifs dont les conditions matchent ctx, triés
+  # par priorité décroissante puis slug croissant. Safe mode -> [].
+  # contract: not expressible (ctx HTTP non fiable)
+  def matched(ctx)
+    if self.safe_mode()
+      return []
+    end
+    metas = self.list_live()
+    out = []
+    i = 0
+    while i < metas.length
+      m = metas[i]
+      if u_hget(m, "active") == true
+        if self.conditions_match(m, ctx)
+          slug = u_str(m, "slug")
+          code = self.read_text_file(self.live_code_path(slug, u_str(m, "kind")))
+          if code != nil
+            out.push({"meta" => m, "code" => code})
+          end
+        end
+      end
+      i += 1
+    end
+    # tri priorité décroissante, puis slug croissant
+    i = 1
+    while i < out.length
+      cur = out[i]
+      cm = cur["meta"]
+      cprio = u_int(cm, "priority")
+      cslug = u_str(cm, "slug")
+      j = i - 1
+      while j >= 0
+        jm = out[j]["meta"]
+        jprio = u_int(jm, "priority")
+        jslug = u_str(jm, "slug")
+        move = false
+        if jprio < cprio
+          move = true
+        elsif jprio == cprio && self.u_lt(cslug, jslug)
+          move = true
+        end
+        if !move
+          break
+        end
+        out[j + 1] = out[j]
+        j -= 1
+      end
+      out[j + 1] = cur
+      i += 1
+    end
+    return out
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def fragment_for(sn)
+    require snippet_present: sn != nil
+    m = sn["meta"]
+    code = u_str(sn, "code")
+    kind = u_str(m, "kind")
+    slug = u_str(m, "slug")
+    if kind == "css"
+      return "<style data-stueck-snippet=\"" + u_escape(slug) + "\">\n" + code + "\n</style>\n"
+    end
+    if kind == "js"
+      return "<script data-stueck-snippet=\"" + u_escape(slug) + "\">\n" + code + "\n</script>\n"
+    end
+    return code
+  ensure
+    result != nil
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def fragments(matched_list)
+    require matched_list_not_nil: matched_list != nil
+    f = {"head" => "", "body_start" => "", "body_end" => "", "content_before" => "", "content_after" => "", "shortcodes" => {}}
+    i = 0
+    while i < matched_list.length
+      sn = matched_list[i]
+      m = sn["meta"]
+      place = u_str(m, "placement")
+      frag = self.fragment_for(sn)
+      if place == "head" || place == "body_start" || place == "body_end" || place == "content_before" || place == "content_after"
+        f[place] = f[place] + frag
+      elsif place == "shortcode"
+        f["shortcodes"][u_str(m, "slug")] = frag
+      end
+      i += 1
+    end
+    return f
+  ensure
+    result != nil
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def apply_shortcodes(text, frag)
+    require args_not_nil: text != nil && frag != nil
+    if text == nil || text == ""
+      return ""
+    end
+    sc = frag["shortcodes"]
+    if sc == nil || value_type(sc) != "hash"
+      return text
+    end
+    out = ""
+    pos = 0
+    n = text.length
+    while pos < n
+      rest = u_sub(text, pos, n - pos)
+      i = str_index_of(rest, "[[stueck:")
+      if i < 0
+        out += rest
+        pos = n
+      else
+        out += u_sub(rest, 0, i)
+        tail = u_sub(rest, i + 9, rest.length - i - 9)
+        j = str_index_of(tail, "]]")
+        if j < 0
+          out += u_sub(rest, i, rest.length - i)
+          pos = n
+        else
+          slug = u_sub(tail, 0, j)
+          rep = u_hget(sc, slug)
+          if rep != nil && value_type(rep) == "string"
+            out += rep
+          else
+            out += u_sub(rest, i, 9 + j + 2)
+          end
+          pos = pos + i + 9 + j + 2
+        end
+      end
+    end
+    return out
+  ensure
+    result != nil
+  end
+
+  # contract: not expressible (snippet/validation/rendu; entrées JSON/HTTP non fiables, vérifications dans le corps)
+  def debug_match(ctx, matched_list)
+    out = []
+    i = 0
+    while i < matched_list.length
+      m = matched_list[i]["meta"]
+      out.push({"slug" => u_str(m, "slug"), "kind" => u_str(m, "kind"), "placement" => u_str(m, "placement"), "priority" => u_int(m, "priority")})
+      i += 1
+    end
+    return out
+  end
+end

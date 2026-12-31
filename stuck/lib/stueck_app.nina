@@ -217,12 +217,23 @@ class StueckApp < RegalApp
   end
 
   # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
+  def page_ctx(sreq, slug)
+    auth = "anonymous"
+    sess = @auth.session_from_request(sreq)
+    if sess != nil
+      auth = "admin"
+    end
+    return {"slug" => slug, "path" => sreq.path(), "query" => sreq.query(), "auth" => auth, "params" => {}}
+  end
+
+  # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
   def route_page(sreq, slug)
     allowed = ["GET"]
     if !self.method_allowed(sreq, allowed)
       return self.method_not_allowed(sreq, allowed)
     end
-    return self.page_response(sreq, @pages.render_live(slug))
+    ctx = self.page_ctx(sreq, slug)
+    return self.page_response(sreq, @pages.render_live(slug, ctx))
   end
 
   # contract: not expressible (route HTTP non fiable; validation et mapping statuts dans le corps)
@@ -385,6 +396,134 @@ class StueckApp < RegalApp
       doc = sreq.json_body()
       return @admin.api_preview(doc)
     end
+    if path == "/admin/api/safe-mode"
+      if method == "GET"
+        return @admin.api_safe_mode_get()
+      end
+      if method == "POST"
+        doc = sreq.json_body()
+        return @admin.api_safe_mode_set(doc)
+      end
+      return self.api_method_not_allowed(sreq, ["GET", "POST"])
+    end
+    if path == "/admin/api/snippets"
+      if method == "GET"
+        return @admin.api_snippets_list()
+      end
+      if method == "POST"
+        doc = sreq.json_body()
+        return @admin.api_snippet_save(doc, user)
+      end
+      return self.api_method_not_allowed(sreq, ["GET", "POST"])
+    end
+    if path == "/admin/api/snippets/export"
+      if method != "GET"
+        return self.api_method_not_allowed(sreq, ["GET"])
+      end
+      return @admin.api_snippets_export()
+    end
+    if path == "/admin/api/snippets/import"
+      if method != "POST"
+        return self.api_method_not_allowed(sreq, ["POST"])
+      end
+      bundle = sreq.json_body()
+      return @admin.api_snippets_import(bundle, user)
+    end
+    if path == "/admin/api/snippets/errors"
+      if method != "GET"
+        return self.api_method_not_allowed(sreq, ["GET"])
+      end
+      return @admin.api_snippets_errors()
+    end
+    if path == "/admin/api/snippets/debug"
+      if method != "GET"
+        return self.api_method_not_allowed(sreq, ["GET"])
+      end
+      q = sreq.query()
+      dpath = @util.u_param(q, "path")
+      if dpath == ""
+        dpath = "/"
+      end
+      dslug = @util.u_param(q, "slug")
+      dauth = @util.u_param(q, "auth")
+      if dauth == ""
+        dauth = "anonymous"
+      end
+      dquery = @util.u_param(q, "q")
+      dctx = {"slug" => dslug, "path" => dpath, "query" => dquery, "auth" => dauth, "params" => {}}
+      return @admin.api_snippet_debug(dctx)
+    end
+    if path == "/admin/api/snippets/preview"
+      if method != "POST"
+        return self.api_method_not_allowed(sreq, ["POST"])
+      end
+      doc = sreq.json_body()
+      return @admin.api_snippet_preview(doc)
+    end
+    if str_starts_with(path, "/admin/api/snippets/")
+      rest = @util.u_sub(path, 20, path.length - 20)
+      if rest == ""
+        return @admin.u_api_error(404, "not_found")
+      end
+      if str_ends_with(rest, "/toggle")
+        if method != "POST"
+          return self.api_method_not_allowed(sreq, ["POST"])
+        end
+        slug = @util.u_sub(rest, 0, rest.length - 7)
+        doc = sreq.json_body()
+        return @admin.api_snippet_toggle(slug, doc)
+      end
+      if str_ends_with(rest, "/restore")
+        if method != "POST"
+          return self.api_method_not_allowed(sreq, ["POST"])
+        end
+        slug = @util.u_sub(rest, 0, rest.length - 8)
+        doc = sreq.json_body()
+        return @admin.api_snippet_restore(slug, doc, user)
+      end
+      if str_ends_with(rest, "/revisions")
+        if method != "GET"
+          return self.api_method_not_allowed(sreq, ["GET"])
+        end
+        slug = @util.u_sub(rest, 0, rest.length - 10)
+        return @admin.api_snippet_revisions(slug)
+      end
+      ridx = str_index_of(rest, "/revisions/")
+      if ridx >= 0
+        if method != "GET"
+          return self.api_method_not_allowed(sreq, ["GET"])
+        end
+        slug = @util.u_sub(rest, 0, ridx)
+        revs = @util.u_sub(rest, ridx + 11, rest.length - ridx - 11)
+        if !@util.u_digits(revs)
+          return @admin.u_api_error(400, "bad_rev")
+        end
+        return @admin.api_snippet_revision(slug, revs.to_i())
+      end
+      if str_ends_with(rest, "/diff")
+        if method != "GET"
+          return self.api_method_not_allowed(sreq, ["GET"])
+        end
+        slug = @util.u_sub(rest, 0, rest.length - 5)
+        q = sreq.query()
+        fs = @util.u_param(q, "from")
+        ts = @util.u_param(q, "to")
+        if !@util.u_digits(fs) || !@util.u_digits(ts)
+          return @admin.u_api_error(400, "bad_args")
+        end
+        return @admin.api_snippet_diff(slug, fs.to_i(), ts.to_i())
+      end
+      if str_index_of(rest, "/") < 0
+        if method == "DELETE"
+          return @admin.api_snippet_delete(rest)
+        end
+        if method == "GET"
+          return @admin.api_snippet_get(rest)
+        end
+        return self.api_method_not_allowed(sreq, ["GET", "DELETE"])
+      end
+      return @admin.u_api_error(404, "not_found")
+    end
     if str_starts_with(path, "/admin/api/pages/")
       rest = @util.u_sub(path, 17, path.length - 17)
       if rest == ""
@@ -500,7 +639,12 @@ class StueckApp < RegalApp
     if rel != expected && rel != "/" + slug
       return self.preview_error("Preview path not allowed")
     end
-    rendered = @pages.render_preview(slug)
+    ppath = "/"
+    if slug != @pages.home_slug()
+      ppath = "/" + slug
+    end
+    pctx = {"slug" => slug, "path" => ppath, "query" => sreq.query(), "auth" => "anonymous", "params" => {}}
+    rendered = @pages.render_preview(slug, pctx)
     h = [["Content-Type", "text/html; charset=utf-8"], ["Cache-Control", "no-store"], ["X-Robots-Tag", "noindex"], ["Content-Security-Policy", "default-src 'self'; style-src 'self'; img-src 'self'; frame-ancestors 'self'; sandbox"]]
     return {"status" => rendered["status"], "headers" => h, "body" => rendered["html"]}
   end
@@ -531,13 +675,13 @@ class StueckApp < RegalApp
       return self.route_page(sreq, @pages.home_slug())
     end
     if str_index_of(path, "/") < 0 || path.length < 2
-      return self.page_response(sreq, @pages.not_found())
+      return self.page_response(sreq, @pages.not_found(self.page_ctx(sreq, "")))
     end
     slug = @util.u_sub(path, 1, path.length - 1)
     if @util.u_valid_slug(slug)
       return self.route_page(sreq, slug)
     end
-    return self.page_response(sreq, @pages.not_found())
+    return self.page_response(sreq, @pages.not_found(self.page_ctx(sreq, "")))
   end
 
   # Un acteur par connexion ; lit les requêtes en boucle keep-alive.

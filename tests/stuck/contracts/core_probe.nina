@@ -3,6 +3,7 @@
 require "stuck/lib/stueck_util.nina"
 require "stuck/lib/stueck_request.nina"
 require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_snippets.nina"
 require "stuck/lib/stueck_pages.nina"
 require "stuck/lib/stueck_auth.nina"
 
@@ -15,6 +16,6 @@ puts(u.u_param("user=alice&p=a%20b", "p"))
 st = StueckStore.new("tmp/stuck_test/contracts_site")
 st.init_store()
 pg = StueckPages.new(st)
-rendered = pg.render_live("hello")
+rendered = pg.render_live("hello", {"slug" => "hello", "path" => "/hello", "query" => "", "auth" => "anonymous"})
 puts(to_s(rendered["status"]))
 puts(sha256_hex(rendered["html"]))

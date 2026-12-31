@@ -91,6 +91,23 @@ class StueckUtil
     return true
   end
 
+  # Chaîne de chiffres décimaux non vide.
+  # contract: not expressible (validation d'une chaîne arbitraire)
+  def u_digits(s)
+    if s == nil || value_type(s) != "string" || s == ""
+      return false
+    end
+    i = 0
+    while i < s.length
+      c = ord(s[i])
+      if c < 48 || c > 57
+        return false
+      end
+      i += 1
+    end
+    return true
+  end
+
   # Hash lookup tolérant (h nil -> nil).
   # contract: not expressible (helper pur sans invariant interne exprimable dans la whitelist; bornes/vérifications dans le corps)
   def u_hget(h, key)

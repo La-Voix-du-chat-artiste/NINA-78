@@ -2,12 +2,14 @@
 
 class StueckPages < StueckUtil
   invariant store_present: @store != nil
+  invariant snippets_present: @snippets != nil
   invariant max_title_positive: @max_title_len > 0
   invariant max_content_positive: @max_content_bytes > 0
 
   # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
   def initialize(store)
     @store = store
+    @snippets = StueckSnippets.new(store)
     @max_title_len = 200
     @max_content_bytes = 1048576
   end
@@ -135,21 +137,44 @@ class StueckPages < StueckUtil
   end
 
   # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
-  def fill_layout(layout, title, meta_markup, content)
-    out = layout
-    out = str_replace(out, "{{title}}", u_escape(title))
-    out = str_replace(out, "{{meta}}", meta_markup)
-    out = str_replace(out, "{{snippets_head}}", "")
-    out = str_replace(out, "{{body_start}}", "")
-    out = str_replace(out, "{{content_before}}", "")
-    out = str_replace(out, "{{content}}", content)
-    out = str_replace(out, "{{content_after}}", "")
-    out = str_replace(out, "{{snippets_body_end}}", "")
+  def fill_layout(layout, title, meta_markup, content, frag)
+    require args_not_nil: layout != nil && title != nil && meta_markup != nil && content != nil && frag != nil
+    values = {"title" => u_escape(title), "meta" => meta_markup, "content" => content, "snippets_head" => u_str(frag, "head"), "body_start" => u_str(frag, "body_start"), "content_before" => u_str(frag, "content_before"), "content_after" => u_str(frag, "content_after"), "snippets_body_end" => u_str(frag, "body_end")}
+    out = ""
+    pos = 0
+    n = layout.length
+    while pos < n
+      rest = u_sub(layout, pos, n - pos)
+      i = str_index_of(rest, "{{")
+      if i < 0
+        out += rest
+        pos = n
+      else
+        out += u_sub(rest, 0, i)
+        tail = u_sub(rest, i + 2, rest.length - i - 2)
+        j = str_index_of(tail, "}}")
+        if j < 0
+          out += u_sub(rest, i, rest.length - i)
+          pos = n
+        else
+          key = u_sub(tail, 0, j)
+          rep = u_hget(values, key)
+          if rep != nil && value_type(rep) == "string"
+            out += rep
+          else
+            out += u_sub(rest, i, 2 + j + 2)
+          end
+          pos = pos + i + 2 + j + 2
+        end
+      end
+    end
     return out
+  ensure
+    result != nil
   end
 
   # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
-  def render_with(slug, meta, content)
+  def render_with(slug, meta, content, ctx)
     require meta_present: meta != nil
     require slug_present: slug != nil
     cfg = self.config()
@@ -160,42 +185,50 @@ class StueckPages < StueckUtil
     if title == ""
       title = slug
     end
+    matched = @snippets.matched(ctx)
+    frag = @snippets.fragments(matched)
+    content2 = @snippets.apply_shortcodes(content, frag)
     layout = self.layout_for(u_str(meta, "template"))
+    layout = @snippets.apply_shortcodes(layout, frag)
     markup = self.meta_html(meta, slug)
-    html = self.fill_layout(layout, title, markup, content)
+    html = self.fill_layout(layout, title, markup, content2, frag)
     return html
   ensure
     result != nil
   end
 
   # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
-  def not_found
+  def not_found(ctx)
     layout = @store.snapshot_read_optional("templates/404.html")
     if layout == nil
       layout = self.layout_for("default")
     end
     content = "<h1>404</h1><p>Page not found.</p>"
+    matched = @snippets.matched(ctx)
+    frag = @snippets.fragments(matched)
+    content = @snippets.apply_shortcodes(content, frag)
+    layout = @snippets.apply_shortcodes(layout, frag)
     markup = "<meta name=\"robots\" content=\"noindex\">\n"
-    html = self.fill_layout(layout, "Not Found", markup, content)
+    html = self.fill_layout(layout, "Not Found", markup, content, frag)
     return {"status" => 404, "html" => html, "etag" => sha256_hex(html)}
   end
 
   # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
-  def render_live(slug)
+  def render_live(slug, ctx)
     require slug_present: slug != nil
     meta = self.page_meta(slug)
     if meta == nil
-      return self.not_found()
+      return self.not_found(ctx)
     end
     content = self.page_content(slug)
-    html = self.render_with(slug, meta, content)
+    html = self.render_with(slug, meta, content, ctx)
     return {"status" => 200, "html" => html, "etag" => sha256_hex(html)}
   ensure
     result != nil
   end
 
   # contract: not expressible (rendu HTML/templates et données snapshot; contenu vérifié dans le corps)
-  def render_preview(slug)
+  def render_preview(slug, ctx)
     meta = nil
     content = ""
     if @store.draft_exists(slug)
@@ -206,9 +239,9 @@ class StueckPages < StueckUtil
       content = self.page_content(slug)
     end
     if meta == nil
-      return self.not_found()
+      return self.not_found(ctx)
     end
-    html = self.render_with(slug, meta, content)
+    html = self.render_with(slug, meta, content, ctx)
     return {"status" => 200, "html" => html, "etag" => sha256_hex(html)}
   end
 
