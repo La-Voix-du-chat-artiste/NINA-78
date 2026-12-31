@@ -532,6 +532,73 @@ en NINA) : `420` = 0644, `384` = 0600, `493` = 0755, `448` = 0700.
 doivent faire leurs propres contrôles de préfixe/allowlist ; il subsiste
 une fenêtre TOCTOU documentée entre `realpath` et l'ouverture.
 
+### 10.5 Lecteur HTTP/1.x (M1 Stück, D3/S1.1)
+
+`http_read_request(fd, max_head, max_body, timeout_ms) -> Hash`
+
+Lit **une** requête HTTP/1.1 ou HTTP/1.0 sur un descripteur TCP (ou TLS
+actif via CP-82, `sp_tls_pending`/`sp_tls_read`). Lecture bloquante avec
+échéance globale `timeout_ms` (0..3600000 ms, 0 = essai immédiat).
+`max_head` 1..1048576 octets, `max_body` 0..`SP_MAX_STRING_BYTES`.
+Erreurs de type/plage d'arguments → `SP_ERR_TYPE` ; échec d'arène →
+`SP_ERR_OUT_OF_MEMORY`. **Toute entrée client invalide/trop grande est
+retournée comme Hash résultat, jamais comme diagnostic/crash.**
+
+Succès :
+
+```
+{"ok": true, "method": "POST", "target": "/admin/login?x=1",
+ "path": "/admin/login", "query": "x=1",
+ "version": "HTTP/1.1",
+ "headers": {"host": "...", "cookie": "a=1; b=2", ...},
+ "body": "octets binaires", "keep_alive": true}
+```
+
+- Ligne de requête stricte : `METHOD SP origin-form SP HTTP/1.x`, une
+  seule espace, méthode token RFC, cible commençant par `/` (l'absolute-
+  form et les contrôles → 400), version `HTTP/1.1` ou `HTTP/1.0`
+  (sinon 400). `target` est brut, `path`/`query` sont coupés au premier
+  `?` (pas de décodage pourcent ici).
+- En-têtes : lignes `Name: value` CRLF ; noms tokens convertis en
+  minuscules, valeurs trimées (SP/HTAB), contrôles refusés ; obs-fold
+  (` ` ou `\t` en début de ligne), nom invalide, ligne sans `:` ou
+  CRLF mal formé → 400. Doublons : **last-wins** (y compris `cookie`,
+  conservé brut). Limite de taille = `max_head` octets, terminateur
+  `\r\n\r\n` compris → sinon `too_large`/431.
+- `Content-Length` : chiffres décimaux uniquement ; négatif, non
+  numérique, débordement int64 ou valeurs dupliquées **conflictuelles**
+  → `bad_request`/400 ; valeurs dupliquées identiques tolérées.
+  `Content-Length > max_body` → `too_large`/413 (refus après en-têtes).
+- `Transfer-Encoding` (toute valeur) → `unsupported`/501 (MVP, pas de
+  chunked). Toute présence de `Expect` (y compris `100-continue`) →
+  `expectation_failed`/417.
+- Corps : lu exactement `Content-Length` octets (binaire-compris, par
+  blocs) ; EOF prématuré → `eof`/400.
+- `keep_alive` : HTTP/1.1 vrai sauf token `close` dans `Connection` ;
+  HTTP/1.0 faux sauf token `keep-alive` (tokens insensibles à la casse,
+  séparés par virgules).
+- La lecture des en-têtes se fait octet par octet (aucun sur-arrachage
+  de pipeline) ; le corps est lu sur exactement sa longueur.
+
+Erreurs (Hash, toujours avec `detail`) :
+
+| `error` | `status` | Cas |
+|---|---|---|
+| `eof` | 0 | connexion fermée avant tout octet |
+| `eof` | 400 | EOF au milieu des en-têtes ou du corps |
+| `bad_request` | 400 | requête/en-tête/Content-Length invalide ou conflictuel |
+| `timeout` | 408 | échéance `timeout_ms` dépassée |
+| `too_large` | 431 / 413 | en-têtes > `max_head` / corps > `max_body` |
+| `unsupported` | 501 | `Transfer-Encoding` présent (chunked non géré) |
+| `expectation_failed` | 417 | `Expect` présent |
+| `io_error` | 0 | erreur socket/horloge |
+
+Limites : ce builtin est **bloquant** (comme `tcp_read` par défaut) et
+n'est pas coopératif avec `--io=reactor` (les autres acteurs attendent
+pendant la lecture) ; le mode par défaut de Regal/Stück reste bloquant
+(un acteur par connexion). Pas de pipelining : les octets au-delà du
+corps ne sont pas lus.
+
 ## 11. REGAL : mini-framework web « Rack-like » (CP-31)
 
 Nouveau builtin String : `s.split(sep)` -> Array de String (séparateur

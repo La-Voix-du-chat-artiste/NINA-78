@@ -19,6 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "config.h"
 #include "eval.h"
@@ -599,6 +602,246 @@ static void test_fs_builtins(void)
     (void)system("rm -rf tmp/stuck_unit_fs");
 }
 
+/* ---------------------------------------------------------------- */
+/* http_read_request (M1 Stück, D3/S1.1)                             */
+/* ---------------------------------------------------------------- */
+
+static void run_http_case(const char *what, int max_head, int max_body,
+                          int timeout_ms, int nchunks,
+                          const char *const *chunks,
+                          const size_t *lens, int sleep_us,
+                          const char *expr)
+{
+    int sv[2];
+    pid_t pid;
+    int i;
+    char setup[256];
+    int status = 0;
+
+    ASSERT_TRUE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    pid = fork();
+    ASSERT_TRUE(pid >= 0);
+    if (pid == 0) {
+        (void)close(sv[0]);
+        for (i = 0; i < nchunks; i++) {
+            ssize_t w = write(sv[1], chunks[i], lens[i]);
+            size_t off = 0;
+
+            while (w > 0 && (size_t)w < lens[i]) {
+                off += (size_t)w;
+                w = write(sv[1], chunks[i] + off, lens[i] - off);
+            }
+            if (i + 1 < nchunks && sleep_us > 0) {
+                (void)usleep((useconds_t)sleep_us);
+            }
+        }
+        if (sleep_us > 0 && nchunks == 1) {
+            (void)usleep((useconds_t)sleep_us);
+        }
+        (void)close(sv[1]);
+        _exit(0);
+    }
+    (void)close(sv[1]);
+    snprintf(setup, sizeof(setup),
+             "r = http_read_request(%d, %d, %d, %d)\n", sv[0], max_head,
+             max_body, timeout_ms);
+    expect_true(what, setup, expr);
+    (void)close(sv[0]);
+    (void)waitpid(pid, &status, 0);
+}
+
+#define HTTP_CASE(what, chunks, lens, expr) \
+    run_http_case(what, 16384, 65536, 1000, \
+                  (int)(sizeof(chunks) / sizeof((chunks)[0])), chunks, \
+                  lens, 1000, expr)
+
+static void test_http_read_request(void)
+{
+    {
+        const char *chunks[] = {"GET /hello?x=1&y=2 HTTP/1.1\r\nHost: Ex.com"
+                                "\r\nX-Dup: a\r\nx-dup: b\r\nCookie: a=1; b=2"
+                                "\r\n\r\n"};
+        size_t lens[] = {sizeof("GET /hello?x=1&y=2 HTTP/1.1\r\nHost: Ex.com"
+                                "\r\nX-Dup: a\r\nx-dup: b\r\nCookie: a=1; b=2"
+                                "\r\n\r\n") - 1};
+
+        HTTP_CASE("http GET ok champs + en-tetes",
+                  chunks, lens,
+                  "r[\"ok\"] == true && r[\"method\"] == \"GET\" && "
+                  "r[\"target\"] == \"/hello?x=1&y=2\" && "
+                  "r[\"path\"] == \"/hello\" && r[\"query\"] == \"x=1&y=2\" && "
+                  "r[\"version\"] == \"HTTP/1.1\" && "
+                  "r[\"headers\"][\"host\"] == \"Ex.com\" && "
+                  "r[\"headers\"][\"x-dup\"] == \"b\" && "
+                  "r[\"headers\"][\"cookie\"] == \"a=1; b=2\" && "
+                  "r[\"body\"] == \"\" && r[\"keep_alive\"] == true");
+    }
+    {
+        const char *chunks[] = {"PO", "ST /x HTTP/1.1\r\nHo",
+                                "st: y\r\nContent-Length: 5\r\n\r\nhe",
+                                "llo"};
+        size_t lens[] = {
+            sizeof("PO") - 1,
+            sizeof("ST /x HTTP/1.1\r\nHo") - 1,
+            sizeof("st: y\r\nContent-Length: 5\r\n\r\nhe") - 1,
+            sizeof("llo") - 1
+        };
+
+        run_http_case("http POST fragmente + corps binaire", 16384, 65536,
+                      1000, 4, chunks, lens, 1000,
+                      "r[\"ok\"] == true && r[\"method\"] == \"POST\" && "
+                      "r[\"body\"] == \"hello\" && r[\"headers\"][\"host\"] == "
+                      "\"y\"");
+    }
+    {
+        const char *chunks[] = {"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe\0lo"};
+        size_t lens[] = {sizeof("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe\0lo") - 1};
+
+        run_http_case("http corps avec octet nul", 16384, 65536, 1000, 1,
+                      chunks, lens, 0,
+                      "r[\"ok\"] == true && r[\"body\"] == \"he\\0lo\"");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.1\r\nConnection: close\r\n\r\n"};
+        size_t lens[] = {sizeof("GET / HTTP/1.1\r\nConnection: close\r\n\r\n") - 1};
+
+        HTTP_CASE("http keep-alive close",
+                  chunks, lens, "r[\"ok\"] == true && r[\"keep_alive\"] == false");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"};
+        size_t lens[] = {sizeof("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n") - 1};
+
+        HTTP_CASE("http 1.0 keep-alive",
+                  chunks, lens, "r[\"ok\"] == true && r[\"keep_alive\"] == true");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.0\r\n\r\n"};
+        size_t lens[] = {sizeof("GET / HTTP/1.0\r\n\r\n") - 1};
+
+        HTTP_CASE("http 1.0 ferme par defaut",
+                  chunks, lens, "r[\"ok\"] == true && r[\"keep_alive\"] == false");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n"};
+        size_t lens[] = {sizeof("GET / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n") - 1};
+
+        HTTP_CASE("http Content-Length conflictuel",
+                  chunks, lens,
+                  "r[\"ok\"] == false && r[\"error\"] == \"bad_request\" && "
+                  "r[\"status\"] == 400");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n"};
+        size_t lens[] = {sizeof("GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") - 1};
+
+        HTTP_CASE("http Content-Length negatif",
+                  chunks, lens,
+                  "r[\"ok\"] == false && r[\"status\"] == 400");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.1\r\nContent-Length: 1x\r\n\r\n"};
+        size_t lens[] = {sizeof("GET / HTTP/1.1\r\nContent-Length: 1x\r\n\r\n") - 1};
+
+        HTTP_CASE("http Content-Length non numerique",
+                  chunks, lens,
+                  "r[\"ok\"] == false && r[\"status\"] == 400");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n"};
+        size_t lens[] = {sizeof("GET / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n") - 1};
+
+        HTTP_CASE("http Content-Length overflow",
+                  chunks, lens,
+                  "r[\"ok\"] == false && r[\"status\"] == 400");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n"};
+        size_t lens[] = {sizeof("GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n") - 1};
+
+        HTTP_CASE("http obs-fold refuse",
+                  chunks, lens,
+                  "r[\"ok\"] == false && r[\"status\"] == 400");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.1\r\nBad Name: x\r\n\r\n"};
+        size_t lens[] = {sizeof("GET / HTTP/1.1\r\nBad Name: x\r\n\r\n") - 1};
+
+        HTTP_CASE("http nom d'en-tete invalide",
+                  chunks, lens,
+                  "r[\"ok\"] == false && r[\"status\"] == 400");
+    }
+    {
+        const char *chunks[] = {"GET http://evil/ HTTP/1.1\r\n\r\n"};
+        size_t lens[] = {sizeof("GET http://evil/ HTTP/1.1\r\n\r\n") - 1};
+
+        HTTP_CASE("http absolute-form refuse",
+                  chunks, lens,
+                  "r[\"ok\"] == false && r[\"status\"] == 400");
+    }
+    {
+        const char *chunks[] = {"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"};
+        size_t lens[] = {sizeof("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") - 1};
+
+        HTTP_CASE("http chunked -> 501",
+                  chunks, lens,
+                  "r[\"ok\"] == false && r[\"error\"] == \"unsupported\" && "
+                  "r[\"status\"] == 501");
+    }
+    {
+        const char *chunks[] = {"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n"};
+        size_t lens[] = {sizeof("POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n") - 1};
+
+        HTTP_CASE("http Expect -> 417",
+                  chunks, lens,
+                  "r[\"ok\"] == false && r[\"status\"] == 417");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.1\r\nX-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n"};
+        size_t lens[] = {sizeof("GET / HTTP/1.1\r\nX-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n") - 1};
+
+        run_http_case("http en-tetes trop volumineux -> 431", 64, 65536, 1000,
+                      1, chunks, lens, 0,
+                      "r[\"ok\"] == false && r[\"error\"] == \"too_large\" && "
+                      "r[\"status\"] == 431");
+    }
+    {
+        const char *chunks[] = {"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\n"};
+        size_t lens[] = {sizeof("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\n") - 1};
+
+        run_http_case("http corps trop volumineux -> 413", 16384, 4, 1000,
+                      1, chunks, lens, 0,
+                      "r[\"ok\"] == false && r[\"error\"] == \"too_large\" && "
+                      "r[\"status\"] == 413");
+    }
+    {
+        const char *chunks[] = {"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe"};
+        size_t lens[] = {sizeof("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe") - 1};
+
+        run_http_case("http corps tronque EOF", 16384, 65536, 1000, 1,
+                      chunks, lens, 0,
+                      "r[\"ok\"] == false && r[\"error\"] == \"eof\" && "
+                      "r[\"status\"] == 400");
+    }
+    {
+        const char *chunks[] = {"GET / HTTP/1.1\r\nHost: x"};
+        size_t lens[] = {sizeof("GET / HTTP/1.1\r\nHost: x") - 1};
+
+        run_http_case("http timeout -> 408", 16384, 65536, 50, 1,
+                      chunks, lens, 150000,
+                      "r[\"ok\"] == false && r[\"error\"] == \"timeout\" && "
+                      "r[\"status\"] == 408");
+    }
+    {
+        run_http_case("http EOF avant requete", 16384, 65536, 1000, 0,
+                      NULL, NULL, 0,
+                      "r[\"ok\"] == false && r[\"error\"] == \"eof\" && "
+                      "r[\"status\"] == 0");
+    }
+    expect_error("http_read_request type max_head",
+                 "r = http_read_request(0, \"x\", 1, 1)\n", SP_ERR_TYPE);
+}
+
 int main(void)
 {
     SP_TEST_BEGIN_RUN("builtins_test");
@@ -613,5 +856,6 @@ int main(void)
     test_json();
     test_str_helpers();
     test_fs_builtins();
+    test_http_read_request();
     SP_TEST_END_RUN();
 }

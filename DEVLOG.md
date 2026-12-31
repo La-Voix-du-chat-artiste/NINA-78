@@ -2295,3 +2295,29 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   rename) ; `make test` OK, golden restauré.
 - Docs : `docs/grammar.md` §10.4 (sémantique, modes décimaux, limites,
   TOCTOU résiduel documenté).
+
+## Stück M1 — lecteur HTTP `http_read_request` (D3/S1.1) (2026-12-31)
+
+- Ajout `http_read_request(fd, max_head, max_body, timeout_ms) -> Hash`
+  dans `src/builtins.c` + whitelist `src/resolve.c`, arène uniquement.
+- Succès : `{"ok":true, "method", "target", "path", "query", "version",
+  "headers" (noms minuscules, valeurs trimées, doublons last-wins,
+  cookie brut), "body" binaire, "keep_alive"}`.
+- Erreurs résultat (jamais de diag/crash pour entrée client) :
+  `eof` 0/400, `bad_request` 400, `timeout` 408, `too_large` 431
+  (en-têtes > max_head) / 413 (corps > max_body), `unsupported` 501
+  (Transfer-Encoding), `expectation_failed` 417 (Expect), `io_error` 0.
+  `SP_ERR_TYPE` seulement pour types/plages d'arguments.
+- Lecture stricte : ligne de requête origin-form HTTP/1.0/1.1, en-têtes
+  tokens sans obs-fold, Content-Length décimal (négatif/non numérique/
+  overflow/conflictuel → 400), échéance globale monotone via poll,
+  TLS actif via `sp_tls_pending`/`sp_tls_read`, lecture des en-têtes
+  octet par octet (pas de sur-arrachage), corps lu exactement sur CL.
+  Bloquant, non coopératif avec `--io=reactor` (documenté).
+- Tests unitaires `tests/unit/builtins_test.c` via `socketpair`+`fork`
+  (GET/POST fragmentés, corps binaire avec octet nul, keep-alive
+  1.1/1.0, Content-Length conflictuel/négatif/non numérique/overflow,
+  obs-fold, nom invalide, absolute-form, chunked 501, Expect 417,
+  431, 413, EOF corps/avant requête, timeout 408, type) ; `make test`
+  OK, golden restauré.
+- Docs : `docs/grammar.md` §10.5.
