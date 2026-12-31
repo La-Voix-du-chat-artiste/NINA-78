@@ -16,7 +16,9 @@
  * La sortie programme (puts/print) est couverte par les golden.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "config.h"
 #include "eval.h"
@@ -541,6 +543,62 @@ static void test_str_helpers(void)
                  "s = str_starts_with(\"a\", 1)\n", SP_ERR_TYPE);
 }
 
+/* ---------------------------------------------------------------- */
+/* Filesystem atomique (M1 Stück, D7/S1.4)                           */
+/* ---------------------------------------------------------------- */
+
+static void test_fs_builtins(void)
+{
+    struct stat st;
+
+    (void)system("rm -rf tmp/stuck_unit_fs && mkdir -p tmp/stuck_unit_fs");
+    expect_true("fs mkdir / atomic_write / read / realpath",
+                "root = \"tmp/stuck_unit_fs\"\n"
+                "a = mkdir(root + \"/d\")\n"
+                "b = mkdir(root + \"/d\", 448)\n"
+                "n = atomic_write_file(root + \"/d/a.bin\", \"hi\\0lo\")\n"
+                "p = realpath(root + \"/d/a.bin\")\n"
+                "ok = read_file(root + \"/d/a.bin\") == \"hi\\0lo\"\n",
+                "a == true && b == false && n == 5 && ok == true && "
+                "str_ends_with(p, \"/tmp/stuck_unit_fs/d/a.bin\") == true");
+    expect_true("fs rename / remove / optional",
+                "root = \"tmp/stuck_unit_fs\"\n"
+                "r1 = rename(root + \"/d/a.bin\", root + \"/d/b.bin\")\n"
+                "oldk = path_kind(root + \"/d/a.bin\")\n"
+                "ok = read_file(root + \"/d/b.bin\") == \"hi\\0lo\"\n"
+                "miss = read_file_optional(root + \"/nope\") == nil\n"
+                "nonempty = remove(root + \"/d\")\n"
+                "rm1 = remove(root + \"/d/b.bin\")\n"
+                "rm2 = remove(root + \"/d/b.bin\")\n"
+                "rmd = remove(root + \"/d\")\n",
+                "r1 == true && oldk == \"none\" && ok == true && "
+                "miss == true && nonempty == false && rm1 == true && "
+                "rm2 == false && rmd == true");
+    expect_true("fs mode 0600 decimal 384",
+                "root = \"tmp/stuck_unit_fs\"\n"
+                "n = atomic_write_file(root + \"/secret\", \"s\", 384)\n",
+                "n == 1");
+    ASSERT_TRUE(stat("tmp/stuck_unit_fs/secret", &st) == 0);
+    ASSERT_EQ((unsigned)(st.st_mode & 0777), (unsigned)0600);
+
+    (void)system("ln -s secret tmp/stuck_unit_fs/link");
+    expect_true("fs symlink: realpath resout, remove enleve le lien",
+                "root = \"tmp/stuck_unit_fs\"\n"
+                "a = realpath(root + \"/link\")\n"
+                "b = realpath(root + \"/secret\")\n"
+                "rm = remove(root + \"/link\")\n"
+                "still = read_file_optional(root + \"/secret\") == \"s\"\n",
+                "a == b && rm == true && still == true");
+    (void)system("ln -s secret tmp/stuck_unit_fs/link");
+    expect_error("fs atomic_write_file cible symlink",
+                 "n = atomic_write_file(\"tmp/stuck_unit_fs/link\", \"x\")\n",
+                 SP_ERR_IO);
+    expect_error("fs rename cible symlink",
+                 "r = rename(\"tmp/stuck_unit_fs/secret\", "
+                 "\"tmp/stuck_unit_fs/link\")\n", SP_ERR_IO);
+    (void)system("rm -rf tmp/stuck_unit_fs");
+}
+
 int main(void)
 {
     SP_TEST_BEGIN_RUN("builtins_test");
@@ -554,5 +612,6 @@ int main(void)
     test_base64_url();
     test_json();
     test_str_helpers();
+    test_fs_builtins();
     SP_TEST_END_RUN();
 }

@@ -5530,6 +5530,432 @@ static bool fn_str_ends_with(SpBuiltinCtx *x)
 }
 
 /* ---------------------------------------------------------------- */
+/* M1 Stück — filesystem atomique (D7 / S1.4)                        */
+/* ---------------------------------------------------------------- */
+
+#define SP_FS_PATH_MAX ((size_t)4096)
+
+static bool fs_path_arg(SpBuiltinCtx *x, size_t idx, const char *fn,
+                        char *pbuf, size_t cap)
+{
+    SpString *path = NULL;
+
+    if (!sp_value_as_string(x->args[idx], &path) || path == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "%s attend une chaine (chemin) en argument %zu", fn,
+                    idx + 1);
+        return false;
+    }
+    if (path->len >= cap) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "%s: chemin trop long", fn);
+        return false;
+    }
+    memcpy(pbuf, path->bytes, path->len);
+    pbuf[path->len] = '\0';
+    return true;
+}
+
+static bool fs_mode_arg(SpBuiltinCtx *x, size_t idx, int64_t defval,
+                        const char *fn, mode_t *out)
+{
+    int64_t mode = defval;
+
+    if (x->argc > idx) {
+        if (!sp_value_as_int(x->args[idx], &mode) || mode < 0 ||
+            mode > 0777) {
+            sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                        "%s: mode attendu entier 0..511 (decimal)", fn);
+            return false;
+        }
+    }
+    *out = (mode_t)mode;
+    return true;
+}
+
+/* atomic_write_file(path, data[, mode]) -> octets ecrits.
+ * Temp sibling meme repertoire (nom aleatoire CSPRNG), ecriture, fsync,
+ * fchmod, rename, puis fsync best-effort du repertoire parent. */
+static bool fn_atomic_write_file(SpBuiltinCtx *x)
+{
+    SpString *data = NULL;
+    char pbuf[SP_FS_PATH_MAX];
+    char tbuf[SP_FS_PATH_MAX];
+    char dbuf[SP_FS_PATH_MAX];
+    mode_t mode = 0;
+    size_t slash = 0;
+    size_t dlen = 0;
+    size_t tlen = 0;
+    size_t total = 0;
+    bool have_slash = false;
+    int fd = -1;
+    int attempt;
+    struct stat st;
+
+    if (!fs_path_arg(x, 0, "atomic_write_file", pbuf, sizeof(pbuf))) {
+        return false;
+    }
+    if (!sp_value_as_string(x->args[1], &data) || data == NULL) {
+        sp_diag_set(x->diag, SP_ERR_TYPE, x->line, x->col,
+                    "atomic_write_file attend une chaine (donnees)");
+        return false;
+    }
+    if (!fs_mode_arg(x, 2, 420, "atomic_write_file", &mode)) {
+        return false;
+    }
+    {
+        size_t i;
+
+        for (i = 0; i < SP_FS_PATH_MAX && pbuf[i] != '\0'; i++) {
+            if (pbuf[i] == '/') {
+                slash = i;
+                have_slash = true;
+            }
+        }
+    }
+    if (have_slash) {
+        dlen = slash == 0 ? 1 : slash;
+    } else {
+        dlen = 1;
+    }
+    if (dlen + 1 + 12 + 18 >= sizeof(tbuf) ||
+        strlen(pbuf + (have_slash ? slash + 1 : 0)) + dlen + 22 >=
+            sizeof(tbuf)) {
+        sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                    "atomic_write_file: chemin temporaire trop long");
+        return false;
+    }
+    if (have_slash) {
+        memcpy(dbuf, pbuf, dlen);
+        dbuf[dlen] = '\0';
+    } else {
+        dbuf[0] = '.';
+        dbuf[1] = '\0';
+    }
+    if (lstat(pbuf, &st) == 0 && S_ISLNK(st.st_mode)) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "atomic_write_file: cible symlink refusee");
+        return false;
+    }
+    for (attempt = 0; attempt < 16; attempt++) {
+        uint8_t rnd[8];
+        static const char HEX[] = "0123456789abcdef";
+        size_t k;
+
+        if (sp_csprng_bytes(rnd, sizeof(rnd)) != 0) {
+            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                        "atomic_write_file: CSPRNG indisponible");
+            return false;
+        }
+        tlen = 0;
+        if (have_slash) {
+            memcpy(tbuf, pbuf, dlen);
+            tlen = dlen;
+            if (dlen == 1 && pbuf[0] == '/') {
+                /* dlen == 1 couvre deja le '/' racine */
+            } else {
+                tbuf[tlen++] = '/';
+            }
+            memcpy(tbuf + tlen, pbuf + slash + 1, pbuf[slash + 1] == '\0'
+                                                    ? 0
+                                                    : strlen(pbuf + slash + 1));
+            tlen += strlen(pbuf + slash + 1);
+        } else {
+            memcpy(tbuf, pbuf, strlen(pbuf));
+            tlen = strlen(pbuf);
+        }
+        tbuf[tlen++] = '.';
+        tbuf[tlen++] = 't';
+        tbuf[tlen++] = 'm';
+        tbuf[tlen++] = 'p';
+        tbuf[tlen++] = '.';
+        for (k = 0; k < sizeof(rnd); k++) {
+            tbuf[tlen++] = HEX[rnd[k] >> 4];
+            tbuf[tlen++] = HEX[rnd[k] & 0x0f];
+        }
+        tbuf[tlen] = '\0';
+        fd = open(tbuf, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                        "atomic_write_file: creation temporaire echouee: %s",
+                        strerror(errno));
+            return false;
+        }
+    }
+    if (fd < 0) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "atomic_write_file: nom temporaire unique introuvable");
+        return false;
+    }
+    while (total < data->len) {
+        ssize_t n = write(fd, data->bytes + total, data->len - total);
+
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            (void)close(fd);
+            (void)unlink(tbuf);
+            sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                        "atomic_write_file: ecriture echouee: %s",
+                        strerror(errno));
+            return false;
+        }
+        total += (size_t)n;
+    }
+    if (fsync(fd) != 0 || fchmod(fd, mode) != 0) {
+        int saved = errno;
+
+        (void)close(fd);
+        (void)unlink(tbuf);
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "atomic_write_file: fsync/fchmod echoue: %s",
+                    strerror(saved));
+        return false;
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+
+        (void)unlink(tbuf);
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "atomic_write_file: close echoue: %s",
+                    strerror(saved));
+        return false;
+    }
+    fd = -1;
+    if (lstat(pbuf, &st) == 0 && S_ISLNK(st.st_mode)) {
+        (void)unlink(tbuf);
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "atomic_write_file: cible symlink refusee");
+        return false;
+    }
+    if (rename(tbuf, pbuf) != 0) {
+        int saved = errno;
+
+        (void)unlink(tbuf);
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "atomic_write_file: rename echoue: %s",
+                    strerror(saved));
+        return false;
+    }
+    {
+        int dfd = open(dbuf, O_RDONLY);
+
+        if (dfd >= 0) {
+            (void)fsync(dfd);
+            (void)close(dfd);
+        }
+    }
+    *x->out = sp_value_int((int64_t)total);
+    return true;
+}
+
+/* mkdir(path[, mode]) -> bool : un seul niveau (parents existants
+ * requis). true si cree, false si le repertoire existe deja. */
+static bool fn_mkdir(SpBuiltinCtx *x)
+{
+    char pbuf[SP_FS_PATH_MAX];
+    mode_t mode = 0;
+
+    if (!fs_path_arg(x, 0, "mkdir", pbuf, sizeof(pbuf))) {
+        return false;
+    }
+    if (!fs_mode_arg(x, 1, 493, "mkdir", &mode)) {
+        return false;
+    }
+    if (mkdir(pbuf, mode) == 0) {
+        *x->out = sp_value_bool(true);
+        return true;
+    }
+    if (errno == EEXIST) {
+        struct stat st;
+
+        if (lstat(pbuf, &st) == 0 && S_ISDIR(st.st_mode)) {
+            *x->out = sp_value_bool(false);
+            return true;
+        }
+    }
+    sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                "mkdir: echec: %s", strerror(errno));
+    return false;
+}
+
+/* remove(path) -> bool : fichier, symlink ou repertoire vide seulement.
+ * false si absent ou repertoire non vide ; SP_ERR_IO sinon. */
+static bool fn_remove(SpBuiltinCtx *x)
+{
+    char pbuf[SP_FS_PATH_MAX];
+    struct stat st;
+
+    if (!fs_path_arg(x, 0, "remove", pbuf, sizeof(pbuf))) {
+        return false;
+    }
+    if (lstat(pbuf, &st) != 0) {
+        if (errno == ENOENT) {
+            *x->out = sp_value_bool(false);
+            return true;
+        }
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "remove: lstat echoue: %s", strerror(errno));
+        return false;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        if (rmdir(pbuf) == 0) {
+            *x->out = sp_value_bool(true);
+            return true;
+        }
+        if (errno == ENOTEMPTY || errno == EEXIST) {
+            *x->out = sp_value_bool(false);
+            return true;
+        }
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "remove: rmdir echoue: %s", strerror(errno));
+        return false;
+    }
+    if (unlink(pbuf) == 0) {
+        *x->out = sp_value_bool(true);
+        return true;
+    }
+    if (errno == ENOENT) {
+        *x->out = sp_value_bool(false);
+        return true;
+    }
+    sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                "remove: unlink echoue: %s", strerror(errno));
+    return false;
+}
+
+/* rename(old, new) -> bool : meme systeme de fichiers ; refuse une
+ * cible symlink ; false si la source est absente. */
+static bool fn_rename(SpBuiltinCtx *x)
+{
+    char oldp[SP_FS_PATH_MAX];
+    char newp[SP_FS_PATH_MAX];
+    struct stat st;
+
+    if (!fs_path_arg(x, 0, "rename", oldp, sizeof(oldp)) ||
+        !fs_path_arg(x, 1, "rename", newp, sizeof(newp))) {
+        return false;
+    }
+    if (lstat(newp, &st) == 0 && S_ISLNK(st.st_mode)) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "rename: cible symlink refusee");
+        return false;
+    }
+    if (rename(oldp, newp) == 0) {
+        *x->out = sp_value_bool(true);
+        return true;
+    }
+    if (errno == ENOENT) {
+        *x->out = sp_value_bool(false);
+        return true;
+    }
+    sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                "rename: echec: %s", strerror(errno));
+    return false;
+}
+
+/* realpath(path) -> String : chemin absolu resolvant symlinks et '..'.
+ * SP_ERR_IO si le chemin n'existe pas / n'est pas resolvable. */
+static bool fn_realpath(SpBuiltinCtx *x)
+{
+    char pbuf[SP_FS_PATH_MAX];
+    char rbuf[PATH_MAX];
+    SpString *out = NULL;
+    size_t len;
+
+    if (!fs_path_arg(x, 0, "realpath", pbuf, sizeof(pbuf))) {
+        return false;
+    }
+    if (realpath(pbuf, rbuf) == NULL) {
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "realpath: echec: %s", strerror(errno));
+        return false;
+    }
+    len = strlen(rbuf);
+    if (!sp_string_from_bytes(x->arena, rbuf, len, &out)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (realpath)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+/* read_file_optional(path) -> String|nil : nil si absent (ENOENT). */
+static bool fn_read_file_optional(SpBuiltinCtx *x)
+{
+    char pbuf[SP_FS_PATH_MAX];
+    FILE *f;
+    char *buf;
+    size_t len = 0;
+    size_t cap = 65536;
+    SpString *out = NULL;
+
+    if (!fs_path_arg(x, 0, "read_file_optional", pbuf, sizeof(pbuf))) {
+        return false;
+    }
+    f = fopen(pbuf, "rb");
+    if (f == NULL) {
+        if (errno == ENOENT) {
+            *x->out = sp_value_nil();
+            return true;
+        }
+        sp_diag_set(x->diag, SP_ERR_IO, x->line, x->col,
+                    "read_file_optional: ouverture echouee: %s",
+                    strerror(errno));
+        return false;
+    }
+    buf = sp_arena_alloc(x->arena, cap);
+    if (buf == NULL) {
+        (void)fclose(f);
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (read_file_optional)");
+        return false;
+    }
+    for (;;) {
+        size_t n;
+
+        if (len + 1 >= cap) {
+            char *nb;
+
+            if (cap > SP_MAX_STRING_BYTES / 2) {
+                (void)fclose(f);
+                sp_diag_set(x->diag, SP_ERR_LIMIT, x->line, x->col,
+                            "read_file_optional: fichier trop grand");
+                return false;
+            }
+            cap *= 2;
+            nb = sp_arena_alloc(x->arena, cap);
+            if (nb == NULL) {
+                (void)fclose(f);
+                sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                            "budget d'arene epuise (read_file_optional)");
+                return false;
+            }
+            memcpy(nb, buf, len);
+            buf = nb;
+        }
+        n = fread(buf + len, 1, cap - len - 1, f);
+        len += n;
+        if (n == 0) {
+            break;
+        }
+    }
+    (void)fclose(f);
+    if (!sp_string_from_bytes(x->arena, buf, len, &out)) {
+        sp_diag_set(x->diag, SP_ERR_OUT_OF_MEMORY, x->line, x->col,
+                    "budget d'arene epuise (read_file_optional)");
+        return false;
+    }
+    *x->out = sp_value_string(out);
+    return true;
+}
+
+/* ---------------------------------------------------------------- */
 /* M1 Stück — JSON (D4) : json_parse(s) -> Hash résultat,            */
 /* json_stringify(value) -> String                                   */
 /* ---------------------------------------------------------------- */
@@ -7743,6 +8169,12 @@ static const SpBuiltinInfo k_builtins[] = {
     { "str_trim",        8, SP_RECV_NONE, 1, 1, fn_str_trim,        NULL },
     { "str_starts_with", 15, SP_RECV_NONE, 2, 2, fn_str_starts_with, NULL },
     { "str_ends_with",   13, SP_RECV_NONE, 2, 2, fn_str_ends_with,  NULL },
+    { "atomic_write_file", 17, SP_RECV_NONE, 2, 3, fn_atomic_write_file, NULL },
+    { "mkdir",            5, SP_RECV_NONE, 1, 2, fn_mkdir,           NULL },
+    { "remove",           6, SP_RECV_NONE, 1, 1, fn_remove,          NULL },
+    { "rename",           6, SP_RECV_NONE, 2, 2, fn_rename,          NULL },
+    { "realpath",         8, SP_RECV_NONE, 1, 1, fn_realpath,        NULL },
+    { "read_file_optional", 18, SP_RECV_NONE, 1, 1, fn_read_file_optional, NULL },
     { "base64_encode", 13, SP_RECV_NONE, 1, 1, fn_base64_encode, NULL },
     { "url_decode",    10, SP_RECV_NONE, 1, 1, fn_url_decode,    NULL },
     { "url_encode",    10, SP_RECV_NONE, 1, 1, fn_url_encode,    NULL },

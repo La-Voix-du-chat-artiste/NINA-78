@@ -2274,3 +2274,24 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
 - Tests unitaires `tests/unit/builtins_test.c` (cas de base, vide,
   octet nul, non-String/type) ; `make test` OK, golden restauré.
 - Docs : `docs/grammar.md` §10.3.
+
+## Stück M1 — filesystem atomique (`atomic_write_file`, `mkdir`, `remove`, `rename`, `realpath`, `read_file_optional`) (2026-12-31)
+
+- Ajout des 6 builtins dans `src/builtins.c` + whitelist `src/resolve.c`,
+  arène uniquement (`make check-alloc` vert), chemins < 4096.
+- `atomic_write_file(path, data[, mode])` : temporaire voisin `O_EXCL`
+  à suffixe aléatoire CSPRNG, `write` complet, `fsync`, `fchmod`,
+  `close`, `rename`, `fsync` best-effort du répertoire parent ; mode
+  décimal par défaut 420 (0644), 384 (0600) possible ; refuse cible
+  symlink ; nettoie le temporaire en cas d'échec.
+- `mkdir(path[, mode])` un niveau (défaut 493/0755, `false` si existant),
+  `remove(path)` fichier/symlink/répertoire vide seulement (`false` si
+  absent/non vide), `rename(old, new)` même FS et refuse cible symlink
+  (`false` si source absente), `realpath(path)` résout symlinks/`..`,
+  `read_file_optional(path)` → `nil` si `ENOENT`.
+- Tests unitaires `tests/unit/builtins_test.c` (création/écriture
+  binaire/lecture/realpath, rename/remove/optional, mode 0600 vérifié
+  par `stat`, symlinks : realpath, remove du lien, refus atomic_write/
+  rename) ; `make test` OK, golden restauré.
+- Docs : `docs/grammar.md` §10.4 (sémantique, modes décimaux, limites,
+  TOCTOU résiduel documenté).

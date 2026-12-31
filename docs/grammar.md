@@ -512,6 +512,26 @@ graphes/Property/Vector/Bytes.
 Tous littéraux (pas de regex), binaire-compris (octets nuls conservés),
 allocation arène uniquement.
 
+### 10.4 Filesystem atomique (M1 Stück, D7/S1.4)
+
+Chemins < 4096 octets, allocation arène uniquement (aucun `malloc`).
+Les **modes** sont des entiers décimaux (pas de littéral à zéro initial
+en NINA) : `420` = 0644, `384` = 0600, `493` = 0755, `448` = 0700.
+
+| Forme | Sémantique | Erreur |
+|---|---|---|
+| `atomic_write_file(path, data[, mode])` | écrit `data` (binaire) dans un fichier temporaire voisin créé en `O_EXCL` avec suffixe aléatoire CSPRNG, `write` complet, `fsync`, `fchmod(mode)`, `close`, `rename` sur `path`, puis `fsync` best-effort du répertoire parent → octets écrits. Mode par défaut `420` (0644). Refuse une cible symlink ; nettoie le temporaire en cas d'échec. | `SP_ERR_TYPE`, `SP_ERR_LIMIT` (chemin/sortie), `SP_ERR_IO` (échec OS, cible symlink) |
+| `mkdir(path[, mode])` | crée **un seul niveau** (parents existants requis) ; mode par défaut `493` (0755) → `true` si créé, `false` si le répertoire existe déjà | `SP_ERR_TYPE`, `SP_ERR_LIMIT`, `SP_ERR_IO` (parent absent, existe non-dir, permissions) |
+| `remove(path)` | retire un fichier, un symlink (le lien seul) ou un répertoire **vide** ; `false` si absent ou répertoire non vide | `SP_ERR_TYPE`, `SP_ERR_LIMIT`, `SP_ERR_IO` |
+| `rename(old, new)` | renomme/déplace sur le même système de fichiers ; refuse une cible symlink ; `false` si la source est absente | `SP_ERR_TYPE`, `SP_ERR_LIMIT`, `SP_ERR_IO` (dont EXDEV) |
+| `realpath(path)` | chemin absolu résolvant symlinks et `..` ; exige un chemin existant | `SP_ERR_TYPE`, `SP_ERR_LIMIT`, `SP_ERR_IO` (absent/non résolvable) |
+| `read_file_optional(path)` | comme `read_file` mais retourne `nil` si le fichier est absent (`ENOENT`) | `SP_ERR_TYPE`, `SP_ERR_LIMIT`, `SP_ERR_IO` (autres erreurs) |
+
+`read_file`/`write_file`/`append_file` gardent leur sémantique existante
+(`write_file` reste non atomique). Limite connue : les couches Stück
+doivent faire leurs propres contrôles de préfixe/allowlist ; il subsiste
+une fenêtre TOCTOU documentée entre `realpath` et l'ouverture.
+
 ## 11. REGAL : mini-framework web « Rack-like » (CP-31)
 
 Nouveau builtin String : `s.split(sep)` -> Array de String (séparateur
