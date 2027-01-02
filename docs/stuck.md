@@ -486,6 +486,8 @@ mkdir -p /opt/stueck /var/lib/stueck/site /etc/stueck
 cp -R examples stuck docs /opt/stueck/
 ./build/tls/NINA-78 compile stuck/server.nina -o /opt/stueck/stueck
 ./build/tls/NINA-78 compile stuck/worker.nina -o /opt/stueck/stueck-worker
+# compile links the TLS build's own libNINA-78.a + -lssl/-lcrypto (no silent
+# fallback to build/libNINA-78.a); the target host needs libssl/libcrypto.
 cp stuck/deploy/stueck.service stuck/deploy/stueck-worker.service /etc/systemd/system/
 cp stuck/deploy/stueck.env.example /etc/stueck/stueck.env
 cp stuck/deploy/stueck-worker.env.example /etc/stueck/stueck-worker.env
@@ -537,9 +539,21 @@ safety: take a backup before updating; restore follows the script prompt.
   invariant violation fixtures.
 - `make test-stuck` — M5 aggregate target: contracts, core, snippets,
   studio and security shell gates (offline; binds loopback ports so kept
-  out of default `make test`). TLS build smoke: `make NINA78_TLS=1
-  BUILD=build/tls all` plus the Stück gates with `SP_BUILD=build/tls`
-  (`STUECK_*_PORT` overrides available).
+  out of default `make test`).
+- `make test-stuck-tls` / `sh tests/run_stuck_tls.sh` — S5.4 TLS provider
+  gate: builds `NINA78_TLS=1 BUILD=build/tls all` + default binaries,
+  generates a self-signed cert with SAN localhost/127.0.0.1, compiles
+  `stuck/worker.nina` with the TLS binary (`--contracts=all`), calls a local
+  HTTPS OpenAI-compatible mock provider via `STUECK_AI_BASE_URL` and
+  `NINA78_HTTP_CA`; verifies POST path, `Authorization: Bearer`, model,
+  `stream:false`, delimited context, `.res` provider/usage, API key absent
+  from state/logs, untrusted CA → `.err provider_error` with tls detail (no
+  provider hit), non-TLS build → `.err provider_error` with no plaintext
+  fallback. Also run Stück gates with `SP_BUILD=build/tls` (`STUECK_*_PORT`
+  overrides available). Note: `compile` now links the calling build's own
+  library/link flags (`SP_BUILD_LIB`/`SP_BUILD_LINK_LIBS` baked by the
+  Makefile, overridable with `NINA78_LIB`/`NINA78_LINK_LIBS`), so binaries
+  compiled with `build/tls/NINA-78` really include TLS.
 - Existing gates: `make test`, `make test-asan`, `make check-alloc`,
   `sh tests/run_regal.sh`, `sh tests/run_regal_mvc.sh`,
   `sh tests/run_regal_ka.sh`.

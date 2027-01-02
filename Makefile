@@ -91,7 +91,7 @@ MAIN_OBJ  := $(BUILD)/main.o
 ALL_CFLAGS := $(CSTD) $(CFLAGS) $(WARN) -Isrc -MMD -MP $(LLVM_CFLAGS) $(TLS_CFLAGS) $(GFX_MACOS_CFLAGS) $(GFX_SDL_CFLAGS)
 DEPS       := $(wildcard $(BUILD)/*.d)
 
-.PHONY: all test test-asan test-stuck test-macos test-sdl test-rv32 check-alloc fuzz test-compilers print-lib-src clean
+.PHONY: all test test-asan test-stuck test-stuck-tls test-macos test-sdl test-rv32 check-alloc fuzz test-compilers print-lib-src clean
 
 all: $(BIN) $(LIB)
 
@@ -125,7 +125,7 @@ $(LIB): $(LIB_OBJ)
 	ar rcs $@ $^
 
 $(MAIN_OBJ): src/main.c | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -c $< -o $@
+	$(CC) $(ALL_CFLAGS) -DSP_BUILD_LIB='"$(LIB)"' -DSP_BUILD_LINK_LIBS='"$(LINK_LIBS)"' -c $< -o $@
 
 $(BIN): $(MAIN_OBJ) $(LIB)
 	$(CC) $(ALL_CFLAGS) $(MAIN_OBJ) $(LIB) $(LINK_LIBS) -o $@
@@ -215,6 +215,13 @@ test-stuck: $(BIN) $(LIB)
 	sh tests/run_stuck_snippets.sh
 	sh tests/run_stuck_studio.sh
 	sh tests/run_stuck_security.sh
+
+# Stück TLS provider gate (S5.4): builds NINA78_TLS=1 + default binaries,
+# runs the compiled worker against a local HTTPS mock provider (self-signed
+# CA via NINA78_HTTP_CA), checks auth/context/no key leak/untrusted CA/no
+# plaintext fallback. Needs openssl + python3 (offline loopback only).
+test-stuck-tls:
+	sh tests/run_stuck_tls.sh
 
 test-asan:
 	$(MAKE) clean BUILD=build-asan

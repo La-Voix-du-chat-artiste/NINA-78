@@ -672,7 +672,9 @@ NINA-78) — `sh tests/run_regal.sh` vérifie `/`, `/echo?x=1` et une 404.
 
 `NINA-78 compile <script.rb> -o <executable>` génère `<out>.gen.c`
 (source embarquée en littéral C échappé), le compile avec
-`cc -std=c17 -O2 -Isrc <gen> ${NINA78_LIB:-build/libNINA-78.a} -o <out>`
+`cc -std=c17 -O2 -Isrc <gen> ${NINA78_LIB:-<BUILD>/libNINA-78.a} -o <out> <LINK_LIBS>`
+(build dir library and TLS/GFX link flags are baked in by the Makefile;
+`NINA78_LIB` / `NINA78_LINK_LIBS` override them for custom builds)
 et supprime le `.gen.c`. L'exécutable appelle `sp_run_source()`
 (`src/embed.c`) — le même pipeline que le CLI, donc même comportement,
 mêmes diagnostics, mêmes codes de sortie.

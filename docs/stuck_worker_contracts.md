@@ -143,10 +143,12 @@ data later rejected by Studio apply validation.
 | Positive parity probe | `tests/stuck/contracts/studio_probe.nina` in `tests/run_stuck_studio.sh` | interpreter & compiled `--contracts=all/off` identical outputs; path/patch validation, quota helper, worker cancel/patch/fence/context/payload (`stream:false`, delimited context, previous turn, secret markers absent) |
 | Negative worker precondition | `tests/stuck/contracts/worker_precondition.nina` | `write_json(path, nil)` fails 13 `SP_ERR_PRECONDITION` under `all`, skipped under `off` |
 | Failures containment / invalid client input | `tests/run_stuck_studio.sh` | malformed prompt/JSON/job id/paths/provider responses become 4xx/.err; interpreter main server runs contracts `all` without crashes; worker errors/timeout/cancel/stale recovery/res promotion; compiled worker `--contracts=all` smoke; API key absence in results/logs |
+| TLS provider gate | `tests/run_stuck_tls.sh` (`make test-stuck-tls`) | compiled worker `--contracts=all` with `NINA78_TLS=1` against local HTTPS mock provider: Bearer/model/`stream:false`/delimited context, `.res` provider/usage, API key absent from state/logs, untrusted CA rejected with tls detail (provider never hit), non-TLS build returns `provider_error` (no plaintext fallback) |
 | Recovery regression cases | `tests/run_stuck_studio.sh` | `.res`-without-`.done` promoted done; fresh `claimed_at` not stale; old/unreadable `.run` → `stale_run_recovered`; `.done` without `.res` → `missing_res`; stale < timeout clamped (`stale_sec=3` for timeout 1000 ms) |
 
 **Residual non-claims:** no streaming/SSE, no queue lease/visibility
 timeout/heartbeat, no provider retries, no distributed lock beyond atomic
 rename + stale recovery, no in-worker isolation of provider parse (worker
-process isolation only), no local HTTPS mock server test in default gate
-(optional M5 TLS build test), no media upload/PHP/WP/multi-tenant.
+process isolation only), no external-network provider test (local HTTPS mock
+covers the TLS build in `tests/run_stuck_tls.sh`), no media upload/PHP/WP/
+multi-tenant.

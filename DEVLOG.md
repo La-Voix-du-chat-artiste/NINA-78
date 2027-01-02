@@ -2614,3 +2614,28 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   `check-alloc`, deploy templates, security gate).
 - **UI polish:** admin snippet list button spacing/compact buttons in
   `stuck/admin/admin.css`.
+
+
+## M5 TLS provider gate + compile build-dir fix (2027-01-02)
+
+- **Compile build-dir fix:** `NINA-78 compile` hard-coded
+  `build/libNINA-78.a` and no TLS linker flags, so binaries compiled with
+  `build/tls/NINA-78` silently linked the non-TLS default library (a
+  compiled worker failed HTTPS with `provider_error` detail `tls` while the
+  interpreted worker succeeded). Makefile now bakes
+  `SP_BUILD_LIB`/`SP_BUILD_LINK_LIBS` from the calling build into `main.o`
+  (`$(LIB)` + `$(LINK_LIBS)`), with `NINA78_LIB`/`NINA78_LINK_LIBS` env
+  overrides; docs/grammar.md updated. `build/tls/NINA-78 compile` now
+  produces a genuinely TLS-enabled binary.
+- **New `tests/run_stuck_tls.sh` / `make test-stuck-tls`:** local HTTPS
+  OpenAI-compatible mock provider with self-signed cert
+  (SAN localhost/127.0.0.1), compiled worker `--contracts=all` over
+  `NINA78_TLS=1` + `NINA78_HTTP_CA`: verifies POST path, Bearer API key,
+  model, `stream:false`, delimited site context, prompt, `.res`
+  provider=http/usage, no API key in state/logs, untrusted CA rejected
+  (provider never reached, no `.done`), non-TLS build fails HTTPS with no
+  plaintext fallback → `STUCK TLS: TOUT OK`.
+- Docs updated: docs/stuck.md test/gate list + deploy note that compiled
+  binaries link the calling build's TLS library/flags, docs/
+  stuck_worker_contracts.md coverage table/non-claims, README quickstart and
+  doc map, DEVLOG.

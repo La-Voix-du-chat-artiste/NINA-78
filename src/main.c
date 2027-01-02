@@ -1,3 +1,13 @@
+/* Build dir used by `compile`: Makefile injects SP_BUILD_LIB/LINK_LIBS so a
+ * TLS/GFX build compiles standalone binaries against its own library. */
+#ifndef SP_BUILD_LIB
+#define SP_BUILD_LIB "build/libNINA-78.a"
+#endif
+
+#ifndef SP_BUILD_LINK_LIBS
+#define SP_BUILD_LINK_LIBS ""
+#endif
+
 /* main.c — point d'entrée : options CLI, sous-commande `compile`
  * (CP-32), cycle de vie VM via le pipeline partagé sp_run_source().
  *
@@ -281,6 +291,20 @@ out:
 
 static int write_c_string(FILE *f, const char *src);
 
+static const char *compile_lib_path(void)
+{
+    const char *lib = getenv("NINA78_LIB");
+
+    return (lib != NULL && lib[0] != '\0') ? lib : SP_BUILD_LIB;
+}
+
+static const char *compile_link_libs(void)
+{
+    const char *libs = getenv("NINA78_LINK_LIBS");
+
+    return (libs != NULL && libs[0] != '\0') ? libs : SP_BUILD_LINK_LIBS;
+}
+
 /* CP-81 : compile --llvm — bytecode -> IR LLVM -> clang -O3.
  * Retourne 0 si ok, 2 si LLVM absent du build. */
 static int cmd_compile_llvm(const char *src_path, const char *out_path)
@@ -457,13 +481,10 @@ static int cmd_compile_llvm(const char *src_path, const char *out_path)
         return 2;
     }
     sp_vm_destroy(&vm);
-    lib = getenv("NINA78_LIB");
-    if (lib == NULL || lib[0] == '\0') {
-        lib = "build/libNINA-78.a";
-    }
+    lib = compile_lib_path();
     snprintf(cmd, sizeof(cmd),
-             "clang -O3 -mcpu=native %s %s -Isrc %s -o %s",
-             ll_path, gen_path, lib, out_path);
+             "clang -O3 -mcpu=native %s %s -Isrc %s -o %s %s",
+             ll_path, gen_path, lib, out_path, compile_link_libs());
     if (system(cmd) != 0) {
         fprintf(stderr, "%s: SP_ERR_IO: echec clang (%s)\n", g_progname,
                 cmd);
@@ -624,13 +645,10 @@ static int cmd_compile(const char *src_path, const char *out_path,
     }
     free(source);
 
-    lib = getenv("NINA78_LIB");
-    if (lib == NULL || lib[0] == '\0') {
-        lib = "build/libNINA-78.a";
-    }
+    lib = compile_lib_path();
     rc = snprintf(cmd, sizeof(cmd),
-                  "cc -std=c17 -O2 -Isrc %s %s -o %s",
-                  gen_path, lib, out_path);
+                  "cc -std=c17 -O2 -Isrc %s %s -o %s %s",
+                  gen_path, lib, out_path, compile_link_libs());
     if (rc < 0 || (size_t)rc >= sizeof(cmd)) {
         usage_error("commande de compilation trop longue", out_path);
         (void)remove(gen_path);

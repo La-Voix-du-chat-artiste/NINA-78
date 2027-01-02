@@ -79,6 +79,7 @@ scratch directories; `make test-stuck` runs the full Stück gate set:
 
 ```sh
 make test-stuck                         # contracts, core, snippets, studio, security
+make test-stuck-tls                     # compiled worker over local HTTPS mock provider (TLS build)
 sh tests/run_stuck_security.sh          # standalone M5 security gate
 make NINA78_TLS=1 BUILD=build/tls all   # TLS worker/provider build
 ```
@@ -207,7 +208,7 @@ yields. Honest caveats are documented, not hidden: `docs/limitations.md`.
 - `docs/stuck_contracts.md` — Stück D13 Eiffel/DbC policy + per-class coverage table (updated at M4 Studio/Worker and M5 hardening): contract purity/truthiness, untrusted-input rule, `render(ctx)` snippet convention, compiled `--contracts=all` launch rule, contract tests (`tests/run_stuck_contracts.sh`, `tests/run_stuck_snippets.sh`, `tests/run_stuck_studio.sh`).
 - `docs/stuck.md` — Stück runtime/admin/operations guide (M2 Core + M3 Snippets + M4 Studio + M5 Hardening): quick start, env vars, routes, page/SEO rendering, snippets, Studio jobs/worker/provider/patch workspace/preview/publish/rollback, deployment (Caddy/unit templates, TLS build, backup/restore, log rotation), admin JSON API, file/snapshot layout, manual `curl` smoke, tests/gates, limits and non-claims (`nina` snippets gate non-claim, no PHP/WP importer, migration notes).
 - `STUCK_WORKER_MVP_DISCOVERY.md`, `plans/STUCK_WORKER_MVP_CODING_PLAN.md`, `docs/stuck_worker_contracts.md` — Studio worker MVP discovery, coding plan, and Eiffel/DbC contract specification (no streaming/SSE, no queue leases beyond atomic rename + stale recovery, supervisor `Restart=always`, TLS build required for real HTTPS provider calls, mock fixture tests); deploy templates `stuck/deploy/stueck-worker.service` + `stueck-worker.env.example`.
-- `stuck/` — Stück runtime (`server.nina`, `worker.nina`, `lib/stueck_{util,request,store,snippets,pages,studio,worker,auth,admin,app}.nina`, admin/studio CSS/JS), deploy templates (`stuck/deploy/Caddyfile`, `stueck.service`, `stueck-worker.service`, env examples, backup/restore, logrotate), plus `tests/run_stuck_core.sh`, `tests/run_stuck_snippets.sh`, `tests/run_stuck_studio.sh`, `tests/run_stuck_contracts.sh`, `tests/run_stuck_security.sh` (M5), `make test-stuck`, fixtures/mock provider/goldens `tests/stuck/`.
+- `stuck/` — Stück runtime (`server.nina`, `worker.nina`, `lib/stueck_{util,request,store,snippets,pages,studio,worker,auth,admin,app}.nina`, admin/studio CSS/JS), deploy templates (`stuck/deploy/Caddyfile`, `stueck.service`, `stueck-worker.service`, env examples, backup/restore, logrotate), plus `tests/run_stuck_core.sh`, `tests/run_stuck_snippets.sh`, `tests/run_stuck_studio.sh`, `tests/run_stuck_contracts.sh`, `tests/run_stuck_security.sh` (M5), `tests/run_stuck_tls.sh` (M5 TLS provider gate), `make test-stuck` / `make test-stuck-tls`, fixtures/mock provider/goldens `tests/stuck/`.
 - `assets/stuck/*.png` — Stück screenshots used in this README (public home/hello, admin dashboard/snippets, Studio workspace); `assets/NeXS31.png` — NeXS31 banner.
 
 ## Build
