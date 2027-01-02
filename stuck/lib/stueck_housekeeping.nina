@@ -1,0 +1,389 @@
+# StueckHousekeeping — rétention et nettoyage M6 : snapshots, révisions de
+# snippets, sessions/rate/previews expirés, artefacts de jobs terminés.
+# D13 : contrats seulement sur invariants/arguments internes/résultats ;
+# les fichiers d'état et noms de répertoires sont validés dans les corps.
+
+class StueckHousekeeping < StueckUtil
+  invariant store_present: @store != nil
+  invariant auth_present: @auth != nil
+  invariant snippets_present: @snippets != nil
+  invariant studio_present: @studio != nil
+  invariant snapshot_keep_min: @snapshot_keep >= 2
+  invariant snippet_rev_keep_min: @snippet_rev_keep >= 1
+  invariant job_keep_non_negative: @job_keep_sec >= 0
+
+  # contract: not expressible (configuration/env et état interne; bornes vérifiées dans le corps)
+  def initialize(store, auth, snippets, studio)
+    @store = store
+    @auth = auth
+    @snippets = snippets
+    @studio = studio
+    @snapshot_keep = 50
+    @snippet_rev_keep = 50
+    @job_keep_sec = 604800
+    sv = env("STUECK_SNAPSHOT_KEEP")
+    if sv != ""
+      n = sv.to_i()
+      if n >= 2 && n <= 10000
+        @snapshot_keep = n
+      end
+    end
+    rv = env("STUECK_SNIPPET_REV_KEEP")
+    if rv != ""
+      n2 = rv.to_i()
+      if n2 >= 1 && n2 <= 10000
+        @snippet_rev_keep = n2
+      end
+    end
+    jv = env("STUECK_JOB_KEEP_SEC")
+    if jv != ""
+      n3 = jv.to_i()
+      if n3 >= 0 && n3 <= 31536000
+        @job_keep_sec = n3
+      end
+    end
+  end
+
+  # contract: not expressible (accesseur de configuration interne)
+  def snapshot_keep
+    return @snapshot_keep
+  ensure
+    result >= 2
+  end
+
+  # contract: not expressible (accesseur de configuration interne)
+  def snippet_rev_keep
+    return @snippet_rev_keep
+  ensure
+    result >= 1
+  end
+
+  # contract: not expressible (accesseur de configuration interne)
+  def job_keep_sec
+    return @job_keep_sec
+  ensure
+    result >= 0
+  end
+
+  # Suppression récursive d'un fichier/répertoire interne (fichiers d'abord).
+  def remove_tree(path)
+    require path_not_nil: path != nil
+    if value_type(path) != "string" || path == ""
+      return false
+    end
+    k = path_kind(path)
+    if k == "none"
+      return false
+    end
+    if k == "dir"
+      names = list_dir(path)
+      i = 0
+      while i < names.length
+        self.remove_tree(path + "/" + names[i])
+        i += 1
+      end
+      remove(path)
+      return true
+    end
+    if k == "file"
+      remove(path)
+      return true
+    end
+    return false
+  ensure
+    result == true || result == false
+  end
+
+  # Sessions expirées (expires <= now), délégué à StueckAuth.
+  # contract: not expressible (fichiers de session/JSON non fiables; validation dans le corps)
+  def cleanup_sessions
+    return @auth.cleanup_expired()
+  ensure
+    result >= 0
+  end
+
+  # Compteurs de rate-limit expirés/corrompus, délégué à StueckAuth.
+  # contract: not expressible (fichiers rate/JSON non fiables; validation dans le corps)
+  def cleanup_rate
+    return @auth.cleanup_rate_expired()
+  ensure
+    result >= 0
+  end
+
+  # Jetons de prévisualisation expirés ou illisibles.
+  # contract: not expressible (fichiers preview/JSON non fiables; validation dans le corps)
+  def cleanup_previews
+    dir = @store.root() + "/state/previews"
+    if path_kind(dir) != "dir"
+      return 0
+    end
+    names = list_dir(dir)
+    now = time_now()
+    n = 0
+    i = 0
+    while i < names.length
+      name = names[i]
+      p = dir + "/" + name
+      if path_kind(p) == "file" && str_ends_with(name, ".json")
+        doc = u_read_json(p)
+        drop = false
+        if doc == nil
+          drop = true
+        else
+          exp = u_int(doc, "expires")
+          if exp <= now
+            drop = true
+          end
+        end
+        if drop
+          remove(p)
+          n += 1
+        end
+      end
+      i += 1
+    end
+    return n
+  ensure
+    result >= 0
+  end
+
+  # Artefacts de jobs Studio terminés au-delà de STUECK_JOB_KEEP_SEC.
+  # Ne touche jamais .req/.run ni les jobs sans finished_at valide.
+  # contract: not expressible (scan jobs + JSON .done/.err non fiables; validation dans le corps)
+  def cleanup_jobs
+    if @job_keep_sec == 0
+      return 0
+    end
+    dir = @studio.jobs_dir()
+    if path_kind(dir) != "dir"
+      return 0
+    end
+    names = list_dir(dir)
+    now = time_now()
+    seen = {}
+    n = 0
+    i = 0
+    while i < names.length
+      name = names[i]
+      id = ""
+      if str_ends_with(name, ".done")
+        id = u_sub(name, 0, name.length - 5)
+      elsif str_ends_with(name, ".err")
+        id = u_sub(name, 0, name.length - 4)
+      end
+      if id != "" && @studio.u_valid_job_id(id) && seen[id] != true
+        seen[id] = true
+        req_p = @studio.job_path(id, "req")
+        run_p = @studio.job_path(id, "run")
+        if path_kind(req_p) != "file" && path_kind(run_p) != "file"
+          finished = 0
+          done_p = @studio.job_path(id, "done")
+          err_p = @studio.job_path(id, "err")
+          if path_kind(done_p) == "file"
+            dd = u_read_json(done_p)
+            if dd != nil
+              finished = u_int(dd, "finished_at")
+            end
+          end
+          if finished <= 0 && path_kind(err_p) == "file"
+            ed = u_read_json(err_p)
+            if ed != nil
+              finished = u_int(ed, "finished_at")
+            end
+          end
+          if finished > 0 && now - finished >= @job_keep_sec
+            p1 = done_p
+            if path_kind(p1) == "file"
+              remove(p1)
+            end
+            p2 = @studio.job_path(id, "res")
+            if path_kind(p2) == "file"
+              remove(p2)
+            end
+            if path_kind(err_p) == "file"
+              remove(err_p)
+            end
+            p3 = @studio.job_path(id, "cancel")
+            if path_kind(p3) == "file"
+              remove(p3)
+            end
+            n += 1
+          end
+        end
+      end
+      i += 1
+    end
+    return n
+  ensure
+    result >= 0
+  end
+
+  # Révisions de snippets : garde les N plus récentes par slug + la révision live.
+  # contract: not expressible (scan répertoires/JSON non fiables; validation dans le corps)
+  def cleanup_snippet_revisions
+    rev_root = @snippets.revisions_root()
+    if path_kind(rev_root) != "dir"
+      return 0
+    end
+    names = u_sort_strings(list_dir(rev_root))
+    n = 0
+    i = 0
+    while i < names.length
+      slug = names[i]
+      sdir = rev_root + "/" + slug
+      if @snippets.u_valid_slug(slug) && path_kind(sdir) == "dir"
+        rnames = list_dir(sdir)
+        revs = []
+        j = 0
+        while j < rnames.length
+          if @snippets.u_digits(rnames[j])
+            revs.push(rnames[j].to_i())
+          end
+          j += 1
+        end
+        # tri croissant
+        j = 1
+        while j < revs.length
+          cur = revs[j]
+          k = j - 1
+          while k >= 0 && revs[k] > cur
+            revs[k + 1] = revs[k]
+            k -= 1
+          end
+          revs[k + 1] = cur
+          j += 1
+        end
+        live_rev = 0
+        lm = @snippets.get_live_meta(slug)
+        if lm != nil
+          live_rev = u_int(lm, "revision")
+        end
+        keep_start = revs.length - @snippet_rev_keep
+        if keep_start < 0
+          keep_start = 0
+        end
+        j = 0
+        while j < revs.length
+          rev = revs[j]
+          keep = false
+          if j >= keep_start
+            keep = true
+          end
+          if live_rev > 0 && rev == live_rev
+            keep = true
+          end
+          if !keep
+            if self.remove_tree(@snippets.revision_dir(slug, rev))
+              n += 1
+            end
+          end
+          j += 1
+        end
+      end
+      i += 1
+    end
+    return n
+  ensure
+    result >= 0
+  end
+
+  # Snapshots : garde CURRENT + les N plus récentes révisions de l'historique.
+  # Verrouille publish.lock (course avec publish/rollback) et réécrit l'historique.
+  # contract: not expressible (scan historique/snapshots non fiables; validation dans le corps)
+  def prune_snapshots
+    lfd = file_lock(@store.root() + "/state/publish.lock")
+    revs = @store.history_revs()
+    current = @store.current_rev()
+    hist = []
+    seen = {}
+    i = 0
+    while i < revs.length
+      r = revs[i]
+      if r != "" && seen[r] != true
+        seen[r] = true
+        hist.push(r)
+      end
+      i += 1
+    end
+    keep_set = {}
+    if current != ""
+      keep_set[current] = true
+    end
+    start = hist.length - @snapshot_keep
+    if start < 0
+      start = 0
+    end
+    i = start
+    while i < hist.length
+      keep_set[hist[i]] = true
+      i += 1
+    end
+    n = 0
+    i = 0
+    while i < hist.length
+      r = hist[i]
+      if keep_set[r] != true && @store.safe_rev(r)
+        sd = @store.snapshot_dir(r)
+        if path_kind(sd) == "dir"
+          if self.remove_tree(sd)
+            n += 1
+          end
+        end
+      end
+      i += 1
+    end
+    kept = []
+    has_current = false
+    i = 0
+    while i < hist.length
+      r = hist[i]
+      if keep_set[r] == true
+        kept.push(r)
+        if r == current
+          has_current = true
+        end
+      end
+      i += 1
+    end
+    if current != "" && has_current != true
+      kept.push(current)
+    end
+    changed = false
+    if hist.length != revs.length || n > 0 || kept.length != hist.length
+      changed = true
+    end
+    if changed
+      txt = ""
+      i = 0
+      while i < kept.length
+        txt += kept[i] + "\n"
+        i += 1
+      end
+      atomic_write_file(@store.root() + "/state/history", txt, 420)
+    end
+    file_unlock(lfd)
+    return n
+  ensure
+    result >= 0
+  end
+
+  # Orchestration : nettoie tout, audite, retourne le résumé JSON.
+  # contract: not expressible (orchestration I/O et état interne; validation dans les méthodes)
+  def run
+    started = clock_ms()
+    s = self.cleanup_sessions()
+    ra = self.cleanup_rate()
+    pv = self.cleanup_previews()
+    jb = self.cleanup_jobs()
+    sr = self.cleanup_snippet_revisions()
+    sp = self.prune_snapshots()
+    dur = clock_ms() - started
+    if dur < 0
+      dur = 0
+    end
+    @store.audit("housekeeping", "sessions=" + to_s(s) + " rate=" + to_s(ra) + " previews=" + to_s(pv) + " jobs=" + to_s(jb) + " snapshots=" + to_s(sp) + " snippet_revisions=" + to_s(sr))
+    return {"ok" => true, "sessions" => s, "rate" => ra, "previews" => pv, "jobs" => jb, "snapshots" => sp, "snippet_revisions" => sr, "snapshot_keep" => @snapshot_keep, "snippet_rev_keep" => @snippet_rev_keep, "job_keep_sec" => @job_keep_sec, "duration_ms" => dur}
+  ensure
+    result != nil
+  end
+end

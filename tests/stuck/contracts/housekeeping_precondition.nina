@@ -1,0 +1,18 @@
+# Violation volontaire de précondition (remove_tree(nil)) : rc13 sous all,
+# skip sous off (retourne false).
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_snippets.nina"
+require "stuck/lib/stueck_pages.nina"
+require "stuck/lib/stueck_studio.nina"
+require "stuck/lib/stueck_auth.nina"
+require "stuck/lib/stueck_housekeeping.nina"
+
+st = StueckStore.new("tmp/stuck_housekeeping_test/contracts_site")
+st.init_store()
+sn = StueckSnippets.new(st)
+pg = StueckPages.new(st)
+studio = StueckStudio.new(st, pg, sn)
+auth = StueckAuth.new(st)
+hk = StueckHousekeeping.new(st, auth, sn, studio)
+puts(to_s(hk.remove_tree(nil)))

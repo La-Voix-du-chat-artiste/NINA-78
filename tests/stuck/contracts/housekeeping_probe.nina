@@ -1,0 +1,31 @@
+# Stück Housekeeping contract probe (M6): sortie identique all/off.
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_snippets.nina"
+require "stuck/lib/stueck_pages.nina"
+require "stuck/lib/stueck_studio.nina"
+require "stuck/lib/stueck_auth.nina"
+require "stuck/lib/stueck_housekeeping.nina"
+
+st = StueckStore.new("tmp/stuck_housekeeping_test/contracts_site")
+st.init_store()
+sn = StueckSnippets.new(st)
+pg = StueckPages.new(st)
+studio = StueckStudio.new(st, pg, sn)
+auth = StueckAuth.new(st)
+hk = StueckHousekeeping.new(st, auth, sn, studio)
+puts(to_s(hk.snapshot_keep()))
+puts(to_s(hk.snippet_rev_keep()))
+puts(to_s(hk.job_keep_sec()))
+fp = st.root() + "/state/hk_probe_tmp.txt"
+atomic_write_file(fp, "x", 420)
+puts(to_s(hk.remove_tree(fp)))
+puts(to_s(hk.remove_tree(fp)))
+res = hk.run()
+puts(to_s(res["ok"]))
+puts(to_s(res["sessions"]))
+puts(to_s(res["rate"]))
+puts(to_s(res["previews"]))
+puts(to_s(res["jobs"]))
+puts(to_s(res["snapshots"]))
+puts(to_s(res["snippet_revisions"]))

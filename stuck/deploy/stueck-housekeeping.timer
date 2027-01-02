@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Stück housekeeping/retention timer
+
+[Timer]
+# Local time daily; RandomizedDelaySec avoids a thundering herd on shared hosts.
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

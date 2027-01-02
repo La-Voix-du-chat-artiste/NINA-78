@@ -1,10 +1,12 @@
-# Stück — runtime, admin and operations (M2 Core + M3 Snippets + M4 Studio + M5 Hardening)
+# Stück — runtime, admin and operations (M2 Core + M3 Snippets + M4 Studio + M5 Hardening + M6 Housekeeping)
 
 **Status:** M2 Stück Core, M3 Stück Snippets (front-end `html`/`css`/`js`),
-M4 Stück Studio (jobs/worker/patch workspace/preview/publish/rollback) and
-M5 hardening/deployment templates/security gate implemented on branch
-`Stück`; `nina` snippets remain gated (M3.4 non-claim). See
-`plans/STUCK_CODING_PLAN.md`. Screenshots: `assets/stuck/*.png` (README).
+M4 Stück Studio (jobs/worker/patch workspace/preview/publish/rollback),
+M5 hardening/deployment templates/security gate and M6 housekeeping/
+retention implemented on branch `Stück`; `nina` snippets remain gated (M3.4
+non-claim). See `plans/STUCK_CODING_PLAN.md` and
+`plans/STUCK_M6_HOUSEKEEPING_CODING_PLAN.md`. Screenshots:
+`assets/stuck/*.png` (README).
 **Reference model:** WordPress replacement on Regal/NINA-78, self-contained
 (no WordPress/WPCode/Base44 dependency).
 
@@ -49,6 +51,9 @@ start them from the repository/runtime root.
 | `STUECK_SAFE_MODE` | `0`/unset | `1` disables all snippet injection while site/admin stay up (also toggleable in admin API, persisted at `state/safe_mode`) |
 | `STUECK_STUDIO_DAILY_JOBS` | `50` | Max Studio jobs created per UTC day (1..10000, `state/studio/quota/day-<n>.json`) |
 | `STUECK_STUDIO_PREVIEW_TTL` | `900` | Studio draft preview token TTL seconds (1..86400) |
+| `STUECK_SNAPSHOT_KEEP` | `50` | Housekeeping snapshot retention: keep CURRENT + newest N history snapshots (2..10000; invalid ignored) |
+| `STUECK_SNIPPET_REV_KEEP` | `50` | Housekeeping snippet revision retention per slug, always keeping the live revision (1..10000) |
+| `STUECK_JOB_KEEP_SEC` | `604800` | Housekeeping finished Studio job artifact retention seconds (`0` disables job cleanup; 0..31536000) |
 | `STUECK_WORKER_TIMEOUT_MS` | `15000` | Worker wall-clock/provider timeout per job (1..3600000) |
 | `STUECK_WORKER_STALE_SEC` | `300` | Stale `.run` recovery threshold seconds (clamped so `stale_sec * 1000 > timeout_ms`) |
 | `STUECK_WORKER_ONCE` | `0`/unset | `1`: drain currently queued jobs then exit (tests/supervisor loops) |
@@ -339,6 +344,7 @@ JSON envelope `{"ok":false,"error":"…"}`.
 | Endpoint | Method | Description |
 |---|---|---|
 | `/admin/api/session` | GET | `{"ok":true,"user","csrf","expires","rev","safe_mode"}` |
+| `/admin/api/housekeeping` | POST | Run M6 housekeeping/retention now (session + CSRF + Origin); returns summary JSON and appends `housekeeping` audit line; GET → 405 |
 | `/admin/api/pages` | GET | List published pages + drafts (`has_draft`) |
 | `/admin/api/pages/<slug>` | GET | Meta + content (`source` = `live` or `draft`) |
 | `/admin/api/pages/<slug>/draft` | POST | Save draft JSON `{title, content, description?, template?, canonical?, og_image?}`; validates slug/title/content size (≤ 1 MiB) |
@@ -461,6 +467,15 @@ Templates live in `stuck/deploy/`:
 - `stuck/deploy/stueck.env.example` -> `/etc/stueck/stueck.env` (mode 0600):
   data root, loopback port, admin user + PBKDF2 hash, secure cookies,
   rate limit, Studio daily quota/preview TTL.
+- `stuck/deploy/stueck-housekeeping.service` + `.timer` +
+  `stueck-housekeeping.env.example` — daily oneshot housekeeping:
+  `ExecStart=/opt/stueck/stueck-housekeeping --contracts=all`,
+  `WorkingDirectory=/opt/stueck`, same data root/hardening, timer
+  `OnCalendar=*-*-* 03:30:00` + `Persistent=true`; retention overrides
+  `STUECK_SNAPSHOT_KEEP` / `STUECK_SNIPPET_REV_KEEP` / `STUECK_JOB_KEEP_SEC`
+  can live in `/etc/stueck/stueck-housekeeping.env`. Manual run:
+  `systemctl start stueck-housekeeping.service` or
+  `STUECK_DATA=/var/lib/stueck/site /opt/stueck/stueck-housekeeping --contracts=all`.
 - `stuck/deploy/stueck-worker.service` + `stueck-worker.env.example` — Studio
   worker unit (`/opt/stueck/stueck-worker --contracts=all`, `Restart=always`,
   same cwd requirement and data root; provider env, timeout/stale/poll units,
@@ -486,13 +501,16 @@ mkdir -p /opt/stueck /var/lib/stueck/site /etc/stueck
 cp -R examples stuck docs /opt/stueck/
 ./build/tls/NINA-78 compile stuck/server.nina -o /opt/stueck/stueck
 ./build/tls/NINA-78 compile stuck/worker.nina -o /opt/stueck/stueck-worker
+./build/tls/NINA-78 compile stuck/housekeeping.nina -o /opt/stueck/stueck-housekeeping
 # compile links the TLS build's own libNINA-78.a + -lssl/-lcrypto (no silent
 # fallback to build/libNINA-78.a); the target host needs libssl/libcrypto.
 cp stuck/deploy/stueck.service stuck/deploy/stueck-worker.service /etc/systemd/system/
+cp stuck/deploy/stueck-housekeeping.service stuck/deploy/stueck-housekeeping.timer /etc/systemd/system/
 cp stuck/deploy/stueck.env.example /etc/stueck/stueck.env
 cp stuck/deploy/stueck-worker.env.example /etc/stueck/stueck-worker.env
+cp stuck/deploy/stueck-housekeeping.env.example /etc/stueck/stueck-housekeeping.env
 # edit env files (0600, real PBKDF2 hash, provider URL/key or mock fixture)
-systemctl daemon-reload && systemctl enable --now stueck stueck-worker caddy
+systemctl daemon-reload && systemctl enable --now stueck stueck-worker stueck-housekeeping.timer caddy
 ```
 
 Restart/deploy rules: snippets (`html`/`css`/`js`) and pages are live data
@@ -537,9 +555,14 @@ safety: take a backup before updating; restore follows the script prompt.
 - `sh tests/run_stuck_contracts.sh` — D13 coverage audit, interpreter and
   compiled `--contracts=all`/`--contracts=off` parity, precondition and
   invariant violation fixtures.
-- `make test-stuck` — M5 aggregate target: contracts, core, snippets,
-  studio and security shell gates (offline; binds loopback ports so kept
-  out of default `make test`).
+- `sh tests/run_stuck_housekeeping.sh` — M6 gate: snapshot keep-N +
+  CURRENT/history, snippet revisions keep-N + live, expired sessions/rate/
+  previews, finished job retention (queued/running/invalid kept), admin API
+  auth/CSRF/Origin/405, idempotence, compiled CLI `--contracts=all`,
+  `housekeeping_probe` all/off parity + compiled parity, precondition rc13.
+- `make test-stuck` — M5/M6 aggregate target: contracts, core, snippets,
+  studio, security and housekeeping shell gates (offline; binds loopback
+  ports so kept out of default `make test`).
 - `make test-stuck-tls` / `sh tests/run_stuck_tls.sh` — S5.4 TLS provider
   gate: builds `NINA78_TLS=1 BUILD=build/tls all` + default binaries,
   generates a self-signed cert with SAN localhost/127.0.0.1, compiles
@@ -568,8 +591,13 @@ safety: take a backup before updating; restore follows the script prompt.
   reverse-proxy rate limiting is mandatory until then.
 - Rate limits are best-effort approximate per-IP counters; no exact
   global quota.
-- Snapshot retention (keep-N pruning) and session cleanup (`cleanup_expired`
-  exists) are not scheduled automatically yet; no GC of old snapshots.
+- M6 housekeeping (`stuck/housekeeping.nina`, `POST
+  /admin/api/housekeeping`, `stueck-housekeeping.timer`) prunes snapshots
+  (CURRENT + newest N), snippet revisions (newest N + live), expired
+  sessions/rate/previews and old finished job artifacts. Scheduling is
+  operator-driven (timer/API/CLI — the server/worker do not auto-run it);
+  drafts/workspaces, audit/usage/quota logs and deleted-snippet metadata are
+  not pruned; snapshot rollback to a pruned rev id remains a no-op.
 - Session verification reads one file per request; no shared mutable
   process state across connection actors.
 - `http_read_request`/`http_request` are blocking and not cooperative

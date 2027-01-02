@@ -215,6 +215,7 @@ test-stuck: $(BIN) $(LIB)
 	sh tests/run_stuck_snippets.sh
 	sh tests/run_stuck_studio.sh
 	sh tests/run_stuck_security.sh
+	sh tests/run_stuck_housekeeping.sh
 
 # Stück TLS provider gate (S5.4): builds NINA78_TLS=1 + default binaries,
 # runs the compiled worker against a local HTTPS mock provider (self-signed

@@ -1,0 +1,26 @@
+[Unit]
+Description=Stück housekeeping/retention (NINA-78)
+Documentation=file:/opt/stueck/docs/stuck.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=stueck
+Group=stueck
+# Compiled NINA binaries read top-level require files from the working
+# directory at runtime: /opt/stueck is read-only, data is /var/lib/stueck.
+WorkingDirectory=/opt/stueck
+EnvironmentFile=/etc/stueck/stueck.env
+EnvironmentFile=-/etc/stueck/stueck-housekeeping.env
+ExecStart=/opt/stueck/stueck-housekeeping --contracts=all
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/stueck
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+LimitNOFILE=1024

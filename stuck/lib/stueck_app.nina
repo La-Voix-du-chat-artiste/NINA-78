@@ -387,6 +387,12 @@ class StueckApp < RegalApp
       end
       return @admin.api_session(session)
     end
+    if path == "/admin/api/housekeeping"
+      if method != "POST"
+        return self.api_method_not_allowed(sreq, ["POST"])
+      end
+      return @admin.u_json_response(200, @housekeeping.run())
+    end
     if path == "/admin/api/studio/quota"
       if method != "GET"
         return self.api_method_not_allowed(sreq, ["GET"])
@@ -789,8 +795,10 @@ class StueckApp < RegalApp
     @store = StueckStore.new(@data_root)
     @store.init_store()
     @pages = StueckPages.new(@store)
-    @studio = StueckStudio.new(@store, @pages, StueckSnippets.new(@store))
+    snippets = StueckSnippets.new(@store)
+    @studio = StueckStudio.new(@store, @pages, snippets)
     @auth = StueckAuth.new(@store)
+    @housekeeping = StueckHousekeeping.new(@store, @auth, snippets, @studio)
     @admin = StueckAdmin.new(@store, @pages, @auth)
     @client_ip = tcp_peer_addr(fd)
     n = 0

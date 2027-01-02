@@ -220,6 +220,49 @@ class StueckAuth < StueckUtil
     return c
   end
 
+  # Fenêtre du rate-limit (secondes), utilisée par le housekeeping.
+  def rate_window_sec
+    return @rate_window_sec
+  ensure
+    result > 0
+  end
+
+  # Nettoyage des compteurs de rate-limit expirés/corrompus (M6).
+  # contract: not expressible (fichiers d'état/JSON non fiables; validation dans le corps)
+  def cleanup_rate_expired
+    dir = @store.root() + "/state/rate"
+    if path_kind(dir) != "dir"
+      return 0
+    end
+    names = list_dir(dir)
+    now = time_now()
+    n = 0
+    i = 0
+    while i < names.length
+      p = dir + "/" + names[i]
+      if path_kind(p) == "file" && str_ends_with(names[i], ".json")
+        doc = u_read_json(p)
+        drop = false
+        if doc == nil
+          drop = true
+        else
+          start = u_int(doc, "start")
+          if now - start >= @rate_window_sec
+            drop = true
+          end
+        end
+        if drop
+          remove(p)
+          n += 1
+        end
+      end
+      i += 1
+    end
+    return n
+  ensure
+    result >= 0
+  end
+
   # Nettoyage des sessions expirées (appelé par le worker/cron ou admin).
   # contract: not expressible (session/cookie/mot de passe non fiables; validation dans le corps)
   def cleanup_expired

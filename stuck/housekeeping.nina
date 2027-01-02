@@ -1,0 +1,23 @@
+# Stück housekeeping one-shot entry point (M6): retention/cleanup CLI.
+# Compiled binaries read top-level requires relative to the working directory.
+require "stuck/lib/stueck_util.nina"
+require "stuck/lib/stueck_store.nina"
+require "stuck/lib/stueck_snippets.nina"
+require "stuck/lib/stueck_pages.nina"
+require "stuck/lib/stueck_studio.nina"
+require "stuck/lib/stueck_auth.nina"
+require "stuck/lib/stueck_housekeeping.nina"
+
+root = env("STUECK_DATA")
+if root == ""
+  root = "./site"
+end
+st = StueckStore.new(root)
+st.init_store()
+sn = StueckSnippets.new(st)
+pg = StueckPages.new(st)
+studio = StueckStudio.new(st, pg, sn)
+auth = StueckAuth.new(st)
+hk = StueckHousekeeping.new(st, auth, sn, studio)
+res = hk.run()
+puts(json_stringify(res))

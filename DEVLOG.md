@@ -2639,3 +2639,33 @@ check-alloc, `make test` : verts (hors oom_test préexistant).
   binaries link the calling build's TLS library/flags, docs/
   stuck_worker_contracts.md coverage table/non-claims, README quickstart and
   doc map, DEVLOG.
+
+
+## M6 housekeeping & retention (2027-01-02)
+
+- **Plan:** `plans/STUCK_M6_HOUSEKEEPING_CODING_PLAN.md` (H-D1..H-D10,
+  Eiffel/DbC invariants + method table, test matrix, non-claims).
+- **New `StueckHousekeeping`** (`stuck/lib/stueck_housekeeping.nina`):
+  snapshot keep-N (CURRENT always kept, publish.lock, history rewrite,
+  safe_rev-only dirs), snippet revisions keep-N per slug + live revision,
+  expired sessions/rate/previews, old finished job artifacts (valid job ids,
+  skip `.req`/`.run`, `.done/.err finished_at` cutoff, `0` disables);
+  idempotent JSON summary + `housekeeping` audit line. Contracts:
+  invariants (`store/auth/snippets/studio_present`, `snapshot_keep_min`,
+  `snippet_rev_keep_min`, `job_keep_non_negative`), `remove_tree` require/
+  ensure, cleanup count `ensure result >= 0`, `run ensure result != nil`.
+- **StueckAuth M6:** `rate_window_sec` (`ensure result > 0`) and
+  `cleanup_rate_expired` (`ensure result >= 0`).
+- **Entry points:** `stuck/housekeeping.nina` compiled CLI (`--contracts=all`),
+  `POST /admin/api/housekeeping` (admin session + CSRF + Origin, GET 405),
+  deploy templates `stueck-housekeeping.service` / `.timer` /
+  `stueck-housekeeping.env.example`.
+- **Tests:** `tests/run_stuck_housekeeping.sh` (API + FS cleanup counts,
+  snapshots/history/rollback, snippet revs/live, sessions/rate/previews,
+  job retention/protected cases, audit, idempotence, compiled CLI,
+  `housekeeping_probe` all/off + compiled parity, precondition rc13/off
+  skip), `tests/stuck/contracts/housekeeping_probe.nina` +
+  `housekeeping_precondition.nina`, `make test-stuck` includes gate.
+- **Docs:** `docs/stuck.md` header/env/API/deploy/tests/limits,
+  `docs/stuck_contracts.md` v0.6 + StueckHousekeeping/StueckAuth rows,
+  README feature/gates/doc map, DEVLOG.
